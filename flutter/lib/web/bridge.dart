@@ -499,6 +499,25 @@ class RustdeskImpl {
         ]));
   }
 
+  void sessionAndroidHardwareKey(
+      {required UuidValue sessionId,
+      required int usbHid,
+      required int lockModes,
+      required bool down,
+      dynamic hint}) {
+    throw UnsupportedError('Android hardware input is native only');
+  }
+
+  void sessionAndroidHardwareMouse(
+      {required UuidValue sessionId, required String msg, dynamic hint}) {
+    throw UnsupportedError('Android hardware input is native only');
+  }
+
+  void sessionSetHostPointerFeedback(
+      {required UuidValue sessionId, required bool enabled, dynamic hint}) {
+    throw UnsupportedError('Android hardware input is native only');
+  }
+
   Future<void> sessionHandleFlutterRawKeyEvent(
       {required UuidValue sessionId,
       required String name,

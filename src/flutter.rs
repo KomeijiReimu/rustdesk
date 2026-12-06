@@ -693,11 +693,15 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_cursor_position(&self, cp: CursorPosition) {
-        self.push_event(
-            "cursor_position",
-            &[("x", &cp.x.to_string()), ("y", &cp.y.to_string())],
-            &[],
-        );
+        let x = cp.x.to_string();
+        let y = cp.y.to_string();
+        let mut fields = vec![("x", x.as_str()), ("y", y.as_str())];
+        match cp.visible.enum_value_or_default() {
+            option_message::BoolOption::Yes => fields.push(("visible", "true")),
+            option_message::BoolOption::No => fields.push(("visible", "false")),
+            option_message::BoolOption::NotSet => {}
+        }
+        self.push_event("cursor_position", &fields, &[]);
     }
 
     /// unused in flutter, use switch_display or set_peer_info

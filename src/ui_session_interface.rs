@@ -401,6 +401,22 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    pub fn set_host_pointer_feedback(&self, enabled: bool) {
+        let state = if enabled {
+            option_message::BoolOption::Yes
+        } else {
+            option_message::BoolOption::No
+        };
+        let mut misc = Misc::new();
+        misc.set_option(OptionMessage {
+            host_pointer_feedback: state.into(),
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
     pub fn toggle_privacy_mode(&self, impl_key: String, on: bool) {
         let mut misc = Misc::new();
         misc.set_toggle_privacy_mode(TogglePrivacyMode {

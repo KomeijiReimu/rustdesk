@@ -78,6 +78,7 @@ class MainActivity : FlutterActivity() {
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
+    private var hardwareInput: HardwareInput? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -91,6 +92,7 @@ class MainActivity : FlutterActivity() {
             channelTag
         )
         initFlutterChannel(flutterMethodChannel!!)
+        hardwareInput = HardwareInput(this, flutterEngine.dartExecutor.binaryMessenger)
         thread {
             try {
                 setCodecInfo()
@@ -102,6 +104,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        hardwareInput?.onResume()
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
@@ -111,7 +114,24 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onPause() {
+        hardwareInput?.onPause()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        hardwareInput?.onWindowFocusChanged(hasFocus)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        hardwareInput?.onPointerCaptureChanged(hasCapture)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (hardwareInput?.onActivityKey(event) == true) return true
         if (event.action == KeyEvent.ACTION_DOWN &&
             KeyEvent.isModifierKey(event.keyCode) && currentFocus == null) {
             // Android can drop modifier-first input when the native view has no focus.
@@ -254,6 +274,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        hardwareInput?.close()
+        hardwareInput = null
         documentPicker.close()
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:

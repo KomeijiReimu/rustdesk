@@ -433,6 +433,11 @@ mod utils {
     }
 }
 
+// Private frame inside DataPortableService::Key, used only between the host and
+// its authenticated helper. Peer KeyEvent bytes never supply the connection id.
+const KEY_INPUT: u8 = 0;
+const RELEASE_OWNED_INPUT: u8 = 1;
+
 // functions called in separate SYSTEM user process.
 pub mod server {
     use base::message_proto::PointerDeviceEvent;
@@ -792,8 +797,19 @@ pub mod server {
                                         }
                                     }
                                     Key(v) => {
-                                        if let Ok(evt) = KeyEvent::parse_from_bytes(&v) {
-                                            crate::input_service::handle_key_(&evt);
+                                        if let [command, a, b, c, d, payload @ ..] = v.as_slice() {
+                                            let conn = i32::from_le_bytes([*a, *b, *c, *d]);
+                                            match *command {
+                                                KEY_INPUT => {
+                                                    if let Ok(evt) = KeyEvent::parse_from_bytes(payload) {
+                                                        crate::input_service::handle_windows_key(&evt, conn);
+                                                    }
+                                                }
+                                                RELEASE_OWNED_INPUT if payload.is_empty() => {
+                                                    crate::input_service::release_windows_input(Some(conn));
+                                                }
+                                                _ => {}
+                                            }
                                         }
                                     }
                                     _ => {}
@@ -818,6 +834,9 @@ pub mod server {
             }
         }
 
+        // The helper may be stopped by the connection-count message or lose IPC
+        // before a queued release arrives. This only releases inputs it injected.
+        crate::input_service::release_windows_input(None);
         *EXIT.lock().unwrap() = true;
     }
 }
@@ -1465,10 +1484,24 @@ pub mod client {
             .map_err(|e| anyhow!("ipc send error:{:?}", e))
     }
 
-    fn get_cursor_info_(shmem: &mut SharedMemory, pci: PCURSORINFO) -> BOOL {
+    fn get_cursor_info_(
+        shmem: &mut SharedMemory,
+        pci: PCURSORINFO,
+        feedback_sample: Option<&mut i32>,
+    ) -> BOOL {
         unsafe {
             let shmem_addr_para = shmem.as_ptr().add(ADDR_CURSOR_PARA);
-            if utils::counter_ready(shmem.as_ptr().add(ADDR_CURSOR_COUNTER)) {
+            let counter = shmem.as_ptr().add(ADDR_CURSOR_COUNTER);
+            let ready = if let Some(sample) = feedback_sample {
+                // Feedback must not consume the legacy CursorData reader's sample.
+                let latest = utils::ptr_to_i32(counter);
+                let ready = *sample != latest;
+                *sample = latest;
+                ready
+            } else {
+                utils::counter_ready(counter)
+            };
+            if ready {
                 std::ptr::copy_nonoverlapping(shmem_addr_para, pci as _, size_of::<CURSORINFO>());
                 return TRUE;
             }
@@ -1504,9 +1537,12 @@ pub mod client {
         ))))
     }
 
-    fn handle_key_(evt: &KeyEvent) -> ResultType<()> {
-        let mut v = vec![];
-        evt.write_to_vec(&mut v)?;
+    fn send_key_input(conn: i32, evt: Option<&KeyEvent>) -> ResultType<()> {
+        let mut v = vec![if evt.is_some() { KEY_INPUT } else { RELEASE_OWNED_INPUT }];
+        v.extend_from_slice(&conn.to_le_bytes());
+        if let Some(evt) = evt {
+            evt.write_to_vec(&mut v)?;
+        }
         ipc_send(Data::DataPortableService(DataPortableService::Key(v)))
     }
 
@@ -1534,9 +1570,24 @@ pub mod client {
             let mut option = SHMEM.lock().unwrap();
             option
                 .as_mut()
-                .map_or(FALSE, |sheme| get_cursor_info_(sheme, pci))
+                .map_or(FALSE, |shmem| get_cursor_info_(shmem, pci, None))
         } else {
             unsafe { winuser::GetCursorInfo(pci) }
+        }
+    }
+
+    pub(crate) fn get_cursor_info_for_feedback(pci: PCURSORINFO, sample: &mut i32) -> ResultType<bool> {
+        if *RUNNING.lock().unwrap() {
+            let mut shared = SHMEM.lock().unwrap();
+            Ok(shared.as_mut().map_or(false, |shmem| {
+                get_cursor_info_(shmem, pci, Some(sample)) == TRUE
+            }))
+        } else {
+            *sample = 0;
+            if unsafe { winuser::GetCursorInfo(pci) } == FALSE {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(true)
         }
     }
 
@@ -1565,11 +1616,19 @@ pub mod client {
         }
     }
 
-    pub fn handle_key(evt: &KeyEvent) {
+    pub fn handle_key(evt: &KeyEvent, conn: i32) {
         if RUNNING.lock().unwrap().clone() {
-            handle_key_(evt).ok();
+            allow_err!(send_key_input(conn, Some(evt)));
         } else {
-            crate::input_service::handle_key_(evt);
+            crate::input_service::handle_windows_key(evt, conn);
+        }
+    }
+
+    pub(crate) fn release_owned_input(conn: i32) {
+        // A session can have sent input locally before the helper came up.
+        crate::input_service::release_windows_input(Some(conn));
+        if running() {
+            allow_err!(send_key_input(conn, None));
         }
     }
 

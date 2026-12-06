@@ -893,6 +893,15 @@ class FfiModel with ChangeNotifier {
     final text = evt['text'];
     final link = evt['link'];
 
+    // A successful privacy transition is informational. The checked toolbar
+    // entry remains the durable state; failures still use their original dialog.
+    if (type == 'custom-nocancel' &&
+        title == 'Privacy mode' &&
+        (text == 'Enter privacy mode' || text == 'Exit privacy mode')) {
+      showToast(translate(text));
+      return;
+    }
+
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
     // device reaches the same type from a path this change does not touch.
@@ -3098,6 +3107,16 @@ class PredefinedCursor {
 }
 
 class CursorModel with ChangeNotifier {
+  final hostPointerFeedback = false.obs;
+  bool hostPointerVisible = false;
+
+  void setHostPointerFeedback(bool enabled) {
+    if (hostPointerFeedback.value == enabled) return;
+    hostPointerVisible = false;
+    hostPointerFeedback.value = enabled;
+    notifyListeners();
+  }
+
   ui.Image? _image;
   final _images = <String, Tuple3<ui.Image, double, double>>{};
   CursorData? _cache;
@@ -3813,6 +3832,16 @@ class CursorModel with ChangeNotifier {
 
   /// Update the cursor position.
   updateCursorPosition(Map<String, dynamic> evt, String id) async {
+    final visible = evt['visible'];
+    if (hostPointerFeedback.value) {
+      if (visible == null) return;
+      hostPointerVisible = visible == 'true';
+      _x = double.parse(evt['x']);
+      _y = double.parse(evt['y']);
+      notifyListeners();
+      return;
+    }
+    if (visible != null) return; // Late feedback from a released subscription.
     if (!isConnIn2Secs()) {
       gotMouseControl = false;
       _lastPeerMouse = DateTime.now();
@@ -3830,7 +3859,7 @@ class CursorModel with ChangeNotifier {
   updateDisplayOrigin(double x, double y, {updateCursorPos = true}) {
     _displayOriginX = x;
     _displayOriginY = y;
-    if (updateCursorPos) {
+    if (updateCursorPos && !hostPointerFeedback.value) {
       _x = x + 1;
       _y = y + 1;
       parent.target?.inputModel.moveMouse(x, y);
@@ -3843,9 +3872,11 @@ class CursorModel with ChangeNotifier {
       double x, double y, double xCursor, double yCursor) {
     _displayOriginX = x;
     _displayOriginY = y;
-    _x = xCursor;
-    _y = yCursor;
-    parent.target?.inputModel.moveMouse(x, y);
+    if (!hostPointerFeedback.value) {
+      _x = xCursor;
+      _y = yCursor;
+      parent.target?.inputModel.moveMouse(x, y);
+    }
     notifyListeners();
   }
 

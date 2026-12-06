@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">RustDesk</string>
     <string name="accessibility_service_description">Allow other devices to control your phone using virtual touch, when RustDesk screen sharing is established</string>
+    <string name="hardware_keyboard_service_label">RustDesk Remote Keyboard</string>
+    <string name="hardware_keyboard_service_description">Send physical keyboard input to the remote device only while its RustDesk remote-control session is active and in focus. Android system keys such as power and volume remain local.</string>
     <string name="foreground_service_special_use_subtype">Keeps the RustDesk remote desktop host available for authorized unattended connections and foreground notifications without starting screen capture before user approval.</string>
 </resources>

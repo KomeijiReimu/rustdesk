@@ -66,6 +66,8 @@ use std::{
         mpsc as std_mpsc,
     },
 };
+#[cfg(windows)]
+use std::sync::atomic::AtomicU64;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use system_shutdown;
 #[cfg(target_os = "windows")]
@@ -255,13 +257,25 @@ struct InputMouse {
     show_cursor: bool,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+enum InputEvent {
+    Mouse(InputMouse),
+    Key(KeyEvent, bool),
+    Pointer(PointerDeviceEvent, i32),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct QueuedInput {
+    input: InputEvent,
+    #[cfg(windows)]
+    generation: u64,
+}
+
 enum MessageInput {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Mouse(InputMouse),
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Key((KeyEvent, bool)),
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Pointer((PointerDeviceEvent, i32)),
+    Event(QueuedInput),
+    #[cfg(windows)]
+    ReleaseOwned,
     BlockOn,
     BlockOff,
 }
@@ -390,6 +404,8 @@ pub struct Connection {
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
+    #[cfg(windows)]
+    host_pointer_feedback: bool,
     // by peer
     ip: String,
     // by peer
@@ -408,6 +424,8 @@ pub struct Connection {
     audio_sender: Option<MediaSender>,
     // audio by the remote peer/client
     tx_input: std_mpsc::Sender<MessageInput>,
+    #[cfg(windows)]
+    input_generation: Arc<AtomicU64>,
     // handle input messages
     video_ack_required: bool,
     server_audit_conn: String,
@@ -427,7 +445,7 @@ pub struct Connection {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios")))]
+    #[cfg(not(any(target_os = "ios", target_os = "windows")))]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -605,6 +623,8 @@ impl Connection {
             network_delay: 0,
             lock_after_session_end: false,
             show_remote_cursor: false,
+            #[cfg(windows)]
+            host_pointer_feedback: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
             multi_ui_session: false,
@@ -617,6 +637,8 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
             tx_input,
+            #[cfg(windows)]
+            input_generation: Default::default(),
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
@@ -634,7 +656,7 @@ impl Connection {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios")))]
+            #[cfg(not(any(target_os = "ios", target_os = "windows")))]
             pressed_modifiers: Default::default(),
             closed: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -709,7 +731,14 @@ impl Connection {
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(windows)]
+        {
+            let input_generation = conn.input_generation.clone();
+            std::thread::spawn(move || {
+                Self::handle_input(_rx_input, tx_cloned, id, input_generation)
+            });
+        }
+        #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
         std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
@@ -803,6 +832,11 @@ impl Connection {
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
                             if &name == "keyboard" {
+                                #[cfg(windows)]
+                                if !enabled && conn.peer_keyboard_enabled() {
+                                    conn.revoke_queued_input();
+                                    conn.set_host_pointer_feedback(false);
+                                }
                                 conn.keyboard = enabled;
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 if let Some(s) = conn.server.upgrade() {
@@ -1118,11 +1152,22 @@ impl Connection {
                             conn.retina.set_displays(&_pi.displays);
                         }
                         Some(message::Union::CursorPosition(pos)) => {
+                            #[cfg(windows)]
+                            let dedicated = pos.visible.enum_value_or_default() != BoolOption::NotSet;
+                            #[cfg(windows)]
+                            if dedicated && !conn.host_pointer_feedback {
+                                // Discard feedback queued before opt-out or permission revocation.
+                                continue;
+                            }
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             {
                                 if conn.follow_remote_cursor {
                                     conn.handle_cursor_switch_display(pos.clone()).await;
                                 }
+                            }
+                            #[cfg(windows)]
+                            if dedicated && !conn.follow_remote_cursor {
+                                conn.handle_cursor_switch_display(pos.clone()).await;
                             }
                             #[cfg(target_os = "macos")]
                             if let Some(new_msg) = conn.retina.on_cursor_pos(&pos, conn.display_idx) {
@@ -1251,7 +1296,12 @@ impl Connection {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(
+        receiver: std_mpsc::Receiver<MessageInput>,
+        tx: Sender,
+        #[cfg(windows)] conn_id: i32,
+        #[cfg(windows)] generation: Arc<AtomicU64>,
+    ) {
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -1260,34 +1310,46 @@ impl Connection {
         }
         #[cfg(target_os = "macos")]
         reset_input_ondisconn();
+        #[cfg(windows)]
+        let inject_key = |msg: &KeyEvent| handle_key(msg, conn_id);
+        #[cfg(not(windows))]
+        let inject_key = handle_key;
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
-                    MessageInput::Mouse(mouse_input) => {
-                        handle_mouse(
-                            &mouse_input.msg,
-                            mouse_input.conn_id,
-                            mouse_input.username,
-                            mouse_input.argb,
-                            mouse_input.simulate,
-                            mouse_input.show_cursor,
-                        );
-                    }
-                    MessageInput::Key((mut msg, press)) => {
-                        // Set the press state to false, use `down` only in `handle_key()`.
-                        msg.press = false;
-                        if press {
-                            msg.down = true;
+                    MessageInput::Event(queued) => {
+                        #[cfg(windows)]
+                        if queued.generation != generation.load(Ordering::SeqCst) {
+                            continue;
                         }
-                        handle_key(&msg);
-                        if press {
-                            msg.down = false;
-                            handle_key(&msg);
+                        match queued.input {
+                            InputEvent::Mouse(mouse_input) => {
+                                handle_mouse(
+                                    &mouse_input.msg,
+                                    mouse_input.conn_id,
+                                    mouse_input.username,
+                                    mouse_input.argb,
+                                    mouse_input.simulate,
+                                    mouse_input.show_cursor,
+                                );
+                            }
+                            InputEvent::Key(mut msg, press) => {
+                                // Use `down` only in `handle_key()`.
+                                msg.press = false;
+                                if press {
+                                    msg.down = true;
+                                }
+                                inject_key(&msg);
+                                if press {
+                                    msg.down = false;
+                                    inject_key(&msg);
+                                }
+                            }
+                            InputEvent::Pointer(msg, id) => handle_pointer(&msg, id),
                         }
                     }
-                    MessageInput::Pointer((msg, id)) => {
-                        handle_pointer(&msg, id);
-                    }
+                    #[cfg(windows)]
+                    MessageInput::ReleaseOwned => portable_client::release_owned_input(conn_id),
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
@@ -1981,6 +2043,7 @@ impl Connection {
         }
         #[cfg(target_os = "windows")]
         {
+            platform_additions.insert("host_pointer_feedback".into(), json!(true));
             platform_additions.insert(
                 "is_installed".into(),
                 json!(crate::platform::is_installed()),
@@ -2270,6 +2333,10 @@ impl Connection {
                 if !self.show_remote_cursor {
                     noperms.push(NAME_POS);
                 }
+                #[cfg(windows)]
+                if !self.host_pointer_feedback {
+                    noperms.push(NAME_HOST_POINTER_FEEDBACK);
+                }
                 if !self.follow_remote_window {
                     noperms.push(NAME_WINDOW_FOCUS);
                 }
@@ -2288,6 +2355,10 @@ impl Connection {
                 let _h = try_start_record_cursor_pos();
                 self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
                 s.try_add_monitor_service(self.display_idx);
+                #[cfg(windows)]
+                if self.host_pointer_feedback && !s.contains(NAME_HOST_POINTER_FEEDBACK) {
+                    s.add_service(new_host_pointer_feedback());
+                }
                 s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
             }
         }
@@ -2343,6 +2414,24 @@ impl Connection {
 
     fn peer_keyboard_enabled(&self) -> bool {
         self.keyboard && !self.disable_keyboard
+    }
+
+    #[cfg(windows)]
+    fn set_host_pointer_feedback(&mut self, enabled: bool) {
+        if enabled && !self.peer_keyboard_enabled() {
+            return;
+        }
+        self.host_pointer_feedback = enabled;
+        if !self.services_subed {
+            return;
+        }
+        if let Some(s) = self.server.upgrade() {
+            let mut s = s.write().unwrap();
+            if enabled && !s.contains(NAME_HOST_POINTER_FEEDBACK) {
+                s.add_service(new_host_pointer_feedback());
+            }
+            s.subscribe(NAME_HOST_POINTER_FEEDBACK, self.inner.clone(), enabled);
+        }
     }
 
     fn clipboard_enabled(&self) -> bool {
@@ -2455,24 +2544,20 @@ impl Connection {
         simulate: bool,
         show_cursor: bool,
     ) {
-        self.tx_input
-            .send(MessageInput::Mouse(InputMouse {
-                msg,
-                conn_id,
-                username,
-                argb,
-                simulate,
-                show_cursor,
-            }))
-            .ok();
+        self.queue_input(InputEvent::Mouse(InputMouse {
+            msg,
+            conn_id,
+            username,
+            argb,
+            simulate,
+            show_cursor,
+        }));
     }
 
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn input_pointer(&self, msg: PointerDeviceEvent, conn_id: i32) {
-        self.tx_input
-            .send(MessageInput::Pointer((msg, conn_id)))
-            .ok();
+        self.queue_input(InputEvent::Pointer(msg, conn_id));
     }
 
     #[inline]
@@ -2480,7 +2565,26 @@ impl Connection {
     fn input_key(&self, msg: KeyEvent, press: bool) {
         // to-do: if is the legacy mode, and the key is function key "LockScreen".
         // Switch to the primary display.
-        self.tx_input.send(MessageInput::Key((msg, press))).ok();
+        self.queue_input(InputEvent::Key(msg, press));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn queue_input(&self, input: InputEvent) {
+        self.tx_input
+            .send(MessageInput::Event(QueuedInput {
+                input,
+                #[cfg(windows)]
+                generation: self.input_generation.load(Ordering::SeqCst),
+            }))
+            .ok();
+    }
+
+    #[cfg(windows)]
+    fn revoke_queued_input(&self) {
+        // Invalidate work still queued ahead of ReleaseOwned as well. After a later grant,
+        // messages from the new generation are behind this release in the worker's FIFO.
+        self.input_generation.fetch_add(1, Ordering::SeqCst);
+        self.tx_input.send(MessageInput::ReleaseOwned).ok();
     }
 
     // Auto Login: the password and Return the client would otherwise type itself, typed only if a
@@ -3341,6 +3445,7 @@ impl Connection {
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
 
+                        #[cfg(not(windows))]
                         let key = match me.mode.enum_value() {
                             Ok(KeyboardMode::Map) => {
                                 Some(crate::keyboard::keycode_to_rdev_key(me.chr()))
@@ -3360,12 +3465,16 @@ impl Connection {
                         // fix unexpected repeating key on remote linux, seems also fix abnormal alt/shift, which
                         // make sure all key are released
                         // https://github.com/rustdesk/rustdesk/issues/6793
+                        #[cfg(not(windows))]
                         let is_press = if cfg!(target_os = "linux") {
                             (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some())
                         } else {
                             me.press
                         };
+                        #[cfg(windows)]
+                        let is_press = me.press;
 
+                        #[cfg(not(windows))]
                         if let Some(key) = key {
                             if is_press {
                                 self.pressed_modifiers.insert(key);
@@ -5050,6 +5159,11 @@ impl Connection {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
+                #[cfg(windows)]
+                if q == BoolOption::Yes && self.peer_keyboard_enabled() {
+                    self.revoke_queued_input();
+                    self.set_host_pointer_feedback(false);
+                }
                 self.disable_keyboard = q == BoolOption::Yes;
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
@@ -5069,6 +5183,14 @@ impl Connection {
                         self.peer_keyboard_enabled() || self.show_remote_cursor,
                     );
                 }
+            }
+        }
+        #[cfg(windows)]
+        if self.authed_conn_type() == Some(AuthConnType::Remote) {
+            match o.host_pointer_feedback.enum_value() {
+                Ok(BoolOption::Yes) => self.set_host_pointer_feedback(true),
+                Ok(BoolOption::No) => self.set_host_pointer_feedback(false),
+                _ => {}
             }
         }
         // For compatibility with old versions ( < 1.2.4 ).
@@ -5306,6 +5428,11 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(windows)]
+        {
+            self.revoke_queued_input();
+            self.set_host_pointer_feedback(false);
+        }
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
@@ -5719,7 +5846,7 @@ impl Connection {
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn release_pressed_modifiers(&mut self) {
         for modifier in self.pressed_modifiers.iter() {
             rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
@@ -6010,6 +6137,7 @@ impl Connection {
             && Self::is_bool_option_not_set(option.disable_camera)
             && Self::is_bool_option_not_set(option.terminal_persistent)
             && Self::is_bool_option_not_set(option.show_my_cursor)
+            && Self::is_bool_option_not_set(option.host_pointer_feedback)
     }
 
     fn is_connection_housekeeping_message(msg: &Message) -> bool {
@@ -6151,7 +6279,8 @@ impl Connection {
             && Self::is_bool_option_not_set(option.follow_remote_window)
             && Self::is_bool_option_not_set(option.disable_camera)
             && Self::is_bool_option_not_set(option.terminal_persistent)
-            && Self::is_bool_option_not_set(option.show_my_cursor))
+            && Self::is_bool_option_not_set(option.show_my_cursor)
+            && Self::is_bool_option_not_set(option.host_pointer_feedback))
     }
 
     fn option_has_non_terminal_login_field(option: &OptionMessage) -> bool {
@@ -6171,6 +6300,7 @@ impl Connection {
             || !Self::is_bool_option_not_set(option.follow_remote_window)
             || !Self::is_bool_option_not_set(option.disable_camera)
             || !Self::is_bool_option_not_set(option.show_my_cursor)
+            || !Self::is_bool_option_not_set(option.host_pointer_feedback)
     }
 
     fn option_has_any_field(option: &OptionMessage) -> bool {
@@ -6763,8 +6893,13 @@ impl Default for PortableState {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.release_pressed_modifiers();
+        #[cfg(windows)]
+        if !self.closed {
+            self.revoke_queued_input();
+            self.set_host_pointer_feedback(false);
+        }
 
         if let Some(s) = self.terminal_generic_service.as_ref() {
             s.join();

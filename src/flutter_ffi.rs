@@ -634,6 +634,34 @@ pub fn session_handle_flutter_key_event(
     }
 }
 
+// The Android native capture stream supplies physical HID usages. Keep this
+// independent of the session's soft-keyboard/translated text input mode.
+pub fn session_android_hardware_key(
+    session_id: SessionID,
+    usb_hid: i32,
+    lock_modes: i32,
+    down: bool,
+) -> SyncReturn<()> {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.handle_flutter_key_event(session_id, "map", "", usb_hid, lock_modes, down);
+    }
+    SyncReturn(())
+}
+
+// Enqueue captured mouse events in the same order as hardware keys, including
+// key/button releases immediately before closing a session.
+pub fn session_android_hardware_mouse(session_id: SessionID, msg: String) -> SyncReturn<()> {
+    session_send_mouse(session_id, msg);
+    SyncReturn(())
+}
+
+pub fn session_set_host_pointer_feedback(session_id: SessionID, enabled: bool) -> SyncReturn<()> {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.set_host_pointer_feedback(enabled);
+    }
+    SyncReturn(())
+}
+
 pub fn session_handle_flutter_raw_key_event(
     session_id: SessionID,
     name: String,

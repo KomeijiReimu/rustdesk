@@ -235,6 +235,7 @@ class ChatModel with ChangeNotifier {
     });
     overlayState.insert(overlay);
     chatWindowOverlayEntry = overlay;
+    notifyListeners();
     if (isMobile && !requestSoftKeyboard) {
       inputNode.addListener(_updateChatInputControl);
       _updateChatInputControl();
@@ -247,6 +248,7 @@ class ChatModel with ChangeNotifier {
       _blockableOverlayState.setMiddleBlocked(false);
       chatWindowOverlayEntry!.remove();
       chatWindowOverlayEntry = null;
+      notifyListeners();
       _softKeyboardRequested.value = false;
       inputNode.removeListener(_updateChatInputControl);
       _restoreChatInputControl();

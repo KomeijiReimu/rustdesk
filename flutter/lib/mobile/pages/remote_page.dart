@@ -23,6 +23,7 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
+import '../android_hardware_input.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -106,6 +107,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
+  AndroidHardwareInput? _androidHardwareInput;
+  Worker? _hardwareImageWorker;
+  bool _hardwareRouteCurrent = false;
+  bool _hardwareSyncScheduled = false;
+  bool _hardwareKeyboardPrompted = false;
+  bool _hardwareKeyboardPromptOpen = false;
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
@@ -182,10 +189,107 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (gFFI.ffiModel.pi.isSet.value) {
       _initWaylandKeyboardGateIfNeeded();
     }
+    if (isAndroid) {
+      _androidHardwareInput = AndroidHardwareInput(
+          inputModel, gFFI.cursorModel, _promptForHardwareKeyboard);
+      _physicalFocusNode.addListener(_syncHardwareInput);
+      gFFI.ffiModel.addListener(_syncHardwareInput);
+      gFFI.chatModel.addListener(_syncHardwareInput);
+      gFFI.dialogManager.hasOpenDialogs.addListener(_syncHardwareInput);
+      _hardwareImageWorker =
+          ever(gFFI.ffiModel.waitForFirstImage, (_) => _syncHardwareInput());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_androidHardwareInput != null) {
+      _hardwareRouteCurrent = ModalRoute.of(context)?.isCurrent == true;
+      _scheduleHardwareInputSync();
+    }
+  }
+
+  void _scheduleHardwareInputSync() {
+    if (_androidHardwareInput == null || _hardwareSyncScheduled) return;
+    _hardwareSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _hardwareSyncScheduled = false;
+      if (mounted) _syncHardwareInput();
+    });
+  }
+
+  void _syncHardwareInput() {
+    final hardware = _androidHardwareInput;
+    if (hardware == null || !mounted) return;
+    final model = gFFI.ffiModel;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    hardware.setActive(
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+            _hardwareRouteCurrent &&
+            _physicalFocusNode.hasPrimaryFocus &&
+            model.pi.isSet.value &&
+            model.pi.platform == kPeerPlatformWindows &&
+            !model.waitForFirstImage.value &&
+            model.keyboard &&
+            !model.viewOnly &&
+            !_showEdit &&
+            !_showGestureHelp &&
+            !_hardwareKeyboardPromptOpen &&
+            !keyboardVisibilityController.isVisible &&
+            !gFFI.dialogManager.hasOpenDialogs.value &&
+            gFFI.chatModel.chatWindowOverlayEntry == null,
+        capturePointer:
+            model.pi.platformAdditions['host_pointer_feedback'] == true);
+  }
+
+  void _promptForHardwareKeyboard() async {
+    if (!mounted || _hardwareKeyboardPrompted) return;
+    _hardwareKeyboardPrompted = true;
+    _hardwareKeyboardPromptOpen = true;
+    _syncHardwareInput();
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(translate('Physical keyboard shortcuts')),
+        content: Text(translate(
+            'Allow RustDesk to send physical keys to the connected computer. '
+            'Keys are only handled while the remote canvas has focus.')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(translate('Cancel'))),
+          TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(translate('Open accessibility settings'))),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (accepted == true) {
+      try {
+        await _androidHardwareInput?.openKeyboardSettings();
+      } on PlatformException catch (error) {
+        debugPrint(
+            'Opening Android accessibility settings failed: ${error.code}');
+        showToast(translate('Failed'));
+      }
+    }
+    _hardwareKeyboardPromptOpen = false;
+    if (mounted) _syncHardwareInput();
   }
 
   @override
   Future<void> dispose() async {
+    if (_androidHardwareInput != null) {
+      _physicalFocusNode.removeListener(_syncHardwareInput);
+      gFFI.ffiModel.removeListener(_syncHardwareInput);
+      gFFI.chatModel.removeListener(_syncHardwareInput);
+      gFFI.dialogManager.hasOpenDialogs.removeListener(_syncHardwareInput);
+      _hardwareImageWorker?.dispose();
+      _androidHardwareInput!.dispose();
+      _androidHardwareInput = null;
+    }
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -225,6 +329,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _syncHardwareInput();
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
     }
@@ -318,6 +423,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     // update for Scaffold
     setState(() {});
+    _syncHardwareInput();
   }
 
   void _handleIOSSoftKeyboardInput(String newValue) {
@@ -490,6 +596,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    _scheduleHardwareInputSync();
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
@@ -566,7 +673,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                               return Container(
                                 color: MyTheme.canvasColor,
-                                child: inputModel.isPhysicalMouse.value
+                                child: inputModel.isPhysicalMouse.value &&
+                                        !gFFI.cursorModel.hostPointerFeedback
+                                            .value
                                     ? getBodyForMobile()
                                     : RawTouchGestureDetectorRegion(
                                         child: getBodyForMobile(),
@@ -704,7 +813,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid &&
       !gFFI.canvasModel.cursorEmbedded &&
-      !gFFI.inputModel.relativeMouseMode.value;
+      (gFFI.cursorModel.hostPointerFeedback.value ||
+          !gFFI.inputModel.relativeMouseMode.value);
 
   Widget getBodyForMobile() {
     return Container(
@@ -1234,6 +1344,9 @@ class CursorPaint extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final m = Provider.of<CursorModel>(context);
+    if (m.hostPointerFeedback.value && !m.hostPointerVisible) {
+      return const SizedBox.shrink();
+    }
     final c = Provider.of<CanvasModel>(context);
     final ffiModel = Provider.of<FfiModel>(context);
     final s = c.scale;

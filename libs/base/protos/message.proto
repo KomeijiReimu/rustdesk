@@ -328,6 +328,8 @@ message CursorData {
 message CursorPosition {
   sint32 x = 1;
   sint32 y = 2;
+  // NotSet for legacy cursor position messages.
+  OptionMessage.BoolOption visible = 3;
 }
 
 message Hash {
@@ -700,6 +702,7 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  BoolOption host_pointer_feedback = 20;
 }
 
 message TestDelay {

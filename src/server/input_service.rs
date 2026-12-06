@@ -44,6 +44,9 @@ impl super::service::Reset for StateCursor {
         *self = Default::default();
         CURSOR_SHAPES.lock().unwrap().clear();
         crate::platform::reset_input_cache();
+        // Windows releases at the input worker's connection boundary, not when the
+        // last subscriber to a cursor shape happens to go away.
+        #[cfg(not(windows))]
         fix_key_down_timeout(true);
     }
 }
@@ -299,6 +302,8 @@ fn should_disable_numlock(evt: &KeyEvent) -> bool {
 
 pub const NAME_CURSOR: &'static str = "mouse_cursor";
 pub const NAME_POS: &'static str = "mouse_pos";
+#[cfg(windows)]
+pub(super) const NAME_HOST_POINTER_FEEDBACK: &str = "host_pointer_feedback";
 pub const NAME_WINDOW_FOCUS: &'static str = "window_focus";
 #[derive(Clone)]
 pub struct MouseCursorService {
@@ -337,6 +342,85 @@ pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
     GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, run_pos);
     svc.sp
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct HostPointerFeedbackSub {
+    inner: ConnInner,
+    last: Option<Arc<Message>>,
+}
+
+#[cfg(windows)]
+impl From<ConnInner> for HostPointerFeedbackSub {
+    fn from(inner: ConnInner) -> Self {
+        Self { inner, last: None }
+    }
+}
+
+#[cfg(windows)]
+impl Subscriber for HostPointerFeedbackSub {
+    fn id(&self) -> i32 {
+        self.inner.id()
+    }
+
+    fn send(&mut self, msg: Arc<Message>) {
+        // Each new subscriber receives the first authoritative sample, even if
+        // the cursor has not changed since the other subscribers' last sample.
+        if !self.last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &msg)) {
+            self.inner.send(msg.clone());
+            self.last = Some(msg);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct StateHostPointerFeedback {
+    last: Option<((i32, i32, bool), Arc<Message>)>,
+    portable_sample: i32,
+}
+
+#[cfg(windows)]
+impl super::service::Reset for StateHostPointerFeedback {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn new_host_pointer_feedback() -> Box<dyn Service> {
+    use option_message::BoolOption;
+
+    let svc = Box::new(ServiceTmpl::<HostPointerFeedbackSub>::new(
+        NAME_HOST_POINTER_FEEDBACK.to_owned(),
+        false,
+    ));
+    ServiceTmpl::repeat::<StateHostPointerFeedback, _, _>(&svc, 33, |sp, state| {
+        let Some(sample @ (x, y, visible)) =
+            crate::platform::windows::get_host_pointer_feedback(&mut state.portable_sample)?
+        else {
+            return Ok(());
+        };
+        let msg = match &state.last {
+            Some((last, msg)) if *last == sample => msg.clone(),
+            _ => {
+                let mut msg = Message::new();
+                msg.set_cursor_position(CursorPosition {
+                    x,
+                    y,
+                    visible: if visible { BoolOption::Yes } else { BoolOption::No }.into(),
+                    ..Default::default()
+                });
+                let msg = Arc::new(msg);
+                state.last = Some((sample, msg.clone()));
+                msg
+            }
+        };
+        sp.send_shared(msg);
+        Ok(())
+    });
+    svc
 }
 
 pub fn new_window_focus() -> GenericService {
@@ -494,6 +578,92 @@ fn run_window_focus(sp: EmptyExtraFieldService, state: &mut StateWindowFocus) ->
 enum KeysDown {
     RdevKey(RawKey),
     EnigoKey(u64),
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WindowsHeldInput {
+    Key(KeysDown),
+    Button(i32),
+}
+
+#[cfg(windows)]
+lazy_static::lazy_static! {
+    static ref WINDOWS_HELD_INPUT: Mutex<HashMap<WindowsHeldInput, i32>> = Default::default();
+}
+
+#[cfg(windows)]
+thread_local! {
+    // The local input worker and the portable helper both inject a key synchronously.
+    static WINDOWS_KEY_OWNER: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+fn windows_owned_key(record: KeysDown, down: bool, inject: impl FnOnce() -> bool) -> bool {
+    let mut held = WINDOWS_HELD_INPUT.lock().unwrap();
+    if !inject() {
+        return false;
+    }
+    record_pressed_key(record, down);
+    let input = WindowsHeldInput::Key(record);
+    if down {
+        if let Some(conn) = WINDOWS_KEY_OWNER.with(|owner| owner.get()) {
+            held.insert(input, conn);
+        }
+    } else {
+        held.remove(&input);
+    }
+    true
+}
+
+#[cfg(windows)]
+fn windows_mouse_button(buttons: i32) -> Option<MouseButton> {
+    match buttons {
+        MOUSE_BUTTON_LEFT => Some(MouseButton::Left),
+        MOUSE_BUTTON_RIGHT => Some(MouseButton::Right),
+        MOUSE_BUTTON_WHEEL => Some(MouseButton::Middle),
+        MOUSE_BUTTON_BACK => Some(MouseButton::Back),
+        MOUSE_BUTTON_FORWARD => Some(MouseButton::Forward),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn release_windows_input(conn: Option<i32>) {
+    let mut en = ENIGO.lock().unwrap();
+    let mut held = WINDOWS_HELD_INPUT.lock().unwrap();
+    if !held.values().any(|owner| conn.is_none() || Some(*owner) == conn) {
+        return;
+    }
+    crate::platform::windows::try_change_desktop();
+    held.retain(|input, owner| {
+        if conn.is_some_and(|conn| *owner != conn) {
+            return true;
+        }
+        match *input {
+            WindowsHeldInput::Key(record) => {
+                // The existing timeout watchdog may have already released the key.
+                if KEYS_DOWN.lock().unwrap().remove(&record).is_some() {
+                    match record {
+                        KeysDown::RdevKey(raw) => {
+                            simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw)));
+                        }
+                        KeysDown::EnigoKey(key) => {
+                            if let Some(key) = record_key_to_key(key) {
+                                en.key_up(key);
+                            }
+                        }
+                    }
+                }
+            }
+            WindowsHeldInput::Button(buttons) => {
+                if let Some(button) = windows_mouse_button(buttons) {
+                    en.mouse_up(button);
+                }
+            }
+        }
+        false
+    });
 }
 
 lazy_static::lazy_static! {
@@ -1374,6 +1544,25 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
                 };
             }
         }
+        #[cfg(windows)]
+        MOUSE_TYPE_DOWN | MOUSE_TYPE_UP => {
+            if let Some(button) = windows_mouse_button(buttons) {
+                let mut held = WINDOWS_HELD_INPUT.lock().unwrap();
+                let input = WindowsHeldInput::Button(buttons);
+                if evt_type == MOUSE_TYPE_DOWN {
+                    match en.mouse_down(button) {
+                        Ok(()) => {
+                            held.insert(input, conn);
+                        }
+                        Err(err) => log::error!("Could not press mouse button: {err:?}"),
+                    }
+                } else {
+                    en.mouse_up(button);
+                    held.remove(&input);
+                }
+            }
+        }
+        #[cfg(not(windows))]
         MOUSE_TYPE_DOWN => match buttons {
             MOUSE_BUTTON_LEFT => {
                 allow_err!(en.mouse_down(MouseButton::Left));
@@ -1392,6 +1581,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             }
             _ => {}
         },
+        #[cfg(not(windows))]
         MOUSE_TYPE_UP => match buttons {
             MOUSE_BUTTON_LEFT => {
                 en.mouse_up(MouseButton::Left);
@@ -1584,8 +1774,17 @@ pub fn handle_key(evt: &KeyEvent) {
 
 #[inline]
 #[cfg(target_os = "windows")]
-pub fn handle_key(evt: &KeyEvent) {
-    crate::portable_service::client::handle_key(evt);
+pub fn handle_key(evt: &KeyEvent, conn: i32) {
+    crate::portable_service::client::handle_key(evt, conn);
+}
+
+#[cfg(windows)]
+pub(super) fn handle_windows_key(evt: &KeyEvent, conn: i32) {
+    WINDOWS_KEY_OWNER.with(|owner| {
+        owner.set(Some(conn));
+        handle_key_(evt);
+        owner.set(None);
+    });
 }
 
 #[inline]
@@ -1630,26 +1829,49 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     let rawkey = RawKey::MacVirtualKeycode(code);
 
     // map mode(1): Send keycode according to the peer platform.
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
-
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
     } else {
         EventType::KeyRelease(RdevKey::RawKey(rawkey))
     };
-    simulate_(&event_type);
+    #[cfg(windows)]
+    windows_owned_key(KeysDown::RdevKey(rawkey), keydown, || {
+        simulate_windows_key(&event_type)
+    });
+    #[cfg(not(windows))]
+    {
+        record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+        simulate_(&event_type);
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn sim_rdev_rawkey_virtual(code: u32, keydown: bool) {
     let rawkey = RawKey::WinVirtualKeycode(code);
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
     } else {
         EventType::KeyRelease(RdevKey::RawKey(rawkey))
     };
-    simulate_(&event_type);
+    let scan = rdev::vk_to_scancode(code as _);
+    let record = if scan == 0 {
+        rawkey
+    } else {
+        RawKey::ScanCode(scan as _)
+    };
+    windows_owned_key(KeysDown::RdevKey(record), keydown, || {
+        simulate_windows_key(&event_type)
+    });
+}
+
+#[cfg(windows)]
+fn simulate_windows_key(event_type: &EventType) -> bool {
+    if rdev::simulate(event_type).is_ok() {
+        true
+    } else {
+        log::error!("Could not send {event_type:?}");
+        false
+    }
 }
 
 #[inline]
@@ -1832,6 +2054,7 @@ fn sync_modifiers(en: &mut Enigo, key_event: &KeyEvent, _to_release: &mut Vec<Ke
     }
 }
 
+#[cfg(not(windows))]
 fn process_control_key(en: &mut Enigo, ck: &EnumOrUnknown<ControlKey>, down: bool) {
     if let Some(key) = control_key_value_to_key(ck.value()) {
         if down {
@@ -1887,8 +2110,16 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
 
     let key = char_value_to_key(chr);
 
+    #[cfg(windows)]
+    let inject_down = |en: &mut Enigo| {
+        windows_owned_key(KeysDown::EnigoKey(chr as u64 + KEY_CHAR_START), down, || {
+            en.key_down(key).is_ok()
+        })
+    };
+    #[cfg(not(windows))]
+    let inject_down = |en: &mut Enigo| en.key_down(key).is_ok();
     if down {
-        if en.key_down(key).is_ok() {
+        if inject_down(en) {
         } else {
             if let Ok(chr) = char::try_from(chr) {
                 let mut s = chr.to_string();
@@ -1899,6 +2130,12 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
             };
         }
     } else {
+        #[cfg(windows)]
+        windows_owned_key(KeysDown::EnigoKey(chr as u64 + KEY_CHAR_START), down, || {
+            en.key_up(key);
+            true
+        });
+        #[cfg(not(windows))]
         en.key_up(key);
     }
 }
@@ -2217,11 +2454,32 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
     match evt.union {
         Some(key_event::Union::ControlKey(ck)) => {
             if is_function_key(&ck) {
+                #[cfg(windows)]
+                release_keys(&mut en, &to_release);
                 return;
             }
-            let record_key = ck.value() as u64;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
-            process_control_key(&mut en, &ck, down)
+            #[cfg(windows)]
+            if let Some(key) = control_key_value_to_key(ck.value()) {
+                let code = if ck.value() == ControlKey::Menu.value() {
+                    ControlKey::Alt.value()
+                } else {
+                    ck.value()
+                };
+                windows_owned_key(KeysDown::EnigoKey(code as u64), down, || {
+                    if down {
+                        en.key_down(key).is_ok()
+                    } else {
+                        en.key_up(key);
+                        true
+                    }
+                });
+            }
+            #[cfg(not(windows))]
+            {
+                let record_key = ck.value() as u64;
+                record_pressed_key(KeysDown::EnigoKey(record_key), down);
+                process_control_key(&mut en, &ck, down);
+            }
         }
         Some(key_event::Union::Chr(chr)) => {
             // For character input in Legacy mode, we need to release Shift first.
@@ -2231,8 +2489,8 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             #[cfg(target_os = "linux")]
             release_shift_for_char_input(&mut en);
 
-            let record_key = chr as u64 + KEY_CHAR_START;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
+            #[cfg(not(windows))]
+            record_pressed_key(KeysDown::EnigoKey(chr as u64 + KEY_CHAR_START), down);
             process_chr(&mut en, chr, down, has_hotkey_modifiers(evt))
         }
         Some(key_event::Union::Unicode(chr)) => {
@@ -2408,7 +2666,12 @@ fn simulate_win2win_hotkey(code: u32, down: bool) {
 
     let keycode: u16 = ((code >> 16) & 0x0000FFFF) as u16;
     let scan = rdev::vk_to_scancode(keycode as _);
-    allow_err!(rdev::simulate_code(None, Some(scan), down));
+    windows_owned_key(KeysDown::RdevKey(RawKey::ScanCode(scan as _)), down, || {
+        let result = rdev::simulate_code(None, Some(scan), down);
+        let ok = result.is_ok();
+        allow_err!(result);
+        ok
+    });
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

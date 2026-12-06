@@ -201,8 +201,7 @@ pub fn reset_input_cache() {}
 
 pub fn get_cursor() -> ResultType<Option<u64>> {
     unsafe {
-        #[allow(invalid_value)]
-        let mut ci: CURSORINFO = mem::MaybeUninit::uninit().assume_init();
+        let mut ci: CURSORINFO = mem::zeroed();
         ci.cbSize = std::mem::size_of::<CURSORINFO>() as _;
         if crate::portable_service::client::get_cursor_info(&mut ci) == FALSE {
             return Err(io::Error::last_os_error().into());
@@ -213,6 +212,19 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
             Ok(Some(ci.hCursor as _))
         }
     }
+}
+
+pub(crate) fn get_host_pointer_feedback(sample: &mut i32) -> ResultType<Option<(i32, i32, bool)>> {
+    let mut ci: CURSORINFO = unsafe { mem::zeroed() };
+    ci.cbSize = mem::size_of::<CURSORINFO>() as _;
+    if !crate::portable_service::client::get_cursor_info_for_feedback(&mut ci, sample)? {
+        return Ok(None);
+    }
+    Ok(Some((
+        ci.ptScreenPos.x,
+        ci.ptScreenPos.y,
+        ci.flags & CURSOR_SHOWING != 0,
+    )))
 }
 
 struct IconInfo(ICONINFO);

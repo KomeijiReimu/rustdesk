@@ -474,6 +474,7 @@ class InputModel {
 
   // Relative mouse mode (for games/3D apps).
   final relativeMouseMode = false.obs;
+  bool androidHardwareMouseCaptured = false;
   late final RelativeMouseModel _relativeMouse;
   // Callback to cancel external throttle timer when relative mouse mode is disabled.
   VoidCallback? onRelativeMouseModeDisabled;
@@ -1602,6 +1603,9 @@ class InputModel {
   }
 
   void onPointHoverImage(PointerHoverEvent e) {
+    if (androidHardwareMouseCaptured && e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     _stopFling = true;
     if (isViewOnly && !showMyCursor) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1829,6 +1833,9 @@ class InputModel {
   }
 
   void onPointDownImage(PointerDownEvent e) {
+    if (androidHardwareMouseCaptured && e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -1874,6 +1881,9 @@ class InputModel {
   }
 
   void onPointUpImage(PointerUpEvent e) {
+    if (androidHardwareMouseCaptured && e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -1897,6 +1907,9 @@ class InputModel {
   }
 
   void onPointMoveImage(PointerMoveEvent e) {
+    if (androidHardwareMouseCaptured && e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1973,6 +1986,9 @@ class InputModel {
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
+    if (androidHardwareMouseCaptured && e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {

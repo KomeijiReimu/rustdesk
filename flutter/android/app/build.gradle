@@ -13,6 +13,7 @@ def keystorePropertiesFile = rootProject.file('key.properties')
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
+def debugSignRelease = providers.gradleProperty('rustdeskDebugSignRelease').getOrElse('false').toBoolean()
 
 def localProperties = new Properties()
 def localPropertiesFile = rootProject.file('local.properties')
@@ -83,7 +84,11 @@ protobuf {
 
 android {
     namespace "com.carriez.flutter_hbb"
-    compileSdkVersion 36
+    compileSdk {
+        version = release(36) {
+            it.minorApiLevel = 1
+        }
+    }
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
 
@@ -117,9 +122,8 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig signingConfigs.release
+            // CI can opt into debug signing without changing the normal release keystore.
+            signingConfig(debugSignRelease ? signingConfigs.debug : signingConfigs.release)
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules'
         }
     }
