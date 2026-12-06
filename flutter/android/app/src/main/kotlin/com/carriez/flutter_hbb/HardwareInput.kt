@@ -130,7 +130,10 @@ internal class HardwareInput(private val activity: MainActivity, messenger: Bina
         }
         if (!nativeKeyboard && !HardwareKeyboardService.connected &&
             authorizationGeneration != generation && InputDevice.getDeviceIds().any { id ->
-                InputDevice.getDevice(id)?.let { !it.isVirtual && it.isFullKeyboard } == true
+                InputDevice.getDevice(id)?.let {
+                    !it.isVirtual && it.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
+                        it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+                } == true
             }) {
             authorizationGeneration = generation
             channel.invokeMethod("keyboardAuthorizationRequired", mapOf("generation" to generation))

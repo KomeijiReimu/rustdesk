@@ -397,20 +397,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         gFFI.invokeMethod("enable_soft_keyboard", false);
       }
 
-      // Android's Back gesture can close the IME without the toolbar button.
-      // Give focus back to the canvas so that the physical devices resume.
-      if (isAndroid &&
-          _showEdit &&
-          _hardwareRouteCurrent &&
-          gFFI.ffiModel.pi.platform == kPeerPlatformWindows &&
-          gFFI.chatModel.chatWindowOverlayEntry == null &&
-          !gFFI.dialogManager.hasOpenDialogs.value) {
-        _timer?.cancel();
-        _showEdit = false;
-        _mobileFocusNode.unfocus();
-        _physicalFocusNode.requestFocus();
-      }
-
       // Workaround for iOS: physical keyboard input fails after virtual keyboard is hidden
       // https://github.com/flutter/flutter/issues/39900
       // https://github.com/rustdesk/rustdesk/discussions/11843#discussioncomment-13499698 - Virtual keyboard issue

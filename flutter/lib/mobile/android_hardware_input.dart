@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' show Offset;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -121,6 +120,8 @@ class AndroidHardwareInput {
           if ((args['repeat'] as int? ?? 0) > 0) _sendKey(held, true);
           return;
         }
+        // Keep Flutter's Android scan-code mapping for events intercepted before its engine.
+        // ignore: deprecated_member_use
         final hid = RawKeyEventDataAndroid(scanCode: scan, keyCode: keyCode)
             .physicalKey
             .usbHidUsage;
@@ -131,8 +132,9 @@ class AndroidHardwareInput {
         if (!alreadyHeld) _sendKey(usage, true);
       } else {
         final usage = _keys.remove(id);
-        if (usage != null && !_keys.containsValue(usage))
+        if (usage != null && !_keys.containsValue(usage)) {
           _sendKey(usage, false);
+        }
       }
       return;
     }
@@ -185,14 +187,18 @@ class AndroidHardwareInput {
   void _sendMouse(Map<String, dynamic> event) {
     // Key and mouse packets are queued in event order. The Windows button-down
     // path uses this snapshot to reconcile modifiers before injecting the click.
-    if (_keys.containsValue(0xe0) || _keys.containsValue(0xe4))
+    if (_keys.containsValue(0xe0) || _keys.containsValue(0xe4)) {
       event['ctrl'] = 'true';
-    if (_keys.containsValue(0xe1) || _keys.containsValue(0xe5))
+    }
+    if (_keys.containsValue(0xe1) || _keys.containsValue(0xe5)) {
       event['shift'] = 'true';
-    if (_keys.containsValue(0xe2) || _keys.containsValue(0xe6))
+    }
+    if (_keys.containsValue(0xe2) || _keys.containsValue(0xe6)) {
       event['alt'] = 'true';
-    if (_keys.containsValue(0xe3) || _keys.containsValue(0xe7))
+    }
+    if (_keys.containsValue(0xe3) || _keys.containsValue(0xe7)) {
       event['command'] = 'true';
+    }
     bind.sessionAndroidHardwareMouse(
         sessionId: input.sessionId, msg: jsonEncode(input.modify(event)));
   }
