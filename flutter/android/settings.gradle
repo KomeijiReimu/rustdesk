@@ -24,13 +24,14 @@ plugins {
 
 include ":app"
 
-// desktop_drop 0.4.4 declares SDK 33, but its resolved AndroidX AARs require 34.
+// The resolved AndroidX AARs require SDK 34 even in older Flutter plugins.
 gradle.beforeProject { project ->
-    if (project.path == ':desktop_drop') {
-        project.pluginManager.withPlugin('com.android.library') {
-            project.androidComponents.finalizeDsl({ android ->
+    project.pluginManager.withPlugin('com.android.library') {
+        project.androidComponents.finalizeDsl({ android ->
+            def compileSdk = android.compileSdk
+            if (compileSdk != null && compileSdk < 34) {
                 android.compileSdk = 34
-            } as Action)
-        }
+            }
+        } as Action)
     }
 }
