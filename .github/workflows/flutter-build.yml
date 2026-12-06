@@ -1625,7 +1625,7 @@ jobs:
           ORG_GRADLE_PROJECT_rustdeskDebugSignRelease: 'true'
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
-          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-36.1"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platforms;android-36.1"
           test -s "$ANDROID_HOME/platforms/android-36.1/android.jar"
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
@@ -1836,7 +1836,7 @@ jobs:
           ORG_GRADLE_PROJECT_rustdeskDebugSignRelease: 'true'
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
-          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-36.1"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platforms;android-36.1"
           test -s "$ANDROID_HOME/platforms/android-36.1/android.jar"
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
