@@ -23,3 +23,14 @@ plugins {
 }
 
 include ":app"
+
+// desktop_drop 0.4.4 declares SDK 33, but its resolved AndroidX AARs require 34.
+gradle.beforeProject { project ->
+    if (project.path == ':desktop_drop') {
+        project.pluginManager.withPlugin('com.android.library') {
+            project.androidComponents.finalizeDsl({ android ->
+                android.compileSdk = 34
+            } as Action)
+        }
+    }
+}

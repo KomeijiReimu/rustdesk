@@ -966,16 +966,17 @@ class MainActivity : FlutterActivity() {
             if (mime_type.isNotEmpty()) {
                 codecObject.put("mime_type", mime_type)
                 val caps = codec.getCapabilitiesForType(mime_type)
+                val videoCaps = caps.videoCapabilities ?: return@forEach
                 if (codec.isEncoder) {
                     // Encoder's max_height and max_width are interchangeable
-                    if (!caps.videoCapabilities.isSizeSupported(w,h) && !caps.videoCapabilities.isSizeSupported(h,w)) {
+                    if (!videoCaps.isSizeSupported(w,h) && !videoCaps.isSizeSupported(h,w)) {
                         return@forEach
                     }
                 }
-                codecObject.put("min_width", caps.videoCapabilities.supportedWidths.lower)
-                codecObject.put("max_width", caps.videoCapabilities.supportedWidths.upper)
-                codecObject.put("min_height", caps.videoCapabilities.supportedHeights.lower)
-                codecObject.put("max_height", caps.videoCapabilities.supportedHeights.upper)
+                codecObject.put("min_width", videoCaps.supportedWidths.lower)
+                codecObject.put("max_width", videoCaps.supportedWidths.upper)
+                codecObject.put("min_height", videoCaps.supportedHeights.lower)
+                codecObject.put("max_height", videoCaps.supportedHeights.upper)
                 val surface = caps.colorFormats.contains(COLOR_FormatSurface);
                 codecObject.put("surface", surface)
                 val nv12 = caps.colorFormats.contains(COLOR_FormatYUV420SemiPlanar)
@@ -983,8 +984,8 @@ class MainActivity : FlutterActivity() {
                 if (!(nv12 || surface)) {
                     return@forEach
                 }
-                codecObject.put("min_bitrate", caps.videoCapabilities.bitrateRange.lower / 1000)
-                codecObject.put("max_bitrate", caps.videoCapabilities.bitrateRange.upper / 1000)
+                codecObject.put("min_bitrate", videoCaps.bitrateRange.lower / 1000)
+                codecObject.put("max_bitrate", videoCaps.bitrateRange.upper / 1000)
                 if (!codec.isEncoder) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         codecObject.put("low_latency", caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
