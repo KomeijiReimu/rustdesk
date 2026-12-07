@@ -200,11 +200,12 @@ jobs:
           compression-level: 0
 
   windows:
-    name: Windows (x64 portable)
+    name: Windows (x64 portable and MSI)
     needs: [generate-bridge, build-window-helper]
     runs-on: windows-2022
     env:
       PACKAGE_NAME: rustdesk-keymouse-windows-x64-portable-${{ github.sha }}
+      MSI_NAME: rustdesk-keymouse-windows-x64-installer-${{ github.sha }}
     steps:
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
@@ -316,5 +317,83 @@ jobs:
           path: |
             fork-artifacts/${{ env.PACKAGE_NAME }}.zip
             fork-artifacts/${{ env.PACKAGE_NAME }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+        with:
+          msbuild-architecture: x86
+
+      - name: Build x64 MSI from the verified release bundle
+        working-directory: res/msi
+        run: |
+          python preprocess.py --arp -d ../../flutter/build/windows/x64/runner/Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nuget restore msi.sln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msi = @(Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi -File)
+          if ($msi.Count -ne 1) { throw "Expected one Package.msi; found $($msi.Count)" }
+          Move-Item -LiteralPath $msi[0].FullName -Destination "../../fork-artifacts/$env:MSI_NAME.msi"
+
+      - name: Smoke-test the installed RustDesk service
+        id: msi-smoke
+        timeout-minutes: 5
+        working-directory: fork-artifacts
+        run: |
+          function Get-RustDeskService {
+            Get-CimInstance Win32_Service -Filter "Name = 'RustDesk'" -ErrorAction Stop
+          }
+          function Invoke-Installer($operation, $log) {
+            $arguments = "$operation `"$env:MSI_NAME.msi`" /qn /norestart /L*v `"$log`""
+            $result = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
+            Write-Host "msiexec $operation exit code: $($result.ExitCode)"
+            if ($result.ExitCode -notin 0, 3010) { throw "msiexec failed; see $log" }
+          }
+          if (Get-RustDeskService) { throw 'RustDesk service already present before install' }
+          Invoke-Installer /i install.log
+          try {
+            $exe = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              $service = Get-RustDeskService
+              if ($service.State -eq 'Running') { break }
+              Start-Sleep -Seconds 1
+            } while ((Get-Date) -lt $deadline)
+            $service | Format-List Name, State, StartMode, PathName | Out-Host
+            if ($service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or
+                $service.PathName -ne "`"$exe`" --service" -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
+              throw 'Expected a running automatic RustDesk service using the installed executable'
+            }
+          } finally {
+            Invoke-Installer /x uninstall.log
+            if (Get-RustDeskService) { throw 'RustDesk service still present after uninstall' }
+            Write-Host 'Verified RustDesk service removal'
+          }
+
+      - name: Preserve MSI logs on smoke test failure
+        if: failure() && steps.msi-smoke.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.MSI_NAME }}-logs
+          path: fork-artifacts/*.log
+
+      - name: Checksum tested MSI
+        working-directory: fork-artifacts
+        run: |
+          $name = "$env:MSI_NAME.msi"
+          $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -LiteralPath "$name.sha256" -Encoding ascii
+          Write-Host "SHA256: $hash  $name"
+
+      - name: Upload tested MSI and SHA256
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.MSI_NAME }}
+          path: |
+            fork-artifacts/${{ env.MSI_NAME }}.msi
+            fork-artifacts/${{ env.MSI_NAME }}.msi.sha256
           if-no-files-found: error
           compression-level: 0
