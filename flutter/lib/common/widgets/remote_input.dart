@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
@@ -102,6 +103,7 @@ class _RawTouchGestureDetectorRegionState
   // `onDoubleTap()` does not provide the position of the tap event.
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
+  VoidCallback? _finishAndroidDirectTouch;
   Offset _doubleFinerTapPosition = Offset.zero;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
@@ -115,9 +117,11 @@ class _RawTouchGestureDetectorRegionState
   InputModel get inputModel => widget.inputModel;
   bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
   bool get _androidDirectTouch =>
-      isAndroid &&
+      !isWeb &&
+      defaultTargetPlatform == TargetPlatform.android &&
       lastDeviceKind == PointerDeviceKind.touch &&
       ffiModel.touchMode &&
+      ffiModel.isPeerWindows &&
       !inputModel.relativeMouseMode.value;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
@@ -358,6 +362,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
+    if (_finishAndroidDirectTouch != null) onOneFingerPanCancel();
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
     lastDeviceKind = d.kind ?? lastDeviceKind;
@@ -366,22 +371,38 @@ class _RawTouchGestureDetectorRegionState
     }
     if (_androidDirectTouch) {
       final cursor = ffi.cursorModel;
+      final input = inputModel;
       final position = d.localPosition;
+      bool pressed = false;
+      // Queue the down before teardown can send its paired up, even if permission changes.
+      void button(String type) => bind.sessionAndroidHardwareMouse(
+          sessionId: input.sessionId,
+          msg: json.encode(input
+              .modify({'type': type, 'buttons': MouseButtons.left.value})));
+      final finish = _finishAndroidDirectTouch = () {
+        cursor.androidDirectTouchDrag = false;
+        if (pressed) button('up');
+      };
       if (cursor.shouldBlock(position.dx, position.dy) ||
           !cursor.isInRemoteRect(position)) return;
       final recentPress =
-          DateTime.now().millisecondsSinceEpoch - _cacheLongPressPositionTs < 500;
+          DateTime.now().millisecondsSinceEpoch - _cacheLongPressPositionTs <
+              500;
       final down = recentPress
           ? _cacheLongPressPosition
           : lastTapDownDetails?.localPosition ?? position;
       cursor.androidDirectTouchDrag = true;
-      if (!await cursor.move(down.dx, down.dy)) {
+      final moved = await cursor.move(down.dx, down.dy);
+      if (!identical(_finishAndroidDirectTouch, finish)) return;
+      if (!moved ||
+          !input.keyboardPerm ||
+          input.isViewOnly ||
+          input.isViewCamera) {
         cursor.androidDirectTouchDrag = false;
         return;
       }
-      if (!cursor.androidDirectTouchDrag) return;
-      await inputModel.sendMouse('down', MouseButtons.left);
-      if (!cursor.androidDirectTouchDrag) return;
+      button('down');
+      pressed = true;
       // The recognizer also dispatches an update while start positions the button-down.
       _touchModePanStarted = true;
       await cursor.move(position.dx, position.dy);
@@ -453,6 +474,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onOneFingerPanEnd(DragEndDetails d) async {
+    if (_finishAndroidDirectTouch != null || _androidDirectTouch) {
+      onOneFingerPanCancel();
+      return;
+    }
     onOneFingerPanCancel();
     if (isNotTouchBasedDevice()) {
       return;
@@ -473,9 +498,9 @@ class _RawTouchGestureDetectorRegionState
   // stuck in the "started" state and cause issues such as the Magic Mouse
   // double-click problem on iPad with magic mouse.
   onOneFingerPanCancel() {
-    if (isAndroid) {
-      ffi.cursorModel.androidDirectTouchDrag = false;
-    }
+    final finish = _finishAndroidDirectTouch;
+    _finishAndroidDirectTouch = null;
+    finish?.call();
     _touchModePanStarted = false;
   }
 

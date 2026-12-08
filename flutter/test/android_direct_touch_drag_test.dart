@@ -1,13 +1,54 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_hbb/common.dart' show SessionID;
 import 'package:flutter_hbb/common/widgets/gestures.dart';
+import 'package:flutter_hbb/common/widgets/remote_input.dart';
+import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:uuid/uuid.dart';
 
 class _Input extends Fake implements InputModel {
   final moves = <Offset>[];
+  Completer<void>? pendingMove;
   @override
-  Future<void> moveMouse(double x, double y) async => moves.add(Offset(x, y));
+  final SessionID sessionId = const Uuid().v4obj();
+  @override
+  bool keyboardPerm = true;
+  @override
+  bool get isViewOnly => false;
+  @override
+  bool get isViewCamera => false;
+  @override
+  final relativeMouseMode = false.obs;
+  @override
+  Map<String, dynamic> modify(Map<String, dynamic> evt) =>
+      {...evt, 'ctrl': 'true'};
+  @override
+  Future<void> moveMouse(double x, double y) async {
+    moves.add(Offset(x, y));
+    final pending = pendingMove;
+    pendingMove = null;
+    await pending?.future;
+  }
+}
+
+class _Buttons extends Fake implements RustdeskImpl {
+  final events = <(SessionID, String)>[];
+  @override
+  void sessionAndroidHardwareMouse(
+      {required SessionID sessionId, required String msg, dynamic hint}) {
+    final event = json.decode(msg);
+    expectSync(event['buttons'], MouseButtons.left.value);
+    expectSync(event['ctrl'], 'true');
+    events.add((sessionId, event['type'] as String));
+  }
 }
 
 class _Canvas extends Fake implements CanvasModel {
@@ -27,10 +68,18 @@ class _Canvas extends Fake implements CanvasModel {
 
 class _Peer extends Fake implements FfiModel {
   @override
+  bool get touchMode => true;
+  @override
+  bool get isPeerWindows => true;
+  @override
+  bool get isPeerAndroid => false;
+  @override
   Rect get rect => const Rect.fromLTWH(50, 20, 1280, 720);
 }
 
 class _Session extends Fake implements FFI {
+  @override
+  late final cursorModel = CursorModel(WeakReference(this));
   @override
   final _Input inputModel = _Input();
   @override
@@ -39,8 +88,75 @@ class _Session extends Fake implements FFI {
   final ffiModel = _Peer();
 }
 
+Future<CustomTouchGestureRecognizer> _mountDrag(
+    WidgetTester tester, _Session session) async {
+  await tester.pumpWidget(RawTouchGestureDetectorRegion(
+      ffi: session, child: const SizedBox.expand()));
+  final raw =
+      tester.widget<RawGestureDetector>(find.byType(RawGestureDetector));
+  final factory = raw.gestures[CustomTouchGestureRecognizer]!
+      as GestureRecognizerFactory<CustomTouchGestureRecognizer>;
+  final drag = factory.constructor();
+  factory.initializer(drag);
+  addTearDown(drag.dispose);
+  return drag;
+}
+
+final _start = DragStartDetails(
+    globalPosition: const Offset(200, 200), kind: PointerDeviceKind.touch);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final stop in ['end', 'cancel', 'dispose', 'blocked']) {
+    testWidgets('direct button pair: $stop', (tester) async {
+      final buttons = _Buttons();
+      platformFFI.setBindingForTesting(buttons);
+      final session = _Session();
+      final drag = await _mountDrag(tester, session);
+      session.cursorModel.blockEvents = stop == 'blocked';
+      drag.onOneFingerPanStart!(_start);
+      await tester.pump();
+      final id = session.inputModel.sessionId;
+      expect(buttons.events, stop == 'blocked' ? [] : [(id, 'down')]);
+      session.inputModel.keyboardPerm = false;
+      if (stop == 'end' || stop == 'blocked')
+        drag.onOneFingerPanEnd!(DragEndDetails());
+      if (stop == 'cancel') drag.onOneFingerPanCancel!();
+      if (stop != 'dispose') {
+        expect(buttons.events,
+            stop == 'blocked' ? [] : [(id, 'down'), (id, 'up')]);
+      }
+      await tester.pumpWidget(const SizedBox());
+      expect(
+          buttons.events, stop == 'blocked' ? [] : [(id, 'down'), (id, 'up')]);
+    });
+  }
+
+  testWidgets(
+      'a delayed old start cannot press or release a replacement contact',
+      (tester) async {
+    final buttons = _Buttons();
+    platformFFI.setBindingForTesting(buttons);
+    final session = _Session();
+    final drag = await _mountDrag(tester, session);
+    final first = session.inputModel.pendingMove = Completer<void>();
+    drag.onOneFingerPanStart!(_start);
+    drag.onOneFingerPanEnd!(DragEndDetails());
+    final second = session.inputModel.pendingMove = Completer<void>();
+    drag.onOneFingerPanStart!(_start);
+    first.complete();
+    await tester.pump();
+    expect(buttons.events, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    final replacement = _Session();
+    final next = await _mountDrag(tester, replacement);
+    next.onOneFingerPanStart!(_start);
+    second.complete();
+    await tester.pump();
+    next.onOneFingerPanEnd!(DragEndDetails());
+    final id = replacement.inputModel.sessionId;
+    expect(buttons.events, [(id, 'down'), (id, 'up')]);
+  });
   for (final hostFeedback in [false, true]) {
     test('drag and paint follow the finger with host feedback $hostFeedback',
         () async {
