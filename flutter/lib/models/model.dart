@@ -1197,6 +1197,8 @@ class FfiModel with ChangeNotifier {
     }
 
     if (waitForFirstImage.isFalse) return;
+    // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
+    clearWaitingForImage(dialogManager, sessionId);
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1513,6 +1515,14 @@ class FfiModel with ChangeNotifier {
 
   checkDesktopKeyboardMode() async {
     if (isInputSourceFlutter) {
+      if (isWeb && !pi.isWayland) {
+        final mode = await bind.sessionGetKeyboardMode(sessionId: sessionId);
+        if (mode != null &&
+            bind.sessionIsKeyboardModeSupported(
+                sessionId: sessionId, mode: mode)) {
+          return;
+        }
+      }
       // Local side, flutter keyboard input source
       // Currently only map mode is supported, legacy mode is used for compatibility.
       for (final mode in [kKeyMapMode, kKeyLegacyMode]) {
