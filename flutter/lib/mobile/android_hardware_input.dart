@@ -9,7 +9,9 @@ import '../models/input_model.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
 
-typedef _HeldKey = ({int usage, bool keypadNavigation});
+enum _Modifiers { physical, reported, keypadShift }
+
+typedef _HeldKey = ({int usage, int physical, _Modifiers modifiers});
 
 /// Owns the physical-input stream for the current Android control page. Touch
 /// events and the soft keyboard never enter this channel.
@@ -119,7 +121,7 @@ class AndroidHardwareInput {
       if (args['down'] == true) {
         final held = _keys[id];
         if (held != null) {
-          if ((args['repeat'] as int? ?? 0) > 0) _sendDown(held);
+          if ((args['repeat'] as int? ?? 0) > 0) _sendDown(held, device, meta);
           return;
         }
         // Keep Flutter's Android scan-code mapping for events intercepted before its engine.
@@ -127,19 +129,45 @@ class AndroidHardwareInput {
         final hid = RawKeyEventDataAndroid(scanCode: scan, keyCode: keyCode)
             .physicalKey
             .usbHidUsage;
-        if (hid >> 16 != 7) return; // Only keyboard-page usages map to Windows.
-        final usage = hid & 0xffff;
-        // Keep shortcut chords physical: Ctrl+keypad 7 is not Ctrl+Home.
-        final navigation = (_lockModes & (1 << 2)) != 0 &&
-                (_hasKey(0xe1) || _hasKey(0xe5)) &&
-                !_shortcutModifiers.any(_hasKey)
-            ? _keypadNavigation[usage]
-            : null;
-        final key =
-            (usage: navigation ?? usage, keypadNavigation: navigation != null);
+        final physical = hid >> 16 == 7 ? hid & 0xffff : null;
+        final action = _reportedAction(keyCode);
+        final keypad = switch (keyCode) {
+          144 => 0x62, // Keypad 0
+          >= 145 && <= 153 => 0x59 + keyCode - 145, // Keypad 1–9
+          158 => 0x63, // Keypad decimal
+          _ => null,
+        };
+        final usage = action ?? keypad ?? physical;
+        if (usage == null) return;
+        final useMeta =
+            action != null || (keypad != null && keypad != physical);
+        // Some Android layouts already report the keypad navigation result but
+        // leave Shift set. Use that result, not the legend for the scan code.
+        final keypadDestination = keypad != null
+            ? _keypadNavigation[keypad]
+            : _keypadNavigation.containsKey(physical) &&
+                    _keypadNavigation.containsValue(action)
+                ? action
+                : null;
+        final invert = keypadDestination != null &&
+            (_lockModes & (1 << 2)) != 0 &&
+            const [0xe1, 0xe5].any((s) =>
+                _hasKey(s) && (!useMeta || _reportedModifier(meta, s))) &&
+            !_heldElsewhere(0xe1, device) &&
+            !_heldElsewhere(0xe5, device) &&
+            !_shortcutModifiers.any(_hasKey);
+        final key = (
+          usage: invert ? keypadDestination : usage,
+          physical: hid,
+          modifiers: invert
+              ? _Modifiers.keypadShift
+              : useMeta
+                  ? _Modifiers.reported
+                  : _Modifiers.physical
+        );
         final alreadyHeld = _keys.containsValue(key);
         _keys[id] = key;
-        if (!alreadyHeld) _sendDown(key);
+        if (!alreadyHeld) _sendDown(key, device, meta);
       } else {
         final key = _keys.remove(id);
         if (key != null && !_hasKey(key.usage)) {
@@ -189,6 +217,25 @@ class AndroidHardwareInput {
   }
 
   static const _shortcutModifiers = {0xe0, 0xe4, 0xe2, 0xe6, 0xe3, 0xe7};
+
+  // Only Android keyCode results independent of the host's text layout.
+  static int? _reportedAction(int code) => switch (code) {
+        19 => 0x52,
+        20 => 0x51,
+        21 => 0x50,
+        22 => 0x4f, // D-pad arrows
+        67 => 0x2a,
+        112 => 0x4c,
+        124 => 0x49, // Backspace, Delete, Insert
+        92 => 0x4b,
+        93 => 0x4e, // Page Up, Page Down
+        122 => 0x4a,
+        123 => 0x4d, // Home, End
+        >= 131 && <= 142 => 0x3a + code - 131, // F1–F12
+        >= 326 && <= 337 => 0x68 + code - 326, // F13–F24
+        _ => null,
+      };
+
   static const _keypadNavigation = {
     0x59: 0x4d, // 1 → End
     0x5a: 0x51, // 2 → Down
@@ -204,20 +251,42 @@ class AndroidHardwareInput {
 
   bool _hasKey(int usage) => _keys.values.any((key) => key.usage == usage);
 
-  void _sendDown(_HeldKey key) {
-    if (!key.keypadNavigation) {
+  bool _heldElsewhere(int usage, int device) => _keys.entries
+      .any((entry) => entry.key.$1 != device && entry.value.usage == usage);
+
+  static bool _reportedModifier(int meta, int usage) {
+    final (any, left, right) = const [
+      (0x1000, 0x2000, 0x4000), // Ctrl
+      (0x01, 0x40, 0x80), // Shift
+      (0x02, 0x10, 0x20), // Alt
+      (0x10000, 0x20000, 0x40000), // Meta
+    ][usage & 3];
+    // A generic modifier bit with no side specified retains either held side.
+    return meta & (left | right) == 0
+        ? meta & any != 0
+        : meta & (usage < 0xe4 ? left : right) != 0;
+  }
+
+  void _sendDown(_HeldKey key, int device, int meta) {
+    if (key.modifiers == _Modifiers.physical) {
       _sendKey(key.usage, true);
       return;
     }
-    // Windows consumes Shift for keypad inversion. Restore each held side
-    // immediately so unrelated input between this down and its up keeps Shift.
-    final shifts = [if (_hasKey(0xe1)) 0xe1, if (_hasKey(0xe5)) 0xe5];
-    for (final shift in shifts) {
-      _sendKey(shift, false);
+    final consumed = [
+      for (var usage = 0xe0; usage <= 0xe7; usage++)
+        if ((key.modifiers == _Modifiers.keypadShift
+                ? usage == 0xe1 || usage == 0xe5
+                : !_reportedModifier(meta, usage)) &&
+            _hasKey(usage) &&
+            !_heldElsewhere(usage, device))
+          usage
+    ];
+    for (final usage in consumed) {
+      _sendKey(usage, false);
     }
     _sendKey(key.usage, true);
-    for (final shift in shifts) {
-      _sendKey(shift, true);
+    for (final usage in consumed) {
+      _sendKey(usage, true);
     }
   }
 

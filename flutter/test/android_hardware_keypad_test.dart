@@ -35,7 +35,7 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   const channel = MethodChannel('org.rustdesk.rustdesk/hardware_input');
-  test('physical Shift inverts NumLock only for Windows keypad navigation',
+  test('Android hardware input forwards reported actions and keypad chords',
       () async {
     final input = _Input(), keys = _Keys();
     platformFFI.setBindingForTesting(keys);
@@ -65,12 +65,14 @@ void main() {
       channel.codec.decodeEnvelope(result!);
     }
 
-    Future<void> key(int scan, int code, {bool down = true, int repeat = 0}) =>
+    Future<void> key(int scan, int code,
+            {bool down = true, int repeat = 0, int meta = 0, int device = 0}) =>
         send('input', {
           'type': 'key',
+          'device': device,
           'scanCode': scan,
           'keyCode': code,
-          'metaState': numLock ? 1 << 21 : 0,
+          'metaState': (numLock ? 1 << 21 : 0) | meta,
           'down': down,
           'repeat': repeat
         });
@@ -78,14 +80,14 @@ void main() {
     await key(42, 59); // Left Shift
     await key(54, 60); // Right Shift
     expectKeys([left, right]);
-    await key(71, 151); // Keypad 7
-    await key(71, 151, repeat: 1);
+    await key(71, 151, meta: 0xc1); // Keypad 7, both Shifts active
+    await key(71, 151, repeat: 1, meta: 0xc1);
     const inverted = [-left, -right, home, left, right];
     expectKeys([...inverted, ...inverted]);
     await key(8, 14); // Top-row 7, while keypad is still held
     await key(8, 14, down: false);
     await key(71, 151, down: false);
-    await key(102, 122); // Dedicated Shift+Home
+    await key(102, 122, meta: 0xc1); // Dedicated Shift+Home
     await key(102, 122, down: false);
     await key(54, 60, down: false);
     await key(42, 59, down: false);
@@ -120,11 +122,46 @@ void main() {
 
     await key(42, 59);
     await key(71, 122); // Android MOVE_HOME with a physical keypad scan.
-    await key(102, 122); // Independent Shift+Home sharing the sent usage.
+    await key(102, 122, meta: 0x41); // Independent dedicated Shift+Home.
     await key(71, 122, down: false);
-    await key(102, 122, repeat: 1);
+    await key(102, 122, repeat: 1, meta: 0x41);
     await key(102, 122, down: false);
     await key(42, 59, down: false);
     expectKeys([left, -left, home, left, home, home, -home, -left]);
+
+    for (final (scan, code, usage) in const [
+      (71, 123, 0x4d), (71, 135, 0x3e), // KP7 reports End or F5
+      (36, 122, home), (900, 135, 0x3e), // Letter or unmapped scan
+      (71, 145, 0x59), (36, 145, 0x59), // Android reports keypad 1
+    ]) {
+      await key(scan, code);
+      await key(scan, code, down: false);
+      expectKeys([usage, -usage]);
+    }
+
+    await key(42, 59, meta: 0x41);
+    expectKeys([left]);
+    for (final (code, usage) in const [(122, home), (123, 0x4d)]) {
+      await key(71, code, meta: 0x41); // Keypad fallback can retain Shift.
+      await key(71, code, down: false, meta: 0x41);
+      expectKeys([-left, usage, left, -usage]);
+    }
+    await key(71, 145, meta: 0x41); // Shift + reported keypad 1 → End, not Home
+    await key(71, 145, down: false);
+    await key(71, 38, meta: 0x41); // No reported keypad/action identity
+    await key(71, 38, down: false);
+    expectKeys([-left, 0x4d, left, -0x4d, kp7, -kp7]);
+
+    const alt = 0xe2;
+    await key(56, 57, meta: 0x53);
+    await key(102, 122, meta: 0x41); // Home retained Shift, consumed Alt.
+    await key(102, 122, repeat: 1, meta: 0x12); // Now only Alt is effective.
+    await key(102, 122, down: false);
+    expectKeys([alt, -alt, home, alt, -left, home, left, -home]);
+    await key(900, 135, device: 2); // No authority over keyboard 0's modifiers.
+    await key(900, 135, device: 2, down: false);
+    await key(56, 57, down: false, meta: 0x41);
+    await key(42, 59, down: false);
+    expectKeys([0x3e, -0x3e, -alt, -left]);
   });
 }
