@@ -21,6 +21,8 @@ class _Cursor extends Fake implements CursorModel {}
 class _Keys extends Fake implements RustdeskImpl {
   final events = <int>[]; // HID usage, negative for release.
   final locks = <int>[];
+  final withheld = <int>[];
+  final resolvedSources = <int?>[];
   @override
   void sessionAndroidHardwareKey(
       {required UuidValue sessionId,
@@ -30,6 +32,23 @@ class _Keys extends Fake implements RustdeskImpl {
       dynamic hint}) {
     events.add(down ? usbHid : -usbHid);
     locks.add(lockModes);
+    withheld.add(0);
+  }
+
+  @override
+  void sessionAndroidResolvedKey(
+      {required UuidValue sessionId,
+      int? physicalHid,
+      required int sourceCode,
+      required int targetHid,
+      required int withheldModifiers,
+      required int lockModes,
+      required bool down,
+      dynamic hint}) {
+    events.add(down ? targetHid : -targetHid);
+    locks.add(lockModes);
+    withheld.add(withheldModifiers);
+    resolvedSources.add(physicalHid);
   }
 }
 
@@ -53,11 +72,15 @@ void main() {
       messenger.setMockMethodCallHandler(channel, null);
     });
     var numLock = true;
-    void expectKeys(List<int> expected, [List<int>? locks]) {
+    void expectKeys(List<int> expected,
+        [List<int>? locks, List<int>? withheld]) {
       expect(keys.events, expected);
       if (locks != null) expect(keys.locks, locks);
+      expect(keys.withheld, withheld ?? List.filled(expected.length, 0));
       keys.events.clear();
       keys.locks.clear();
+      keys.withheld.clear();
+      keys.resolvedSources.clear();
     }
 
     Future<void> send(String method, Map<String, dynamic> args) async {
@@ -122,7 +145,7 @@ void main() {
     expectKeys([kp7, -kp7, right, kp7, -kp7]);
     await key(83, 158); // Shift+keypad decimal → Delete
     await send('releaseInput', {});
-    expectKeys([-right, 0x63, right, -right, -0x63], [4, 0, 4, 4, 0]);
+    expectKeys([0x63, -right, -0x63], [0, 4, 0], [32, 0, 0]);
 
     await key(42, 59);
     await key(71, 122); // Android MOVE_HOME with a physical keypad scan.
@@ -131,7 +154,9 @@ void main() {
     await key(102, 122, repeat: 1, meta: 0x41);
     await key(102, 122, down: false);
     await key(42, 59, down: false);
-    expectKeys([left, -left, home, left, home, home, -home, -left]);
+    expect(keys.resolvedSources, [kp7, kp7]);
+    expectKeys([left, home, home, -home, home, -home, -left], null,
+        [0, 2, 0, 0, 0, 0, 0]);
 
     for (final (scan, code, usage) in const [
       (71, 123, 0x4d), (71, 135, 0x3e), // KP7 reports End or F5
@@ -140,6 +165,7 @@ void main() {
     ]) {
       await key(scan, code);
       await key(scan, code, down: false);
+      if (scan == 900) expect(keys.resolvedSources, [null, null]);
       expectKeys([usage, -usage]);
     }
 
@@ -148,7 +174,7 @@ void main() {
     for (final (code, usage) in const [(122, home), (123, 0x4d)]) {
       await key(71, code, meta: 0x41); // Keypad fallback can retain Shift.
       await key(71, code, down: false, meta: 0x41);
-      expectKeys([-left, usage, left, -usage]);
+      expectKeys([usage, -usage], null, [2, 0]);
     }
     // Android reports Fn, Ctrl, Alt or Meta without a captured modifier down.
     for (final extra in const [0x08, 0x1000, 0x02, 0x10000]) {
@@ -161,14 +187,14 @@ void main() {
     await key(71, 145, down: false);
     await key(71, 38, meta: 0x41); // No reported keypad/action identity
     await key(71, 38, down: false);
-    expectKeys([-left, 0x59, left, -0x59, kp7, -kp7], [4, 0, 4, 0, 4, 4]);
+    expectKeys([0x59, -0x59, kp7, -kp7], [0, 0, 4, 4], [2, 0, 0, 0]);
 
     const alt = 0xe2;
     await key(56, 57, meta: 0x53);
     await key(102, 122, meta: 0x41); // Home retained Shift, consumed Alt.
     await key(102, 122, repeat: 1, meta: 0x12); // Now only Alt is effective.
     await key(102, 122, down: false);
-    expectKeys([alt, -alt, home, alt, -left, home, left, -home]);
+    expectKeys([alt, home, home, -home], null, [0, 4, 2, 0]);
     await key(900, 135, device: 2); // No authority over keyboard 0's modifiers.
     await key(900, 135, device: 2, down: false);
     await key(56, 57, down: false, meta: 0x41);
@@ -182,8 +208,8 @@ void main() {
     for (final (code, usage) in const [(151, kp7), (122, home), (123, end)]) {
       await key(71, code, device: 2);
       await key(71, code, device: 2, down: false);
-      expectKeys([-left, usage, left, -usage],
-          [4, code == 151 ? 0 : 4, 4, code == 151 ? 0 : 4]);
+      final locks = code == 151 ? 0 : 4;
+      expectKeys([usage, -usage], [locks, locks], [2, 0]);
     }
     await key(102, 122,
         device: 2); // Dedicated Home must retain keyboard 0's Shift.
@@ -199,21 +225,22 @@ void main() {
     await key(71, 123, down: false, meta: 0x41);
     await key(42, 59, down: false, meta: 0x3000);
     await key(29, 113, down: false);
-    expectKeys([-ctrl, end, ctrl, -end, -left, -ctrl]);
+    expectKeys([end, -end, -left, -ctrl], null, [1, 0, 0, 0]);
 
     await key(56, 57, meta: 0x12);
     await key(71, 122); // Alt selected Home on the keypad.
     await key(71, 122, down: false);
     await key(102, 122, meta: 0x12); // Actual Alt+Home keeps Alt down.
     await key(102, 122, down: false, meta: 0x12);
-    expectKeys([alt, -alt, home, alt, -home, home, -home]);
+    expectKeys([alt, home, -home, home, -home], null, [0, 4, 0, 0, 0]);
     await key(29, 113, meta: 0x3012);
     await key(71, 122,
         meta: 0x3000); // Alt selected Home; Ctrl is still active.
     await key(71, 122, down: false, meta: 0x3000);
     await key(29, 113, down: false, meta: 0x12);
     await key(56, 57, down: false);
-    expectKeys([ctrl, -alt, home, alt, -home, -ctrl, -alt]);
+    expect(keys.resolvedSources, [kp7, kp7]);
+    expectKeys([ctrl, home, -home, -ctrl, -alt], null, [0, 4, 0, 0, 0]);
 
     for (final firstLeft in [false, true]) {
       final first = firstLeft ? left : right;
@@ -233,7 +260,8 @@ void main() {
       await key(71, 122, repeat: 1, meta: firstLeft ? 0x81 : 0x41);
       await key(71, 122, down: false);
       await send('releaseInput', {});
-      expectKeys([home, -first, -second, home, second, -home, -second]);
+      expectKeys([home, -first, home, -home, -second], null,
+          [0, 0, firstLeft ? 32 : 2, 0, 0]);
     }
   });
 }

@@ -82,6 +82,9 @@ lazy_static::lazy_static! {
 
 pub mod shortcuts;
 
+#[cfg(all(feature = "flutter", any(target_os = "android", test)))]
+pub(crate) mod android_hardware;
+
 pub mod client {
     use super::*;
 

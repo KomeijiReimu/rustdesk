@@ -650,6 +650,29 @@ pub fn session_android_hardware_key(
     SyncReturn(())
 }
 
+// Rewritten Android input retains its physical identity through shortcut dispatch.
+pub fn session_android_resolved_key(
+    session_id: SessionID,
+    physical_hid: Option<i32>,
+    source_code: i32,
+    target_hid: i32,
+    withheld_modifiers: i32,
+    lock_modes: i32,
+    down: bool,
+) -> SyncReturn<()> {
+    #[cfg(target_os = "android")]
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        if session.peer_platform().eq_ignore_ascii_case("windows") {
+            crate::keyboard::android_hardware::dispatch(
+                &session_id, physical_hid, source_code, target_hid, withheld_modifiers,
+                lock_modes, down, session.get_toggle_option("allow_swap_key".into()),
+                |event| session.send_key_event(event),
+            );
+        }
+    }
+    SyncReturn(())
+}
+
 // Enqueue captured mouse events in the same order as hardware keys, including
 // key/button releases immediately before closing a session.
 pub fn session_android_hardware_mouse(session_id: SessionID, msg: String) -> SyncReturn<()> {

@@ -508,6 +508,18 @@ class RustdeskImpl {
     throw UnsupportedError('Android hardware input is native only');
   }
 
+  void sessionAndroidResolvedKey(
+      {required UuidValue sessionId,
+      int? physicalHid,
+      required int sourceCode,
+      required int targetHid,
+      required int withheldModifiers,
+      required int lockModes,
+      required bool down,
+      dynamic hint}) {
+    throw UnsupportedError('Android hardware input is native only');
+  }
+
   void sessionAndroidHardwareMouse(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
     throw UnsupportedError('Android hardware input is native only');

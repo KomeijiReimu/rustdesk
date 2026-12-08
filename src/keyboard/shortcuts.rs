@@ -1045,6 +1045,48 @@ mod tests {
         release_chord(chord);
     }
 
+    #[cfg(all(feature = "flutter", not(any(target_os = "macos", target_os = "ios"))))]
+    #[test]
+    fn android_resolved_home_matches_physical_key_before_encoding() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = current();
+        reset_fired_keys();
+        clear_session_state(&SID_A);
+        *CACHE.write().unwrap() = Arc::new(Bindings { enabled: true, pass_through: false,
+            bindings: vec![Binding { key: "home".into(), mods: vec![Modifier::Primary],
+                action: action_id::TOGGLE_CHAT.into() }] });
+        let sent = std::cell::RefCell::new(Vec::new());
+        let edge = |source, target, mask, down| super::super::android_hardware::dispatch(
+            &SID_A, source, 900, target, mask, 4, down, false,
+            |e| sent.borrow_mut().push((e.chr(), e.down)),
+        );
+        edge(Some(0xe0), 0xe0, 0, true);
+        edge(Some(0xe2), 0xe2, 0, true);
+        sent.borrow_mut().clear();
+        edge(Some(0x5f), 0x4a, 4, true);
+        edge(Some(0x5f), 0x4a, 0, false);
+        assert_eq!(*sent.borrow(), [(0x38, false), (0xe047, true), (0x38, true), (0xe047, false)]);
+        edge(Some(0xe2), 0xe2, 0, false);
+        sent.borrow_mut().clear();
+        edge(None, 0x4a, 0, true); // Unmapped physical scan is not dedicated Home.
+        edge(None, 0x4a, 0, false);
+        assert_eq!(*sent.borrow(), [(0xe047, true), (0xe047, false)]);
+        sent.borrow_mut().clear();
+        edge(Some(0x4a), 0x4a, 0, true);
+        assert!(fired_keys().contains(&rdev::Key::Home));
+        edge(Some(0x4a), 0x4a, 0, false);
+        assert!(!sent.borrow().iter().any(|&(scan, _)| scan == 0xe047));
+        clear_session_state(&SID_A);
+        edge(Some(0xe0), 0xe0, 0, false);
+        sent.borrow_mut().clear();
+        edge(Some(0x5f), 0x4a, 0, true);
+        edge(Some(0x4a), 0x4a, 0, true);
+        edge(Some(0x5f), 0x4a, 0, false);
+        edge(Some(0x4a), 0x4a, 0, false);
+        assert_eq!(*sent.borrow(), [(0xe047, true), (0xe047, true), (0xe047, false)]);
+        *CACHE.write().unwrap() = saved;
+    }
+
     /// A fired key stays owned until its release even after the modifiers go.
     #[cfg(feature = "flutter")]
     #[test]

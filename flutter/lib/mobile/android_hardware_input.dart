@@ -121,7 +121,7 @@ class AndroidHardwareInput {
       if (args['down'] == true) {
         final held = _keys[id];
         if (held != null) {
-          if ((args['repeat'] as int? ?? 0) > 0) _sendDown(held, device, meta);
+          if ((args['repeat'] as int? ?? 0) > 0) _sendDown(held, id, meta);
           return;
         }
         // Keep Flutter's Android scan-code mapping for events intercepted before its engine.
@@ -177,12 +177,10 @@ class AndroidHardwareInput {
         );
         final alreadyHeld = _keys.containsValue(key);
         _keys[id] = key;
-        if (!alreadyHeld) _sendDown(key, device, meta);
+        if (!alreadyHeld) _sendDown(key, id, meta);
       } else {
         final key = _keys.remove(id);
-        if (key != null && !_hasKey(key.usage)) {
-          _sendKey(key.usage, false, key.modifiers);
-        }
+        if (key != null) _sendUp(key, id.$2);
       }
       return;
     }
@@ -264,45 +262,55 @@ class AndroidHardwareInput {
         : meta & (usage < 0xe4 ? left : right) != 0;
   }
 
-  void _sendDown(_HeldKey key, int device, int meta) {
-    if (key.modifiers == _Modifiers.physical) {
-      _sendKey(key.usage, true);
-      return;
-    }
-    final consumed = <int>[];
+  void _sendDown(_HeldKey key, (int, int) id, int meta) {
+    var withheld = 0;
     if (key.modifiers == _Modifiers.keypadShift) {
       final left = _hasKey(0xe1), right = _hasKey(0xe5);
       // On Windows, breaking either of two held sides can clear generic Shift.
-      if (left != right) consumed.add(left ? 0xe1 : 0xe5);
-    } else {
+      if (left != right) withheld = 1 << (left ? 1 : 5);
+    } else if (key.modifiers == _Modifiers.reported) {
       for (var usage = 0xe0; usage <= 0xe7; usage++) {
         if (_hasKey(usage) &&
             !_reportedModifier(meta, usage) &&
-            !_heldElsewhere(usage, device)) {
-          consumed.add(usage);
+            !_heldElsewhere(usage, id.$1)) {
+          withheld |= 1 << (usage - 0xe0);
         }
       }
     }
-    for (final usage in consumed) {
-      _sendKey(usage, false);
-    }
-    _sendKey(key.usage, true, key.modifiers);
-    for (final usage in consumed) {
-      _sendKey(usage, true);
-    }
+    _sendKey(key, id.$2, true, withheld);
   }
 
-  void _sendKey(int usage, bool down,
-          [_Modifiers modifiers = _Modifiers.physical]) =>
+  void _sendUp(_HeldKey key, int sourceCode) {
+    if (!_keys.containsValue(key)) _sendKey(key, sourceCode, false, 0);
+  }
+
+  void _sendKey(_HeldKey key, int sourceCode, bool down, int withheld) {
+    final locks = key.modifiers == _Modifiers.keypadShift &&
+            key.usage >= 0x59 &&
+            key.usage <= 0x63
+        ? _lockModes & ~(1 << 2)
+        : _lockModes;
+    final physical = key.physical >> 16 == 7 ? key.physical & 0xffff : null;
+    if (physical != key.usage ||
+        withheld != 0 ||
+        locks != _lockModes ||
+        (!down && _hasKey(key.usage))) {
+      bind.sessionAndroidResolvedKey(
+          sessionId: input.sessionId,
+          physicalHid: physical,
+          sourceCode: sourceCode,
+          targetHid: key.usage,
+          withheldModifiers: withheld,
+          lockModes: locks,
+          down: down);
+    } else {
       bind.sessionAndroidHardwareKey(
           sessionId: input.sessionId,
-          usbHid: usage,
-          lockModes: modifiers == _Modifiers.keypadShift &&
-                  usage >= 0x59 &&
-                  usage <= 0x63
-              ? _lockModes & ~(1 << 2)
-              : _lockModes,
+          usbHid: key.usage,
+          lockModes: locks,
           down: down);
+    }
+  }
 
   void _sendMouse(Map<String, dynamic> event) {
     // Key and mouse packets are queued in event order. The Windows button-down
@@ -348,8 +356,7 @@ class AndroidHardwareInput {
         .toList();
     for (final entry in held) {
       _keys.remove(entry.key);
-      final key = entry.value;
-      if (!_hasKey(key.usage)) _sendKey(key.usage, false, key.modifiers);
+      _sendUp(entry.value, entry.key.$2);
     }
   }
 }
