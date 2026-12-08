@@ -74,11 +74,10 @@ void main() {
           'down': down,
           'repeat': repeat
         });
-    const left = 0xe1, right = 0xe5, ctrl = 0xe0, kp7 = 0x5f, home = 0x4a;
-    await key(29, 113); // Ctrl
+    const left = 0xe1, right = 0xe5, kp7 = 0x5f, home = 0x4a;
     await key(42, 59); // Left Shift
     await key(54, 60); // Right Shift
-    expectKeys([ctrl, left, right]);
+    expectKeys([left, right]);
     await key(71, 151); // Keypad 7
     await key(71, 151, repeat: 1);
     const inverted = [-left, -right, home, left, right];
@@ -90,8 +89,22 @@ void main() {
     await key(102, 122, down: false);
     await key(54, 60, down: false);
     await key(42, 59, down: false);
-    await key(29, 113, down: false);
-    expectKeys([0x24, -0x24, -home, home, -home, -right, -left, -ctrl]);
+    expectKeys([0x24, -0x24, -home, home, -home, -right, -left]);
+
+    for (final (scan, code, hid) in const [
+      (29, 113, 0xe0), (97, 114, 0xe4), // Ctrl
+      (56, 57, 0xe2), (100, 58, 0xe6), // Alt / AltGr
+      (125, 117, 0xe3), (126, 118, 0xe7), // Meta
+    ]) {
+      await key(scan, code);
+      await key(42, 59);
+      await key(71, 151);
+      await key(71, 151, repeat: 1);
+      await key(71, 151, down: false);
+      await key(42, 59, down: false);
+      await key(scan, code, down: false);
+      expectKeys([hid, left, kp7, kp7, -kp7, -left, -hid]);
+    }
 
     await key(71, 151); // Unshifted NumLock digit
     await key(71, 151, down: false);

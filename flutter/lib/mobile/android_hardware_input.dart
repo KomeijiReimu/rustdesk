@@ -129,10 +129,12 @@ class AndroidHardwareInput {
             .usbHidUsage;
         if (hid >> 16 != 7) return; // Only keyboard-page usages map to Windows.
         final usage = hid & 0xffff;
-        final navigation =
-            (_lockModes & (1 << 2)) != 0 && (_hasKey(0xe1) || _hasKey(0xe5))
-                ? _keypadNavigation[usage]
-                : null;
+        // Keep shortcut chords physical: Ctrl+keypad 7 is not Ctrl+Home.
+        final navigation = (_lockModes & (1 << 2)) != 0 &&
+                (_hasKey(0xe1) || _hasKey(0xe5)) &&
+                !_shortcutModifiers.any(_hasKey)
+            ? _keypadNavigation[usage]
+            : null;
         final key =
             (usage: navigation ?? usage, keypadNavigation: navigation != null);
         final alreadyHeld = _keys.containsValue(key);
@@ -186,6 +188,7 @@ class AndroidHardwareInput {
     }
   }
 
+  static const _shortcutModifiers = {0xe0, 0xe4, 0xe2, 0xe6, 0xe3, 0xe7};
   static const _keypadNavigation = {
     0x59: 0x4d, // 1 → End
     0x5a: 0x51, // 2 → Down
