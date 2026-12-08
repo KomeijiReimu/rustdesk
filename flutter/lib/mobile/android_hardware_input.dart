@@ -9,6 +9,8 @@ import '../models/input_model.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
 
+typedef _HeldKey = ({int usage, bool keypadNavigation});
+
 /// Owns the physical-input stream for the current Android control page. Touch
 /// events and the soft keyboard never enter this channel.
 class AndroidHardwareInput {
@@ -26,7 +28,7 @@ class AndroidHardwareInput {
   final InputModel input;
   final CursorModel cursor;
   final VoidCallback requestKeyboardAuthorization;
-  final _keys = <(int, int), int>{};
+  final _keys = <(int, int), _HeldKey>{};
   final _buttons = <(int, String)>{};
   final _moves = <int, Offset>{};
   final _wheels = <int, Offset>{};
@@ -117,7 +119,7 @@ class AndroidHardwareInput {
       if (args['down'] == true) {
         final held = _keys[id];
         if (held != null) {
-          if ((args['repeat'] as int? ?? 0) > 0) _sendKey(held, true);
+          if ((args['repeat'] as int? ?? 0) > 0) _sendDown(held);
           return;
         }
         // Keep Flutter's Android scan-code mapping for events intercepted before its engine.
@@ -127,13 +129,19 @@ class AndroidHardwareInput {
             .usbHidUsage;
         if (hid >> 16 != 7) return; // Only keyboard-page usages map to Windows.
         final usage = hid & 0xffff;
-        final alreadyHeld = _keys.containsValue(usage);
-        _keys[id] = usage;
-        if (!alreadyHeld) _sendKey(usage, true);
+        final navigation =
+            (_lockModes & (1 << 2)) != 0 && (_hasKey(0xe1) || _hasKey(0xe5))
+                ? _keypadNavigation[usage]
+                : null;
+        final key =
+            (usage: navigation ?? usage, keypadNavigation: navigation != null);
+        final alreadyHeld = _keys.containsValue(key);
+        _keys[id] = key;
+        if (!alreadyHeld) _sendDown(key);
       } else {
-        final usage = _keys.remove(id);
-        if (usage != null && !_keys.containsValue(usage)) {
-          _sendKey(usage, false);
+        final key = _keys.remove(id);
+        if (key != null && !_hasKey(key.usage)) {
+          _sendKey(key.usage, false);
         }
       }
       return;
@@ -178,6 +186,38 @@ class AndroidHardwareInput {
     }
   }
 
+  static const _keypadNavigation = {
+    0x59: 0x4d, // 1 → End
+    0x5a: 0x51, // 2 → Down
+    0x5b: 0x4e, // 3 → Page Down
+    0x5c: 0x50, // 4 → Left
+    0x5e: 0x4f, // 6 → Right
+    0x5f: 0x4a, // 7 → Home
+    0x60: 0x52, // 8 → Up
+    0x61: 0x4b, // 9 → Page Up
+    0x62: 0x49, // 0 → Insert
+    0x63: 0x4c, // Decimal → Delete
+  };
+
+  bool _hasKey(int usage) => _keys.values.any((key) => key.usage == usage);
+
+  void _sendDown(_HeldKey key) {
+    if (!key.keypadNavigation) {
+      _sendKey(key.usage, true);
+      return;
+    }
+    // Windows consumes Shift for keypad inversion. Restore each held side
+    // immediately so unrelated input between this down and its up keeps Shift.
+    final shifts = [if (_hasKey(0xe1)) 0xe1, if (_hasKey(0xe5)) 0xe5];
+    for (final shift in shifts) {
+      _sendKey(shift, false);
+    }
+    _sendKey(key.usage, true);
+    for (final shift in shifts) {
+      _sendKey(shift, true);
+    }
+  }
+
   void _sendKey(int usage, bool down) => bind.sessionAndroidHardwareKey(
       sessionId: input.sessionId,
       usbHid: usage,
@@ -187,16 +227,16 @@ class AndroidHardwareInput {
   void _sendMouse(Map<String, dynamic> event) {
     // Key and mouse packets are queued in event order. The Windows button-down
     // path uses this snapshot to reconcile modifiers before injecting the click.
-    if (_keys.containsValue(0xe0) || _keys.containsValue(0xe4)) {
+    if (_hasKey(0xe0) || _hasKey(0xe4)) {
       event['ctrl'] = 'true';
     }
-    if (_keys.containsValue(0xe1) || _keys.containsValue(0xe5)) {
+    if (_hasKey(0xe1) || _hasKey(0xe5)) {
       event['shift'] = 'true';
     }
-    if (_keys.containsValue(0xe2) || _keys.containsValue(0xe6)) {
+    if (_hasKey(0xe2) || _hasKey(0xe6)) {
       event['alt'] = 'true';
     }
-    if (_keys.containsValue(0xe3) || _keys.containsValue(0xe7)) {
+    if (_hasKey(0xe3) || _hasKey(0xe7)) {
       event['command'] = 'true';
     }
     bind.sessionAndroidHardwareMouse(
@@ -229,8 +269,8 @@ class AndroidHardwareInput {
     for (final entry in held) {
       _keys.remove(entry.key);
     }
-    for (final usage in held.map((e) => e.value).toSet()) {
-      if (!_keys.containsValue(usage)) _sendKey(usage, false);
+    for (final usage in held.map((e) => e.value.usage).toSet()) {
+      if (!_hasKey(usage)) _sendKey(usage, false);
     }
   }
 }
