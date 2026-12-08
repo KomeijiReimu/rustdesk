@@ -2,6 +2,11 @@ name: Fdroid version file generation
 
 on:
   workflow_dispatch:
+    inputs:
+      release-tag:
+        description: 'Existing release tag to regenerate the version file for'
+        type: string
+        required: false
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -15,11 +20,18 @@ jobs:
   # X.Y.Z-A => X * 1e6 + Y * 1e4 + Z * 1e2 + A
   update-fdroid-version-file:
     name: Publish RustDesk version file for F-Droid updater
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Generate RustDesk version file
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          if [ -n "$RELEASE_TAG" ]; then
+            UPSTREAM_VERNAME="${RELEASE_TAG#v}"
+            [[ "$UPSTREAM_VERNAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || exit 1
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             UPSTREAM_VERNAME="${GITHUB_REF##refs/tags/}"
             UPSTREAM_VERNAME="${UPSTREAM_VERNAME##v}"
           else
