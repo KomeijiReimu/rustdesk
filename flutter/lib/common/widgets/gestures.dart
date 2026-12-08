@@ -26,6 +26,7 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
   GestureDragUpdateCallback? onOneFingerPanUpdate;
   GestureDragEndCallback? onOneFingerPanEnd;
   GestureDragCancelCallback? onOneFingerPanCancel;
+  bool Function()? isDirectTouch;
 
   // twoFingerScale : scale + pan event
   GestureScaleStartCallback? onTwoFingerScaleStart;
@@ -91,6 +92,11 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
           debugPrint("OneFingerState.pan onEnd");
           if (onOneFingerPanEnd != null) {
             onOneFingerPanEnd!(_getDragEndDetails(d));
+          }
+          if (d.pointerCount == 0 && (isDirectTouch?.call() ?? false)) {
+            // No fingers remain: the next contact starts a separate drag.
+            _currentState = GestureState.none;
+            return;
           }
           break;
         case GestureState.twoFingerScale:

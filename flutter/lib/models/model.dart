@@ -3119,6 +3119,8 @@ class PredefinedCursor {
 class CursorModel with ChangeNotifier {
   final hostPointerFeedback = false.obs;
   bool hostPointerVisible = false;
+  // During a touchscreen drag, delayed host positions must not move the painted cursor.
+  bool androidDirectTouchDrag = false;
 
   void setHostPointerFeedback(bool enabled) {
     if (hostPointerFeedback.value == enabled) return;
@@ -3489,7 +3491,10 @@ class CursorModel with ChangeNotifier {
     return x >= 0 && y >= 0 && x <= w && y <= h;
   }
 
-  _handleTouchMode(Offset delta, Offset localPosition) async {
+  Future<void> updateDirectTouchDrag(Offset localPosition) =>
+      _handleTouchMode(null, localPosition);
+
+  Future<void> _handleTouchMode(Offset? delta, Offset localPosition) async {
     bool isMoved = false;
     if (_remoteWindowCoords.isNotEmpty &&
         _windowRect != null &&
@@ -3536,8 +3541,11 @@ class CursorModel with ChangeNotifier {
       }
 
       final scale = parent.target?.canvasModel.scale ?? 1.0;
-      var movement =
-          movementInRect(_x + delta.dx / scale, _y + delta.dy / scale, rect);
+      final position = delta == null
+          ? _getNewPos(localPosition.dx, localPosition.dy,
+              parent.target?.canvasModel.getAdjustY() ?? 0)
+          : Offset(_x + delta.dx / scale, _y + delta.dy / scale);
+      var movement = movementInRect(position.dx, position.dy, rect);
       if (movement == null) {
         return;
       }
@@ -3846,8 +3854,10 @@ class CursorModel with ChangeNotifier {
     if (hostPointerFeedback.value) {
       if (visible == null) return;
       hostPointerVisible = visible == 'true';
-      _x = double.parse(evt['x']);
-      _y = double.parse(evt['y']);
+      if (!androidDirectTouchDrag) {
+        _x = double.parse(evt['x']);
+        _y = double.parse(evt['y']);
+      }
       notifyListeners();
       return;
     }
@@ -3856,8 +3866,10 @@ class CursorModel with ChangeNotifier {
       gotMouseControl = false;
       _lastPeerMouse = DateTime.now();
     }
-    _x = double.parse(evt['x']);
-    _y = double.parse(evt['y']);
+    if (!androidDirectTouchDrag) {
+      _x = double.parse(evt['x']);
+      _y = double.parse(evt['y']);
+    }
     try {
       RemoteCursorMovedState.find(id).value = true;
     } catch (e) {

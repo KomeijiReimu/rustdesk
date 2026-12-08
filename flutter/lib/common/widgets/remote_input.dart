@@ -114,6 +114,11 @@ class _RawTouchGestureDetectorRegionState
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
   bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
+  bool get _androidDirectTouch =>
+      isAndroid &&
+      lastDeviceKind == PointerDeviceKind.touch &&
+      ffiModel.touchMode &&
+      !inputModel.relativeMouseMode.value;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
@@ -359,6 +364,29 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    if (_androidDirectTouch) {
+      final cursor = ffi.cursorModel;
+      final position = d.localPosition;
+      if (cursor.shouldBlock(position.dx, position.dy) ||
+          !cursor.isInRemoteRect(position)) return;
+      final recentPress =
+          DateTime.now().millisecondsSinceEpoch - _cacheLongPressPositionTs < 500;
+      final down = recentPress
+          ? _cacheLongPressPosition
+          : lastTapDownDetails?.localPosition ?? position;
+      cursor.androidDirectTouchDrag = true;
+      if (!await cursor.move(down.dx, down.dy)) {
+        cursor.androidDirectTouchDrag = false;
+        return;
+      }
+      if (!cursor.androidDirectTouchDrag) return;
+      await inputModel.sendMouse('down', MouseButtons.left);
+      if (!cursor.androidDirectTouchDrag) return;
+      // The recognizer also dispatches an update while start positions the button-down.
+      _touchModePanStarted = true;
+      await cursor.move(position.dx, position.dy);
+      return;
+    }
     if (handleTouch) {
       if (lastTapDownDetails != null) {
         await ffi.cursorModel.move(lastTapDownDetails.localPosition.dx,
@@ -417,13 +445,15 @@ class _RawTouchGestureDetectorRegionState
     // In relative mouse mode, send delta directly without position tracking.
     if (inputModel.relativeMouseMode.value) {
       await inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
+    } else if (_androidDirectTouch) {
+      await ffi.cursorModel.updateDirectTouchDrag(d.localPosition);
     } else {
       await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
     }
   }
 
   onOneFingerPanEnd(DragEndDetails d) async {
-    _touchModePanStarted = false;
+    onOneFingerPanCancel();
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -443,7 +473,16 @@ class _RawTouchGestureDetectorRegionState
   // stuck in the "started" state and cause issues such as the Magic Mouse
   // double-click problem on iPad with magic mouse.
   onOneFingerPanCancel() {
+    if (isAndroid) {
+      ffi.cursorModel.androidDirectTouchDrag = false;
+    }
     _touchModePanStarted = false;
+  }
+
+  @override
+  void dispose() {
+    onOneFingerPanCancel();
+    super.dispose();
   }
 
   // scale + pan event
@@ -578,6 +617,7 @@ class _RawTouchGestureDetectorRegionState
               () => CustomTouchGestureRecognizer(), (instance) {
         instance.onOneFingerPanStart =
             (DragStartDetails d) => onOneFingerPanStart(context, d);
+        instance.isDirectTouch = () => _androidDirectTouch;
         instance
           ..onOneFingerPanUpdate = onOneFingerPanUpdate
           ..onOneFingerPanEnd = onOneFingerPanEnd

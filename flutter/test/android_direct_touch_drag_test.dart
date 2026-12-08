@@ -1,0 +1,107 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_hbb/common/widgets/gestures.dart';
+import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _Input extends Fake implements InputModel {
+  final moves = <Offset>[];
+  @override
+  Future<void> moveMouse(double x, double y) async => moves.add(Offset(x, y));
+}
+
+class _Canvas extends Fake implements CanvasModel {
+  @override
+  double get x => -40;
+  @override
+  double get y => -20;
+  @override
+  double get scale => 2;
+  @override
+  double getAdjustY() => 8;
+  @override
+  Size getSize() => const Size(800, 600);
+  @override
+  void resetOffset() {}
+}
+
+class _Peer extends Fake implements FfiModel {
+  @override
+  Rect get rect => const Rect.fromLTWH(50, 20, 1280, 720);
+}
+
+class _Session extends Fake implements FFI {
+  @override
+  final _Input inputModel = _Input();
+  @override
+  final canvasModel = _Canvas();
+  @override
+  final ffiModel = _Peer();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  for (final hostFeedback in [false, true]) {
+    test('drag and paint follow the finger with host feedback $hostFeedback',
+        () async {
+      final session = _Session();
+      final cursor = CursorModel(WeakReference(session));
+      cursor.setHostPointerFeedback(hostFeedback);
+      final feedback = {
+        'x': '100',
+        'y': '100',
+        if (hostFeedback) 'visible': 'true',
+      };
+      cursor.updateDisplayOrigin(50, 20, updateCursorPos: false);
+      cursor.moveLocal(60, 148, adjust: 8);
+      cursor.androidDirectTouchDrag = true;
+      final painted = <Offset>[];
+      for (var i = 1; i <= 10; i++) {
+        await cursor.updateDirectTouchDrag(Offset(60.0 + i * 48, 148));
+        if (i <= 7) {
+          await cursor.updateCursorPosition(feedback, 'peer');
+        }
+        painted.add(Offset(cursor.x, cursor.y));
+      }
+      expect(session.inputModel.moves.last, const Offset(340, 100));
+      for (var i = 0; i < painted.length; i++) {
+        expect(painted[i], Offset(50.0 + (i + 1) * 24, 80));
+      }
+      // A finger that leaves the viewport clamps at the edge and tracks again on re-entry.
+      await cursor.updateDirectTouchDrag(const Offset(850, 148));
+      expect(session.inputModel.moves.last, const Offset(470, 100));
+      await cursor.updateDirectTouchDrag(const Offset(790, 148));
+      expect(session.inputModel.moves.last, const Offset(465, 100));
+      cursor.androidDirectTouchDrag = false;
+      expect(cursor.hostPointerVisible, hostFeedback);
+      await cursor.updateCursorPosition(feedback, 'peer');
+      expect(cursor.offset, const Offset(100, 100));
+    });
+  }
+
+  testWidgets('two separate touchscreen drags each get a start and an end',
+      (tester) async {
+    final events = <String>[];
+    await tester.pumpWidget(RawGestureDetector(
+      behavior: HitTestBehavior.opaque,
+      gestures: {
+        CustomTouchGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
+                () => CustomTouchGestureRecognizer(), (r) {
+          r.isDirectTouch = () => true;
+          r.onOneFingerPanStart = (_) => events.add('start');
+          r.onOneFingerPanEnd = (_) => events.add('end');
+        }),
+      },
+    ));
+    for (var i = 0; i < 2; i++) {
+      final finger = await tester.startGesture(const Offset(100, 100));
+      await finger.moveBy(const Offset(40, 0));
+      await finger.moveBy(const Offset(40, 0));
+      await finger.up();
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(events, ['start', 'end', 'start', 'end']);
+  });
+}
