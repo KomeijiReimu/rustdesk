@@ -252,24 +252,23 @@ TextFormField serverSettingsTextFormField({
 
 void setPrivacyModeDialog(
   OverlayDialogManager dialogManager,
-  List<TToggleMenu> privacyModeList,
-  RxString privacyModeState,
+  List<TToggleMenu> Function() privacyModeMenus,
 ) async {
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
       title: Text(translate('Privacy mode')),
-      content: Column(
+      content: Obx(() => Column(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: privacyModeList
-              .map((value) => CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    visualDensity: VisualDensity.compact,
-                    title: value.child,
-                    value: value.value,
-                    onChanged: value.onChanged,
-                  ))
-              .toList()),
+          children: privacyModeMenus().map(privacyModeCheckbox).toList())),
     );
   }, backDismiss: true, clickMaskDismiss: true);
 }
+
+Widget privacyModeCheckbox(TToggleMenu menu) => CheckboxListTile(
+      contentPadding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      title: menu.child,
+      value: menu.value,
+      onChanged: menu.onChanged,
+    );

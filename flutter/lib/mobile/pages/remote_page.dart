@@ -1484,13 +1484,12 @@ void showOptions(
             onChanged: (value) => gFFI.canvasModel.setLocked(value == true)));
   }
 
-  List<TToggleMenu> privacyModeList = [];
-  if ((gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
-      privacyModeState.isNotEmpty) {
-    privacyModeList = toolbarPrivacyMode(privacyModeState, context, id, gFFI);
-    if (privacyModeList.length == 1) {
-      displayToggles.add(privacyModeList[0]);
+  List<TToggleMenu> privacyModeMenus() {
+    if (privacyModeState.isEmpty &&
+        !(gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard)) {
+      return [];
     }
+    return toolbarPrivacyMode(privacyModeState, context, id, gFFI);
   }
 
   dialogManager.show((setState, close, context) {
@@ -1581,16 +1580,17 @@ void showOptions(
       ...displayTogglesList,
     ];
 
-    Widget privacyModeWidget = Offstage();
-    if (privacyModeList.length > 1) {
-      privacyModeWidget = ListTile(
+    final privacyModeWidget = Obx(() {
+      final menus = privacyModeMenus();
+      if (menus.isEmpty) return const SizedBox.shrink();
+      if (menus.length == 1) return privacyModeCheckbox(menus.single);
+      return ListTile(
         contentPadding: EdgeInsets.zero,
         visualDensity: VisualDensity.compact,
         title: Text(translate('Privacy mode')),
-        onTap: () => setPrivacyModeDialog(
-            dialogManager, privacyModeList, privacyModeState),
+        onTap: () => setPrivacyModeDialog(dialogManager, privacyModeMenus),
       );
-    }
+    });
 
     var popupDialogMenus = List<Widget>.empty(growable: true);
     final resolution = getResolutionMenu(gFFI, id);

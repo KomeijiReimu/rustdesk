@@ -379,13 +379,14 @@ fn turn_on_privacy_sync(
 }
 
 #[cfg(not(target_os = "ios"))]
-pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
+pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) -> Option<String> {
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
     let privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
     // Ownership can change while the caller validates the capturer.
-    if privacy_mode_lock.as_ref().map(|mode| mode.pre_conn_id()) != Some(owner_id) {
-        return;
+    let mode = privacy_mode_lock.as_ref()?;
+    if mode.pre_conn_id() != owner_id {
+        return None;
     }
     for connection in AUTHED_CONNS.lock().unwrap().iter() {
         if connection.conn_type != AuthConnType::Remote || connection.conn_id == owner_id {
@@ -399,6 +400,7 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
             );
         }
     }
+    Some(mode.get_impl_key().to_owned())
 }
 
 #[inline]

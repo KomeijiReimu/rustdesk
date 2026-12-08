@@ -5543,11 +5543,18 @@ impl Connection<'_> {
                             5_000,
                         );
                         if err_msg.is_empty() {
-                            privacy_mode::close_other_remote_connections_for_privacy(self.inner.id);
-                            crate::common::make_privacy_mode_msg(
-                                back_notification::PrivacyModeState::PrvOnSucceeded,
-                                impl_key,
-                            )
+                            match privacy_mode::close_other_remote_connections_for_privacy(
+                                self.inner.id,
+                            ) {
+                                Some(active_impl_key) => crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOnSucceeded,
+                                    active_impl_key,
+                                ),
+                                None => crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOnFailed,
+                                    impl_key,
+                                ),
+                            }
                         } else {
                             log::error!(
                                 "Check privacy mode failed: {}, turn off privacy mode.",
