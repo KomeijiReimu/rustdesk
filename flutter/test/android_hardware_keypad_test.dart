@@ -158,6 +158,20 @@ void main() {
     expectKeys([left, home, home, -home, home, -home, -left], null,
         [0, 2, 0, 0, 0, 0, 0]);
 
+    for (final (firstUp, lastUp) in const [(1, 2), (2, 1)]) {
+      await key(71, 151,
+          device: 1); // Same physical KP7, different Android results.
+      await key(71, 122, device: 2);
+      await key(71, firstUp == 1 ? 151 : 122, device: firstUp, down: false);
+      expectKeys([kp7]);
+      await key(71, lastUp == 1 ? 151 : 122, device: lastUp, repeat: 1);
+      await key(71, lastUp == 1 ? 151 : 122, device: lastUp, down: false);
+      expectKeys([kp7, -kp7]);
+      await key(71, 122, device: 2);
+      await key(71, 122, device: 2, down: false);
+      expectKeys([home, -home]);
+    }
+
     for (final (scan, code, usage) in const [
       (71, 123, 0x4d), (71, 135, 0x3e), // KP7 reports End or F5
       (36, 122, home), (900, 135, 0x3e), // Letter or unmapped scan

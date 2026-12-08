@@ -127,14 +127,16 @@ fn with_modifiers(
     }
     edges(release & ctrl, false);
     target();
-    // Restore real Ctrl last so it chords with restored Alt/Win. Otherwise a
-    // post-restore Ctrl tap disarms the eventual standalone Alt/Win break.
-    edges(release & !ctrl, true);
-    edges(release & ctrl, true);
-    if mask {
+    // Give left Alt/Win their post-mask before rearming AltGr: a left Ctrl
+    // break after right Alt down can clear the layout's implicit Ctrl.
+    const RIGHT_ALT: u8 = 0x40;
+    edges(release & !ctrl & !RIGHT_ALT, true);
+    if mask && release & (menu & !RIGHT_ALT) != 0 {
         edge(mask_key, true);
         edge(mask_key, false);
     }
+    edges(release & RIGHT_ALT, true);
+    edges(release & ctrl, true);
 }
 
 #[cfg(test)]
@@ -147,6 +149,7 @@ mod tests {
             (8, 8, false, 0xe3, 0xe0, true),        // Win alone
             (1, 1, true, 0xe0, 0xe3, true),         // source Ctrl arrives as Win
             (5, 4, false, 0xe2, 0xe0, false),       // held left Ctrl
+            (0x40, 0x40, false, 0xe6, 0xe0, true),  // AltGr owns implicit left Ctrl
             (0x50, 0x40, false, 0xe6, 0xe0, false), // AltGr with held right Ctrl
             (9, 1, true, 0xe0, 0xe3, false),        // source Meta is held wire Ctrl
         ] {
@@ -162,7 +165,9 @@ mod tests {
                 },
                 || events.borrow_mut().push(0x4a),
             );
-            let expected = if masked {
+            let expected = if masked && menu == 0xe6 {
+                vec![ctrl, -menu, -ctrl, 0x4a, menu]
+            } else if masked {
                 vec![ctrl, -menu, -ctrl, 0x4a, menu, ctrl, -ctrl]
             } else {
                 vec![-menu, 0x4a, menu]

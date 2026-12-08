@@ -175,9 +175,17 @@ class AndroidHardwareInput {
                   ? _Modifiers.reported
                   : _Modifiers.physical
         );
-        final alreadyHeld = _keys.containsValue(key);
-        _keys[id] = key;
-        if (!alreadyHeld) _sendDown(key, id, meta);
+        // Rust owns one press per physical HID, even across keyboards with
+        // different layouts. Its target stays fixed until the last release.
+        final owner = _keys.entries
+            .where((e) =>
+                e.value == key ||
+                (physical != null &&
+                    e.key.$1 != device &&
+                    e.value.physical == hid))
+            .firstOrNull;
+        _keys[id] = owner?.value ?? key;
+        if (owner == null) _sendDown(key, id, meta);
       } else {
         final key = _keys.remove(id);
         if (key != null) _sendUp(key, id.$2);

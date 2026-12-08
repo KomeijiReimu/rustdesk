@@ -1380,6 +1380,11 @@ fn windows_peer_special_key(peer: &str, event: &Event) -> Option<KeyEvent> {
     if !is_pause {
         return None;
     }
+    // Android cleanup keeps the physical owner but maps its saved wire HID.
+    #[cfg(target_os = "android")]
+    if event.usb_hid != 0 && rdev::usb_hid_key_from_code(event.usb_hid as _) != Key::Pause {
+        return None;
+    }
 
     let mut key_event = KeyEvent::new();
     key_event.mode = KeyboardMode::Legacy.into();

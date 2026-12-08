@@ -1084,6 +1084,14 @@ mod tests {
         edge(Some(0x5f), 0x4a, 0, false);
         edge(Some(0x4a), 0x4a, 0, false);
         assert_eq!(*sent.borrow(), [(0xe047, true), (0xe047, true), (0xe047, false)]);
+        #[cfg(target_os = "android")]
+        {
+            sent.borrow_mut().clear();
+            edge(Some(0x48), 0x4a, 0, true); // Physical Pause owns wire Home.
+            release_remote_non_modifiers("map", "windows", &|e| sent.borrow_mut().push((e.chr(), e.down)));
+            edge(Some(0x48), 0x4a, 0, false);
+            assert_eq!(*sent.borrow(), [(0xe047, true), (0xe047, false)]);
+        }
         *CACHE.write().unwrap() = saved;
     }
 
