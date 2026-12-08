@@ -143,21 +143,31 @@ class AndroidHardwareInput {
             action != null || (keypad != null && keypad != physical);
         // Some Android layouts already report the keypad navigation result but
         // leave Shift set. Use that result, not the legend for the scan code.
-        final keypadDestination = keypad != null
-            ? _keypadNavigation[keypad]
-            : _keypadNavigation.containsKey(physical) &&
-                    _keypadNavigation.containsValue(action)
-                ? action
-                : null;
-        final invert = keypadDestination != null &&
+        final keypadAction = physical != null &&
+            physical >= 0x59 &&
+            physical <= 0x63 &&
+            action != null &&
+            action >= 0x49 &&
+            action <= 0x52;
+        final invert = (keypad != null || keypadAction) &&
             (_lockModes & (1 << 2)) != 0 &&
-            const [0xe1, 0xe5].any((s) =>
-                _hasKey(s) && (!useMeta || _reportedModifier(meta, s))) &&
-            !_heldElsewhere(0xe1, device) &&
-            !_heldElsewhere(0xe5, device) &&
-            !_shortcutModifiers.any(_hasKey);
+            (_hasKey(0xe1) || _hasKey(0xe5)) &&
+            (meta & 0x08) == 0 && // Android META_FUNCTION_ON
+            !_shortcutModifiers
+                .any((m) => _hasKey(m) || _reportedModifier(meta, m));
+        // Preserve physical keypad shortcuts unless Android consumed a modifier
+        // from this keyboard to produce the reported action.
+        final mixedKeypad = keypadAction &&
+                _shortcutModifiers.any(_hasKey) &&
+                !_keys.entries.any((entry) =>
+                    entry.key.$1 == device &&
+                    entry.value.usage >= 0xe0 &&
+                    entry.value.usage <= 0xe7 &&
+                    !_reportedModifier(meta, entry.value.usage))
+            ? physical
+            : null;
         final key = (
-          usage: invert ? keypadDestination : usage,
+          usage: mixedKeypad ?? usage,
           physical: hid,
           modifiers: invert
               ? _Modifiers.keypadShift
@@ -171,7 +181,7 @@ class AndroidHardwareInput {
       } else {
         final key = _keys.remove(id);
         if (key != null && !_hasKey(key.usage)) {
-          _sendKey(key.usage, false);
+          _sendKey(key.usage, false, key.modifiers);
         }
       }
       return;
@@ -236,19 +246,6 @@ class AndroidHardwareInput {
         _ => null,
       };
 
-  static const _keypadNavigation = {
-    0x59: 0x4d, // 1 → End
-    0x5a: 0x51, // 2 → Down
-    0x5b: 0x4e, // 3 → Page Down
-    0x5c: 0x50, // 4 → Left
-    0x5e: 0x4f, // 6 → Right
-    0x5f: 0x4a, // 7 → Home
-    0x60: 0x52, // 8 → Up
-    0x61: 0x4b, // 9 → Page Up
-    0x62: 0x49, // 0 → Insert
-    0x63: 0x4c, // Decimal → Delete
-  };
-
   bool _hasKey(int usage) => _keys.values.any((key) => key.usage == usage);
 
   bool _heldElsewhere(int usage, int device) => _keys.entries
@@ -272,29 +269,40 @@ class AndroidHardwareInput {
       _sendKey(key.usage, true);
       return;
     }
-    final consumed = [
-      for (var usage = 0xe0; usage <= 0xe7; usage++)
-        if ((key.modifiers == _Modifiers.keypadShift
-                ? usage == 0xe1 || usage == 0xe5
-                : !_reportedModifier(meta, usage)) &&
-            _hasKey(usage) &&
-            !_heldElsewhere(usage, device))
-          usage
-    ];
+    final consumed = <int>[];
+    if (key.modifiers == _Modifiers.keypadShift) {
+      final left = _hasKey(0xe1), right = _hasKey(0xe5);
+      // On Windows, breaking either of two held sides can clear generic Shift.
+      if (left != right) consumed.add(left ? 0xe1 : 0xe5);
+    } else {
+      for (var usage = 0xe0; usage <= 0xe7; usage++) {
+        if (_hasKey(usage) &&
+            !_reportedModifier(meta, usage) &&
+            !_heldElsewhere(usage, device)) {
+          consumed.add(usage);
+        }
+      }
+    }
     for (final usage in consumed) {
       _sendKey(usage, false);
     }
-    _sendKey(key.usage, true);
+    _sendKey(key.usage, true, key.modifiers);
     for (final usage in consumed) {
       _sendKey(usage, true);
     }
   }
 
-  void _sendKey(int usage, bool down) => bind.sessionAndroidHardwareKey(
-      sessionId: input.sessionId,
-      usbHid: usage,
-      lockModes: _lockModes,
-      down: down);
+  void _sendKey(int usage, bool down,
+          [_Modifiers modifiers = _Modifiers.physical]) =>
+      bind.sessionAndroidHardwareKey(
+          sessionId: input.sessionId,
+          usbHid: usage,
+          lockModes: modifiers == _Modifiers.keypadShift &&
+                  usage >= 0x59 &&
+                  usage <= 0x63
+              ? _lockModes & ~(1 << 2)
+              : _lockModes,
+          down: down);
 
   void _sendMouse(Map<String, dynamic> event) {
     // Key and mouse packets are queued in event order. The Windows button-down
@@ -340,9 +348,8 @@ class AndroidHardwareInput {
         .toList();
     for (final entry in held) {
       _keys.remove(entry.key);
-    }
-    for (final usage in held.map((e) => e.value.usage).toSet()) {
-      if (!_hasKey(usage)) _sendKey(usage, false);
+      final key = entry.value;
+      if (!_hasKey(key.usage)) _sendKey(key.usage, false, key.modifiers);
     }
   }
 }
