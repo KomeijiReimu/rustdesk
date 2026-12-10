@@ -1005,6 +1005,47 @@ message PortForwardChannel {
   }
 }
 
+// Interactive Windows file copy. The receiving connection owns the offer;
+// absolute paths on the source machine never cross the wire.
+message FileDragEntry {
+  string name = 1; // Relative to the selected roots, including their names.
+  uint64 size = 2;
+  bool directory = 3;
+}
+message FileDragBegin {
+  repeated FileDragEntry entries = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+}
+message FileDragPoint {
+  sint32 x = 1;
+  sint32 y = 2;
+}
+message FileDragRead {
+  uint32 request_id = 1;
+  uint32 index = 2;
+  uint64 offset = 3;
+  uint32 length = 4;
+}
+message FileDragChunk {
+  uint32 request_id = 1;
+  bytes data = 2;
+  string error = 3;
+}
+message FileDrag {
+  uint64 offer_id = 1;
+  oneof union {
+    FileDragBegin begin = 2;
+    FileDragPoint over = 3;
+    FileDragPoint commit = 4;
+    bool cancel = 5;
+    bool feedback = 6; // Controlled -> controller: Explorer accepts COPY here.
+    FileDragRead read = 7;
+    FileDragChunk chunk = 8;
+    string end = 9; // Controlled -> controller: empty on success.
+  }
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1040,5 +1081,6 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    FileDrag file_drag = 35;
   }
 }
