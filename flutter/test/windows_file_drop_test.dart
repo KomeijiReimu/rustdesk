@@ -124,8 +124,9 @@ void main() {
     expect(effects, isEmpty);
     drop.feedback(5, 'none', '');
     expect(await event('over', 3, 6, 86), isFalse);
-    drop.feedback(5, 'copy', '');
+    // NONE describes an earlier hover, not the Explorer child at release.
     expect(await event('probe', 3, 7, 94), isTrue);
+    await event('commit', 3, 7, 94);
     await event('commit', 3, 7, 94);
     await event('leave', 3, 7, 94);
     expect(sent, [
@@ -138,7 +139,6 @@ void main() {
     ]);
     expect(effects, [
       [3, 5, false],
-      [3, 6, true]
     ]);
     sent.clear();
     expect(await event('enter', 8, 8, 80), isTrue);
@@ -156,5 +156,12 @@ void main() {
     expect(await event('probe', 11, 12, 90), isTrue); // No network round trip.
     await event('commit', 11, 12, 90);
     expect(sent.last, [11, 'commit', 45, 45, []]);
+    sent.clear();
+    expect(await event('enter', 13, 13, 80), isTrue);
+    drop.feedback(13, 'copy', '');
+    expect(await event('probe', 13, 14, 40), isFalse); // Toolbar at release.
+    await event('leave', 13, 14, 40);
+    expect(await event('probe', 13, 14, 80), isFalse);
+    expect(sent.map((e) => e[1]), ['begin', 'cancel']);
   });
 }

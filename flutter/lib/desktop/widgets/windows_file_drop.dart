@@ -19,7 +19,7 @@ class WindowsFileDrop {
   final void Function(String) showError;
 
   int _gesture = 0, _pointId = 0, _offer = 0;
-  bool _copy = false;
+  bool _hoverCopy = false;
   List<String> _paths = const [];
   final _committed = <int>{};
 
@@ -66,8 +66,8 @@ class WindowsFileDrop {
       _end();
       if (error.isNotEmpty) showError(error);
     } else if (state == 'copy' || state == 'none') {
-      _copy = state == 'copy';
-      _effect(_copy && enabled());
+      _hoverCopy = state == 'copy';
+      _effect(_hoverCopy && enabled());
     }
   }
 
@@ -78,7 +78,7 @@ class WindowsFileDrop {
   void _cancelOffer() {
     if (_offer != 0) send(_offer, 'cancel', 0, 0, const []);
     _offer = 0;
-    _copy = false;
+    _hoverCopy = false;
   }
 
   void _end() {
@@ -122,10 +122,7 @@ class WindowsFileDrop {
     }
     final point = owner._hit(a[2], a[3]);
     if (call.method == 'commit') {
-      if (point != null &&
-          owner._offer != 0 &&
-          owner._copy &&
-          owner._pointId == pointId) {
+      if (point != null && owner._offer != 0 && owner._pointId == pointId) {
         owner.send(
             owner._offer, 'commit', point.x.toInt(), point.y.toInt(), const []);
         owner._committed.add(owner._offer);
@@ -135,6 +132,7 @@ class WindowsFileDrop {
       return false;
     }
     if (!const ['enter', 'over', 'probe'].contains(call.method)) return false;
+    if (pointId <= owner._pointId) return false;
     owner._pointId = pointId;
     if (point == null) {
       owner._cancelOffer();
@@ -142,14 +140,15 @@ class WindowsFileDrop {
     }
     if (owner._offer == 0) {
       owner._offer = pointId;
-      // Do not turn a quick real drop into a cancel while feedback is in flight.
-      owner._copy = true;
+      owner._hoverCopy = true;
       owner.send(
           pointId, 'begin', point.x.toInt(), point.y.toInt(), owner._paths);
     } else {
       owner.send(
           owner._offer, 'over', point.x.toInt(), point.y.toInt(), const []);
     }
-    return owner._copy;
+    // Feedback has no coordinates. Only the host's OLE Drop can decide which
+    // Explorer child accepts the release; the final probe checks local eligibility.
+    return call.method == 'probe' || owner._hoverCopy;
   }
 }
