@@ -1,8 +1,8 @@
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 
 /// Each engine has one HWND/channel, but can retain multiple remote tabs.
 /// Pin the local gesture to the tab selected at DragEnter, including when it
@@ -19,7 +19,7 @@ class WindowsFileDrop {
   final void Function(String) showError;
 
   int _gesture = 0, _pointId = 0, _offer = 0;
-  bool _hoverCopy = false;
+  final _remoteRejected = ValueNotifier(false);
   List<String> _paths = const [];
   final _committed = <int>{};
 
@@ -40,6 +40,7 @@ class WindowsFileDrop {
   void dispose() {
     if (_owner == this) _effect(false);
     _end();
+    _remoteRejected.dispose();
     _surfaces.remove(this);
     if (_surfaces.isEmpty) {
       _channel.setMethodCallHandler(null);
@@ -66,10 +67,27 @@ class WindowsFileDrop {
       _end();
       if (error.isNotEmpty) showError(error);
     } else if (state == 'copy' || state == 'none') {
-      _hoverCopy = state == 'copy';
-      _effect(_hoverCopy && enabled());
+      if (enabled()) {
+        _remoteRejected.value = state == 'none';
+      } else {
+        checkEnabled();
+      }
     }
   }
+
+  Widget buildAdvisory(String label) => Positioned(
+        left: 0,
+        right: 0,
+        bottom: 16,
+        child: IgnorePointer(
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _remoteRejected,
+            builder: (_, rejected, __) => rejected
+                ? Center(child: Chip(label: Text(label)))
+                : const SizedBox.shrink(),
+          ),
+        ),
+      );
 
   void _effect(bool copy) {
     _channel.invokeMethod<void>('effect', [_gesture, _pointId, copy]);
@@ -78,7 +96,7 @@ class WindowsFileDrop {
   void _cancelOffer() {
     if (_offer != 0) send(_offer, 'cancel', 0, 0, const []);
     _offer = 0;
-    _hoverCopy = false;
+    _remoteRejected.value = false;
   }
 
   void _end() {
@@ -140,15 +158,14 @@ class WindowsFileDrop {
     }
     if (owner._offer == 0) {
       owner._offer = pointId;
-      owner._hoverCopy = true;
       owner.send(
           pointId, 'begin', point.x.toInt(), point.y.toInt(), owner._paths);
     } else {
       owner.send(
           owner._offer, 'over', point.x.toInt(), point.y.toInt(), const []);
     }
-    // Feedback has no coordinates. Only the host's OLE Drop can decide which
-    // Explorer child accepts the release; the final probe checks local eligibility.
-    return call.method == 'probe' || owner._hoverCopy;
+    // OLE can replace Drop with DragLeave if the last local effect was NONE.
+    // Keep eligible relay points COPY; show the peer's hover feedback separately.
+    return true;
   }
 }

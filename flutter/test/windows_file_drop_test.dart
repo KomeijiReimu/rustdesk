@@ -1,7 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_hbb/desktop/widgets/windows_file_drop.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -83,9 +83,9 @@ void main() {
       send: (id, action, x, y, paths) => sent.add([id, action, x, y, paths]),
       showError: fail,
     )..attach();
-    await tester.pumpWidget(Directionality(
-        textDirection: TextDirection.ltr,
-        child: Stack(children: [
+    const label = 'Transfer file: Not available';
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: Stack(children: [
           Positioned.fill(
               child: Listener(
                   key: drop.canvasKey, behavior: HitTestBehavior.opaque)),
@@ -94,8 +94,9 @@ void main() {
               top: 15,
               width: 20,
               height: 20,
-              child: Listener(behavior: HitTestBehavior.opaque))
-        ])));
+              child: Listener(behavior: HitTestBehavior.opaque)),
+          drop.buildAdvisory(label),
+        ]))));
     addTearDown(() {
       drop.dispose();
       tester.view.resetDevicePixelRatio();
@@ -121,12 +122,23 @@ void main() {
     expect(await event('over', 3, 4, 40), isFalse); // Covered by toolbar.
     expect(await event('over', 3, 5, 80), isTrue);
     drop.feedback(3, 'none', ''); // Feedback for the cancelled offer.
+    await tester.pump();
+    expect(find.text(label), findsNothing);
     expect(effects, isEmpty);
     drop.feedback(5, 'none', '');
-    expect(await event('over', 3, 6, 86), isFalse);
+    await tester.pump();
+    expect(find.text(label), findsOneWidget);
+    expect(find.bySemanticsLabel(label), findsOneWidget);
+    // The visible advisory is not an overlay that invalidates its own canvas.
+    final underLabel = tester.hitTestOnBinding(tester.getCenter(find.text(label)));
+    expect(underLabel.path.map((entry) => entry.target),
+        contains(drop.canvasKey.currentContext!.findRenderObject()));
+    expect(await event('over', 3, 6, 86), isTrue); // OLE must still call Drop.
     // NONE describes an earlier hover, not the Explorer child at release.
     expect(await event('probe', 3, 7, 94), isTrue);
     await event('commit', 3, 7, 94);
+    await tester.pump();
+    expect(find.text(label), findsNothing);
     await event('commit', 3, 7, 94);
     await event('leave', 3, 7, 94);
     expect(sent, [
@@ -137,13 +149,15 @@ void main() {
       [5, 'over', 47, 47, []],
       [5, 'commit', 47, 47, []]
     ]);
-    expect(effects, [
-      [3, 5, false],
-    ]);
+    expect(effects, isEmpty); // Remote feedback must not disable OLE at rest.
     sent.clear();
     expect(await event('enter', 8, 8, 80), isTrue);
+    drop.feedback(8, 'none', '');
+    await tester.pump();
     model.permissions['keyboard'] = false;
     drop.checkEnabled();
+    await tester.pump();
+    expect(find.text(label), findsNothing);
     expect(await event('probe', 8, 9, 94), isFalse);
     await event('commit', 8, 9, 94);
     expect(sent.map((e) => e[1]), ['begin', 'cancel']);
@@ -158,8 +172,15 @@ void main() {
     expect(sent.last, [11, 'commit', 45, 45, []]);
     sent.clear();
     expect(await event('enter', 13, 13, 80), isTrue);
+    drop.feedback(13, 'none', '');
+    await tester.pump();
     drop.feedback(13, 'copy', '');
+    await tester.pump();
+    expect(find.text(label), findsNothing);
+    drop.feedback(13, 'none', '');
     expect(await event('probe', 13, 14, 40), isFalse); // Toolbar at release.
+    await tester.pump();
+    expect(find.text(label), findsNothing);
     await event('leave', 13, 14, 40);
     expect(await event('probe', 13, 14, 80), isFalse);
     expect(sent.map((e) => e[1]), ['begin', 'cancel']);

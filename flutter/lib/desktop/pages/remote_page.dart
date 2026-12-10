@@ -1048,6 +1048,11 @@ class _RemotePageState extends State<RemotePage>
             QualityMonitor(_ffi.qualityMonitorModel), null, null),
       ),
     );
+    final drop = _fileDrop;
+    if (drop != null) {
+      paints.add(drop.buildAdvisory(
+          '${translate('Transfer file')}: ${translate('Not available')}'));
+    }
     return Stack(
       children: paints,
     );
