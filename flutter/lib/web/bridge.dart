@@ -1395,6 +1395,17 @@ class RustdeskImpl {
     return timeoutFuture;
   }
 
+  void sessionWindowsFileDrag(
+      {required UuidValue sessionId,
+      required int offerId,
+      required String action,
+      required int x,
+      required int y,
+      required List<String> paths,
+      dynamic hint}) {
+    throw UnsupportedError('Windows native file drag');
+  }
+
   Future<void> sessionSendPointer(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
     throw UnimplementedError("sessionSendPointer");

@@ -23,6 +23,7 @@ import '../../utils/image.dart';
 import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
+import '../widgets/windows_file_drop.dart';
 import 'macos_full_screen_focus_recovery.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
@@ -109,6 +110,7 @@ class _RemotePageState extends State<RemotePage>
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
+  WindowsFileDrop? _fileDrop;
   final _cursorOverImage = false.obs;
   late RxBool _showRemoteCursor;
   late RxBool _zoomCursor;
@@ -151,6 +153,28 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    if (isWindows && !isWeb) {
+      final model = _ffi.ffiModel;
+      final drop = WindowsFileDrop(
+        enabled: () =>
+            mounted && _windowsCanFocusRemoteInput && model.acceptsWindowsFileDrop,
+        mapPoint: _ffi.inputModel.windowsFileDropPoint,
+        send: (id, action, x, y, paths) => bind.sessionWindowsFileDrag(
+            sessionId: sessionId,
+            offerId: id,
+            action: action,
+            x: x,
+            y: y,
+            paths: paths),
+        showError: (error) => showToast(error),
+      );
+      _fileDrop = drop;
+      model.onWindowsFileDrag = drop.feedback;
+      model.addListener(drop.checkEnabled);
+      _tabStateSubscription =
+          widget.tabController?.state.listen((_) => drop.checkEnabled());
+      drop.attach();
+    }
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -653,6 +677,13 @@ class _RemotePageState extends State<RemotePage>
   @override
   Future<void> dispose() async {
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
+    final drop = _fileDrop;
+    if (drop != null) {
+      _tabStateSubscription?.cancel();
+      _ffi.ffiModel.removeListener(drop.checkEnabled);
+      _ffi.ffiModel.onWindowsFileDrag = null;
+      drop.dispose();
+    }
 
     // https://github.com/flutter/flutter/issues/64935
     if (isMacOS) {
@@ -983,9 +1014,14 @@ class _RemotePageState extends State<RemotePage>
                         cursorOverImage: _cursorOverImage,
                         keyboardEnabled: _keyboardEnabled,
                         remoteCursorMoved: _remoteCursorMoved,
-                        listenerBuilder: (child) =>
-                            _buildRawTouchAndPointerRegion(
-                                child, enterView, leaveView),
+                        listenerBuilder: (child) {
+                          final region = _buildRawTouchAndPointerRegion(
+                              child, enterView, leaveView);
+                          final drop = _fileDrop;
+                          return drop == null
+                              ? region
+                              : Listener(key: drop.canvasKey, child: region);
+                        },
                         ffi: _ffi,
                       );
                     }),

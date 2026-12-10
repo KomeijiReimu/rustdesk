@@ -2342,6 +2342,22 @@ class InputModel {
     return null;
   }
 
+  // OLE points are not pointer input: use only the coordinate transform, not
+  // cursor ownership, edge scrolling, or the mouse-up/window-snapping grace.
+  Point? windowsFileDropPoint(Offset logical) {
+    final ffi = parent.target!;
+    return _handlePointerDevicePos(
+      kPointerEventKindMouse,
+      logical.dx - CanvasModel.leftToEdge,
+      logical.dy - CanvasModel.topToEdge,
+      false,
+      CanvasCoords.fromCanvasModel(ffi.canvasModel),
+      ffi.ffiModel.rect,
+      kMouseEventTypeDefault,
+      dropDisplays: ffi.ffiModel.pi.getCurDisplays(),
+    );
+  }
+
   Point? _handlePointerDevicePos(
     String kind,
     double x,
@@ -2352,6 +2368,7 @@ class InputModel {
     String evtType, {
     bool onExit = false,
     int buttons = kPrimaryMouseButton,
+    List<Display>? dropDisplays,
   }) {
     if (rect == null) {
       return null;
@@ -2380,6 +2397,19 @@ class InputModel {
 
     x /= canvas.scale;
     y /= canvas.scale;
+    Rect? dropRect;
+    if (dropDisplays != null) {
+      final raw = Offset(x + rect.left, y + rect.top);
+      for (final d in dropDisplays) {
+        final bounds =
+            Rect.fromLTWH(d.x, d.y, d.width.toDouble(), d.height.toDouble());
+        if (bounds.contains(raw)) {
+          dropRect = bounds;
+          break;
+        }
+      }
+      if (dropRect == null) return null;
+    }
     if (canvas.scale > 0 && canvas.scale < 1) {
       final step = 1.0 / canvas.scale - 1;
       if (nearRight) {
@@ -2391,6 +2421,10 @@ class InputModel {
     }
     x += rect.left;
     y += rect.top;
+    if (dropRect != null) {
+      return Point(x.clamp(dropRect.left, dropRect.right - 1),
+          y.clamp(dropRect.top, dropRect.bottom - 1));
+    }
 
     if (onExit) {
       final pos = setNearestEdge(x, y, rect);

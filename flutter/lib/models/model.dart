@@ -105,6 +105,7 @@ class CachedPeerData {
 }
 
 class FfiModel with ChangeNotifier {
+  void Function(int, String, String)? onWindowsFileDrag;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
   int? lastUserDisplay;
@@ -165,6 +166,14 @@ class FfiModel with ChangeNotifier {
 
   bool get isPeerLinux => _pi.platform == kPeerPlatformLinux;
   bool get isPeerWindows => _pi.platform == kPeerPlatformWindows;
+  bool get acceptsWindowsFileDrop =>
+      pi.isSet.isTrue &&
+      waitForFirstImage.isFalse &&
+      isPeerWindows &&
+      pi.platformAdditions['windows_file_drop_v1'] == true &&
+      keyboard &&
+      permissions['file'] != false &&
+      !viewOnly;
 
   bool get viewOnly => _viewOnly;
   bool get showMyCursor => _showMyCursor;
@@ -361,6 +370,11 @@ class FfiModel with ChangeNotifier {
         Clipboard.setData(ClipboardData(text: evt['content']));
       } else if (name == 'permission') {
         updatePermission(evt, peerId);
+      } else if (name == 'file_drag') {
+        final id = int.tryParse(evt['offer_id'] ?? '');
+        if (id != null) {
+          onWindowsFileDrag?.call(id, evt['state'], evt['error'] ?? '');
+        }
       } else if (name == 'chat_client_mode') {
         parent.target?.chatModel
             .receive(ChatModel.clientModeID, evt['text'] ?? '');
