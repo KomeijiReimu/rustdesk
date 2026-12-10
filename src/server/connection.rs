@@ -2565,18 +2565,19 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     fn supports_file_drag(&self) -> bool {
-        self.authorized
-            && self.is_authed_remote_conn()
-            && self.lr.my_platform == "Windows"
-            && !self.tx_to_cm.is_closed()
-            && drag::interactive()
+        self.authorized && self.is_authed_remote_conn() && self.lr.my_platform == "Windows"
     }
 
     #[cfg(windows)]
     fn can_file_drag(&self) -> bool {
         // One-way file transfer allows controller -> host; the file clipboard subscription
         // controls a different path and is intentionally not part of this gate.
-        self.services_subed && self.file && self.peer_keyboard_enabled() && self.supports_file_drag()
+        self.services_subed
+            && self.file
+            && self.peer_keyboard_enabled()
+            && self.supports_file_drag()
+            && !self.tx_to_cm.is_closed()
+            && drag::interactive()
     }
 
     #[cfg(windows)]
