@@ -65,6 +65,8 @@ pub(crate) use ipc_auth::authorize_windows_portable_service_ipc_connection;
 pub(crate) use ipc_auth::ensure_peer_executable_matches_current_by_pid_opt;
 #[cfg(windows)]
 pub(crate) use ipc_auth::log_rejected_windows_ipc_connection;
+#[cfg(windows)]
+pub(crate) use ipc_auth::authorize_windows_main_ipc_connection as authorize_file_drag_pipe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ipc_auth::{
     active_uid, authorize_service_scoped_ipc_connection, authorize_unix_main_ipc_connection,
@@ -392,6 +394,11 @@ pub enum Data {
     NatType(Option<i32>),
     ConfirmedKey(Option<(Vec<u8>, Vec<u8>)>),
     RawMessage(Vec<u8>),
+    #[cfg(windows)]
+    FileDragFrame {
+        #[serde(skip)]
+        frame: base::message_proto::FileDrag,
+    },
     Socks(Option<config::Socks5Server>),
     FS(FS),
     Test,
@@ -1817,6 +1824,31 @@ where
     pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
         self.inner.send(data).await?;
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn send_file_drag(
+        &mut self,
+        frame: base::message_proto::FileDrag,
+    ) -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+        let bytes = frame.write_to_bytes()?;
+        self.send(&Data::FileDragFrame {
+            frame: Default::default(),
+        })
+        .await?;
+        self.send_raw(bytes.into()).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn next_file_drag(&mut self) -> ResultType<base::message_proto::FileDrag> {
+        use hbb_common::protobuf::Message as _;
+        self.inner
+            .codec_mut()
+            .set_max_packet_length(crate::platform::windows_file_drag::MAX_FRAME);
+        let bytes = self.next_raw().await;
+        self.inner.codec_mut().set_max_packet_length(usize::MAX);
+        Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)
     }
 
     pub async fn next_raw(&mut self) -> ResultType<bytes::BytesMut> {

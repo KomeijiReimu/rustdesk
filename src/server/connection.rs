@@ -16,6 +16,8 @@ use crate::keyboard::client::map_key_to_control_key;
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
 use crate::portable_service::client as portable_client;
+#[cfg(windows)]
+use crate::platform::windows_file_drag as drag;
 use crate::{
     client::{
         new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
@@ -437,6 +439,8 @@ pub struct Connection<'a> {
     show_remote_cursor: bool,
     #[cfg(windows)]
     host_pointer_feedback: bool,
+    #[cfg(windows)]
+    file_drag: drag::Offers,
     // by peer
     ip: String,
     // by peer
@@ -681,6 +685,8 @@ impl Connection<'_> {
             show_remote_cursor: false,
             #[cfg(windows)]
             host_pointer_feedback: false,
+            #[cfg(windows)]
+            file_drag: Default::default(),
             follow_remote_cursor: false,
             follow_remote_window: false,
             multi_ui_session: false,
@@ -871,6 +877,8 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::CmErr(e) => {
+                            #[cfg(windows)]
+                            conn.revoke_file_drag("Connection manager disconnected").await;
                             if e != "expected" {
                                 // cm closed before connection
                                 conn.on_close(&format!("connection manager error: {}", e), false).await;
@@ -890,6 +898,10 @@ impl Connection<'_> {
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
+                            #[cfg(windows)]
+                            if !enabled && (name == "file" || name == "keyboard") {
+                                conn.revoke_file_drag("File drop permission revoked").await;
+                            }
                             // Android broadcasts these to every connection; only remote sessions use them.
                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
                                 continue;
@@ -1013,6 +1025,8 @@ impl Connection<'_> {
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
                         }
+                        #[cfg(windows)]
+                        ipc::Data::FileDragFrame { frame } => conn.handle_file_drag(frame, false).await,
                         ipc::Data::RawMessage(bytes) => {
                             allow_err!(conn.stream.send_raw(bytes).await);
                         }
@@ -1296,6 +1310,10 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    #[cfg(windows)]
+                    if conn.file_drag.active().is_some() && !conn.can_file_drag() {
+                        conn.revoke_file_drag("File drop no longer available").await;
+                    }
                     #[cfg(windows)]
                     conn.portable_check();
                     #[cfg(windows)]
@@ -2139,6 +2157,9 @@ impl Connection<'_> {
         #[cfg(target_os = "windows")]
         {
             platform_additions.insert("host_pointer_feedback".into(), json!(true));
+            if self.supports_file_drag() {
+                platform_additions.insert("windows_file_drop_v1".into(), json!(true));
+            }
             platform_additions.insert(
                 "is_installed".into(),
                 json!(crate::platform::is_installed()),
@@ -2540,6 +2561,82 @@ impl Connection<'_> {
 
     fn peer_keyboard_enabled(&self) -> bool {
         self.keyboard && !self.disable_keyboard
+    }
+
+    #[cfg(windows)]
+    fn supports_file_drag(&self) -> bool {
+        self.authorized
+            && self.is_authed_remote_conn()
+            && self.lr.my_platform == "Windows"
+            && !self.tx_to_cm.is_closed()
+            && drag::interactive()
+    }
+
+    #[cfg(windows)]
+    fn can_file_drag(&self) -> bool {
+        // One-way file transfer allows controller -> host; the file clipboard subscription
+        // controls a different path and is intentionally not part of this gate.
+        self.services_subed && self.file && self.peer_keyboard_enabled() && self.supports_file_drag()
+    }
+
+    #[cfg(windows)]
+    async fn send_file_drag(&mut self, frame: FileDrag) {
+        let mut msg = Message::new();
+        msg.set_file_drag(frame);
+        self.send(msg).await;
+    }
+
+    #[cfg(windows)]
+    fn cancel_file_drag(&mut self) -> Option<u64> {
+        let id = self.file_drag.finish()?;
+        self.send_to_cm(ipc::Data::FileDragFrame {
+            frame: drag::frame(id, file_drag::Union::Cancel(true)),
+        });
+        Some(id)
+    }
+
+    #[cfg(windows)]
+    async fn revoke_file_drag(&mut self, reason: &str) {
+        if let Some(id) = self.cancel_file_drag() {
+            self.send_file_drag(drag::end(id, reason)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    async fn handle_file_drag(&mut self, f: FileDrag, peer: bool) {
+        let id = f.offer_id;
+        if !self.can_file_drag() {
+            let active = self.file_drag.active();
+            self.revoke_file_drag("File drop permission denied").await;
+            if peer && active != Some(id) && matches!(f.union, Some(file_drag::Union::Begin(_))) {
+                self.send_file_drag(drag::end(id, "File drop permission denied"))
+                    .await;
+            }
+            return;
+        }
+        match self.file_drag.accept(&f, peer) {
+            Ok(false) => (),
+            Ok(true) if peer => {
+                let cancel = matches!(f.union, Some(file_drag::Union::Cancel(_)));
+                if self
+                    .tx_to_cm
+                    .send(ipc::Data::FileDragFrame { frame: f })
+                    .is_err()
+                {
+                    self.file_drag.finish();
+                    self.send_file_drag(drag::end(id, "Connection manager disconnected"))
+                        .await;
+                } else if cancel {
+                    self.send_file_drag(drag::end(id, "File drop cancelled"))
+                        .await;
+                }
+            }
+            Ok(true) => self.send_file_drag(f).await,
+            Err(reason) if self.file_drag.active() == Some(id) => {
+                self.revoke_file_drag(reason).await
+            }
+            Err(reason) => self.send_file_drag(drag::end(id, reason)).await,
+        }
     }
 
     #[cfg(windows)]
@@ -3443,6 +3540,8 @@ impl Connection<'_> {
                 return true;
             }
             match msg.union {
+                #[cfg(windows)]
+                Some(message::Union::FileDrag(f)) => self.handle_file_drag(f, true).await,
                 #[allow(unused_mut)]
                 Some(message::Union::MouseEvent(mut me)) => {
                     if self.is_authed_view_camera_conn() {
@@ -5330,6 +5429,7 @@ impl Connection<'_> {
             if q != BoolOption::NotSet {
                 #[cfg(windows)]
                 if q == BoolOption::Yes && self.peer_keyboard_enabled() {
+                    self.revoke_file_drag("Remote session is view-only").await;
                     self.revoke_queued_input();
                     self.set_host_pointer_feedback(false);
                 }
@@ -5677,6 +5777,7 @@ impl Connection<'_> {
         self.closed = true;
         #[cfg(windows)]
         {
+            self.cancel_file_drag();
             self.revoke_queued_input();
             self.set_host_pointer_feedback(false);
             self.privacy_preparation.take();
@@ -6859,6 +6960,11 @@ async fn start_ipc(
                     }
                     Ok(Some(data)) => {
                         match data {
+                            #[cfg(windows)]
+                            ipc::Data::FileDragFrame { .. } => {
+                                let frame = stream.next_file_drag().await?;
+                                tx_from_cm.send(ipc::Data::FileDragFrame { frame })?;
+                            }
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
                                 let data = ipc::Data::ClickTime(ct);
@@ -6892,6 +6998,11 @@ async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        #[cfg(windows)]
+                        if let Data::FileDragFrame { frame } = data {
+                            stream.send_file_drag(frame).await?;
+                            continue;
+                        }
                         if let Data::FS(ipc::FS::WriteBlock{id,
                             file_num,
                             data,
@@ -7148,6 +7259,7 @@ impl Drop for Connection<'_> {
         self.release_pressed_modifiers();
         #[cfg(windows)]
         if !self.closed {
+            self.cancel_file_drag();
             self.revoke_queued_input();
             self.set_host_pointer_feedback(false);
         }

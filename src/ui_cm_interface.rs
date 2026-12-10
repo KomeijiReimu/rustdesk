@@ -167,6 +167,12 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     file_transfer_enabled: bool,
     #[cfg(target_os = "windows")]
     file_transfer_enabled_peer: bool,
+    #[cfg(windows)]
+    file_drag_keyboard: bool,
+    #[cfg(windows)]
+    file_drag_remote: bool,
+    #[cfg(windows)]
+    file_drag_offer: Option<u64>,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
 }
@@ -556,11 +562,15 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             match data {
                                 Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
                                     log::debug!("conn_id: {}", id);
+                                    #[cfg(windows)]
+                                    let is_remote_desktop = port_forward.is_empty();
                                     self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
                                         self.file_transfer_enabled = _file_transfer_enabled;
+                                        self.file_drag_keyboard = keyboard;
+                                        self.file_drag_remote = !is_file_transfer && !is_view_camera && !is_terminal && is_remote_desktop;
                                     }
                                     self.running = true;
                                     break;
@@ -601,6 +611,37 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                             // This reuses add_connection(), and cm.tis only selectively updates
                                             // existing rows (authorized/privacy_mode) for this fallback path.
                                             self.cm.ui_handler.add_connection(&client);
+                                        }
+                                    }
+                                }
+                                #[cfg(windows)]
+                                Data::FileDragFrame { .. } => {
+                                    use crate::platform::windows_file_drag as drag;
+                                    use base::message_proto::file_drag::Union;
+                                    let Ok(f) = self.stream.next_file_drag().await else { break; };
+                                    let id = f.offer_id;
+                                    let begin = matches!(f.union, Some(Union::Begin(_)));
+                                    let cancel = matches!(f.union, Some(Union::Cancel(_)));
+                                    if !begin && self.file_drag_offer != Some(id) { continue; }
+                                    let allowed = is_authorized && self.conn_id > 0 && self.file_drag_remote
+                                        && self.file_drag_keyboard && self.file_transfer_enabled && drag::interactive();
+                                    let result = if begin && (self.file_drag_offer.is_some() || !ipc::authorize_file_drag_pipe(&self.stream, "_cm")) {
+                                        Err("File drop unavailable")
+                                    } else if !cancel && !allowed {
+                                        Err("File drop permission denied")
+                                    } else {
+                                        drag::dispatch(self.conn_id, f, &self.tx)
+                                    };
+                                    match result {
+                                        Ok(()) if begin => self.file_drag_offer = Some(id),
+                                        Ok(()) if cancel => self.file_drag_offer = None,
+                                        Ok(()) => (),
+                                        Err(reason) => {
+                                            if self.file_drag_offer == Some(id) {
+                                                drag::close(self.conn_id);
+                                                self.file_drag_offer = None;
+                                            }
+                                            if self.stream.send_file_drag(drag::end(id, reason)).await.is_err() { break; }
                                         }
                                     }
                                 }
@@ -721,6 +762,22 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                 }
                 Some(data) = self.rx.recv() => {
+                    #[cfg(windows)]
+                    if let Data::SwitchPermission { name, enabled } = &data {
+                        if name == "keyboard" { self.file_drag_keyboard = *enabled; }
+                        if !*enabled && (name == "keyboard" || name == "file") && self.file_drag_offer.take().is_some() {
+                            crate::platform::windows_file_drag::close(self.conn_id);
+                        }
+                    }
+                    #[cfg(windows)]
+                    if let Data::FileDragFrame { frame } = data {
+                        if self.file_drag_offer != Some(frame.offer_id) { continue; }
+                        if matches!(frame.union, Some(base::message_proto::file_drag::Union::End(_))) {
+                            self.file_drag_offer = None;
+                        }
+                        if self.stream.send_file_drag(frame).await.is_err() { break; }
+                        continue;
+                    }
                     // For FileBlockFromCM, data is sent separately via send_raw (data field has #[serde(skip)]).
                     // This avoids JSON encoding overhead for large binary data.
                     // This mirrors the WriteBlock pattern in start_ipc (see rx_to_cm handler).
@@ -827,6 +884,12 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             file_transfer_enabled: false,
             #[cfg(target_os = "windows")]
             file_transfer_enabled_peer: false,
+            #[cfg(windows)]
+            file_drag_keyboard: false,
+            #[cfg(windows)]
+            file_drag_remote: false,
+            #[cfg(windows)]
+            file_drag_offer: None,
             read_jobs: Vec::new(),
         };
 
@@ -834,6 +897,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             task_runner.run().await;
         }
         if task_runner.conn_id > 0 {
+            #[cfg(windows)]
+            if task_runner.file_drag_offer.is_some() {
+                crate::platform::windows_file_drag::close(task_runner.conn_id);
+            }
             task_runner
                 .cm
                 .remove_connection(task_runner.conn_id, task_runner.close);
