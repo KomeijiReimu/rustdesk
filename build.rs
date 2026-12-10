@@ -8,6 +8,19 @@ fn build_windows() {
         println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
     }
     build.file(file).file(file2).compile("windows");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag_if_supported("/EHsc")
+        .file("src/platform/windows_file_drag.cpp")
+        .file("src/platform/windows_file_drag/data.cpp")
+        .compile("windows_file_drag");
+    for lib in ["ole32", "uuid", "shell32", "user32", "advapi32"] {
+        println!("cargo:rustc-link-lib={}", lib);
+    }
+    println!("cargo:rerun-if-changed=src/platform/windows_file_drag.cpp");
+    println!("cargo:rerun-if-changed=src/platform/windows_file_drag.h");
+    println!("cargo:rerun-if-changed=src/platform/windows_file_drag");
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
