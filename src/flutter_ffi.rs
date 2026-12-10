@@ -306,6 +306,11 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    #[cfg(windows)]
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        use crate::client::{io_loop::file_drag::Event, Data, Interface};
+        session.send(Data::WindowsFileDrag(Event::WindowClosed(session_id)));
+    }
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         sessions::close_other_connections_on_remote_desktop_window_close(&session);
         crate::keyboard::shortcuts::clear_session_state(&session_id);
@@ -322,6 +327,37 @@ pub fn session_refresh(session_id: SessionID, display: usize) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.refresh_video(display as _);
     }
+}
+
+#[allow(unused_variables)]
+pub fn session_windows_file_drag(
+    session_id: SessionID,
+    offer_id: i64,
+    action: String,
+    x: i32,
+    y: i32,
+    paths: Vec<String>,
+) -> SyncReturn<()> {
+    #[cfg(windows)]
+    if offer_id > 0 {
+        use crate::client::{
+            io_loop::file_drag::{Action, Event},
+            Data, Interface,
+        };
+        if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+            let action = match action.as_str() {
+                "begin" => Action::Begin(paths),
+                "over" => Action::Over,
+                "commit" => Action::Commit,
+                "cancel" => Action::Cancel,
+                _ => return SyncReturn(()),
+            };
+            session.send(Data::WindowsFileDrag(Event::Local(
+                session_id, offer_id as u64, x, y, action,
+            )));
+        }
+    }
+    SyncReturn(())
 }
 
 pub fn session_take_screenshot(session_id: SessionID, display: usize) {

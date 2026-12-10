@@ -71,6 +71,10 @@ use std::{
     },
 };
 
+#[cfg(all(windows, feature = "flutter"))]
+#[path = "windows_file_drag/connection.rs"]
+pub mod file_drag;
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -104,6 +108,8 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    #[cfg(all(windows, feature = "flutter"))]
+    file_drag: file_drag::State,
 }
 
 #[derive(Default)]
@@ -158,10 +164,16 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(all(windows, feature = "flutter"))]
+            file_drag: Default::default(),
         }
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        #[cfg(all(windows, feature = "flutter"))]
+        {
+            self.file_drag.round = round;
+        }
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -425,6 +437,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                #[cfg(all(windows, feature = "flutter"))]
+                self.file_drag.finish("Connection closed");
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
@@ -757,6 +771,8 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
             Data::Close => {
+                #[cfg(all(windows, feature = "flutter"))]
+                self.file_drag.finish("Connection closed");
                 self.send_close_reason(peer, "").await;
                 if peer.is_webrtc() {
                     // Reconnect starts the next round without waiting for this one, and that
@@ -817,6 +833,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     allow_err!(peer.send(&msg).await);
                 }
             }
+            #[cfg(all(windows, feature = "flutter"))]
+            Data::WindowsFileDrag(event) => return self.file_drag_event(event, peer).await,
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
@@ -849,6 +867,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::Option(ref option)) => {
+                            #[cfg(all(windows, feature = "flutter"))]
+                            if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes)
+                                && !self.cancel_file_drag(peer, "Control disabled").await
+                            {
+                                return false;
+                            }
                             if option.custom_fps > 0 {
                                 self.last_auto_fps = None;
                             }
@@ -1716,6 +1740,8 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
+                #[cfg(all(windows, feature = "flutter"))]
+                Some(message::Union::FileDrag(drag)) => return self.file_drag_peer(drag, peer).await,
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
@@ -2295,6 +2321,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::PermissionInfo(p)) => {
                         log::info!("Change permission {:?} -> {}", p.permission, p.enabled);
+                        #[cfg(all(windows, feature = "flutter"))]
+                        if !p.enabled
+                            && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
+                            && !self.cancel_file_drag(peer, "Permission revoked").await
+                        {
+                            return false;
+                        }
                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
                         match p.permission.enum_value() {
                             Ok(Permission::Keyboard) => {
@@ -2616,6 +2649,10 @@ impl<T: InvokeUiSession> Remote<T> {
     fn set_peer_info(&mut self, pi: &PeerInfo) {
         self.last_auto_fps = None;
         self.peer_info.platform = pi.platform.clone();
+        #[cfg(all(windows, feature = "flutter"))]
+        {
+            self.file_drag.advertised = false;
+        }
 
         // Check features field for terminal support
         if let Some(features) = pi.features.as_ref() {
@@ -2630,6 +2667,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 .map(|v| v.as_bool())
                 .flatten()
                 .unwrap_or(false);
+            #[cfg(all(windows, feature = "flutter"))]
+            {
+                self.file_drag.advertised = platform_additions
+                    .get("windows_file_drop_v1")
+                    .and_then(|v| v.as_bool()) == Some(true);
+            }
             self.peer_info.idd_impl = platform_additions
                 .get("idd_impl")
                 .map(|v| v.as_str())

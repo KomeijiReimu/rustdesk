@@ -106,6 +106,8 @@ pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
 pub mod screenshot;
+#[cfg(any(all(windows, feature = "flutter"), test))]
+pub mod windows_file_drag;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -5038,6 +5040,8 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     Close,
+    #[cfg(all(windows, feature = "flutter"))]
+    WindowsFileDrag(io_loop::file_drag::Event),
     RejectInsecureConnection,
     Login((String, String, String, bool)),
     Message(Message),
