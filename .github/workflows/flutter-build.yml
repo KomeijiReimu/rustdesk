@@ -239,6 +239,15 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Ensure unzip for Flutter setup
+        if: ${{ matrix.job.arch == 'aarch64' }}
+        shell: bash
+        run: |
+          if ! unzip -v >/dev/null 2>&1; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+            unzip -v
+          fi
+
       - name: Install flutter
         id: flutter
         # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
