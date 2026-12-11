@@ -1,5 +1,5 @@
 use crate::{
-    common::{display_version_from_release_id, release_id_from_update_url},
+    common::{release_id_from_update_url, RELEASES_URL},
     hbbs_http::create_http_client_with_url_strict,
     update_metadata::{UpdateArtifactQuery, UpdateMetadataRequirements, VerifiedUpdateArtifact},
 };
@@ -105,16 +105,14 @@ pub(super) fn verified_update_artifact_from_release_page_url(
     query: &UpdateArtifactQuery<'_>,
 ) -> ResultType<VerifiedUpdateArtifact> {
     let release_id = release_id_from_update_url(update_url)?;
-    let display_version = display_version_from_release_id(&release_id)?;
-    let expected_artifact_url_prefix =
-        format!("https://github.com/rustdesk/rustdesk/releases/download/{release_id}/");
+    let expected_artifact_url_prefix = format!("{RELEASES_URL}/download/{release_id}/");
     let metadata_url = format!("{expected_artifact_url_prefix}rustdesk-update.json");
     let signature_url = format!("{metadata_url}.sig");
     let metadata_bytes = fetch_update_sidecar_bytes(&metadata_url)?;
     let signature_bytes = fetch_update_sidecar_bytes(&signature_url)?;
     let requirements = UpdateMetadataRequirements {
-        expected_version: display_version.as_str(),
-        expected_release_id: release_id.as_str(),
+        expected_version: release_id.strip_prefix('v').unwrap_or(release_id),
+        expected_release_id: release_id,
         expected_artifact_url_prefix: expected_artifact_url_prefix.as_str(),
         artifact: *query,
     };
@@ -177,7 +175,7 @@ pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
     let tag = segments.next()?;
     let filename = segments.next()?;
 
-    if owner != "rustdesk"
+    if owner != "KomeijiReimu"
         || repo != "rustdesk"
         || releases != "releases"
         || download != "download"
@@ -214,7 +212,7 @@ mod tests {
     #[test]
     fn update_download_file_accepts_expected_github_asset_urls() {
         let file = get_update_download_file_from_url(
-            "https://github.com/rustdesk/rustdesk/releases/download/1.4.0/rustdesk-1.4.0-x86_64.dmg",
+            "https://github.com/KomeijiReimu/rustdesk/releases/download/1.4.0/rustdesk-1.4.0-x86_64.dmg",
         )
         .expect("valid GitHub release asset URL");
 
@@ -227,16 +225,17 @@ mod tests {
     #[test]
     fn update_download_file_rejects_untrusted_or_malformed_urls() {
         for url in [
-            "http://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
+            "http://github.com/KomeijiReimu/rustdesk/releases/download/1/rustdesk.exe",
             "https://example.com/rustdesk.exe",
+            "https://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
             "https://github.com/other/project/releases/download/1/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/nested/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/C:rustdesk.exe",
-            "https://user@github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
-            "https://github.com:443/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe?download=1",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe#download",
+            "https://github.com/KomeijiReimu/rustdesk/releases/download/1/",
+            "https://github.com/KomeijiReimu/rustdesk/releases/download/1/nested/rustdesk.exe",
+            "https://github.com/KomeijiReimu/rustdesk/releases/download/1/C:rustdesk.exe",
+            "https://user@github.com/KomeijiReimu/rustdesk/releases/download/1/rustdesk.exe",
+            "https://github.com:443/KomeijiReimu/rustdesk/releases/download/1/rustdesk.exe",
+            "https://github.com/KomeijiReimu/rustdesk/releases/download/1/rustdesk.exe?download=1",
+            "https://github.com/KomeijiReimu/rustdesk/releases/download/1/rustdesk.exe#download",
             "not a url",
         ] {
             assert!(get_update_download_file_from_url(url).is_none(), "{url}");

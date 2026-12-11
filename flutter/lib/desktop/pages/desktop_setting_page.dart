@@ -2608,6 +2608,17 @@ class __PrinterState extends State<_Printer> {
   }
 }
 
+final forkMaintainerBlog = Uri.parse('https://blog.komeijireimu.top/');
+
+Widget forkMaintainerInfo() => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('${translate('Fork maintainer')}: Brant (KomeijiReimu)'),
+        Text(forkMaintainerBlog.host,
+            style: const TextStyle(decoration: TextDecoration.underline)),
+      ],
+    );
+
 class _About extends StatefulWidget {
   const _About({Key? key}) : super(key: key);
 
@@ -2677,6 +2688,10 @@ class _AboutState extends State<_About> {
                     translate('Website'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
+              if (!isCustomClient)
+                InkWell(
+                    onTap: () => launchUrl(forkMaintainerBlog),
+                    child: forkMaintainerInfo().marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                 padding:

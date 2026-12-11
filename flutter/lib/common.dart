@@ -4126,6 +4126,7 @@ void checkUpdate() {
           kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
           (Map<String, dynamic> evt) async {
         if (evt['url'] is String) {
+          stateGlobal.updateHasSidecars.value = evt['has_sidecars'] == true;
           stateGlobal.updateUrl.value = evt['url'];
         }
       });

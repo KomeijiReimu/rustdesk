@@ -87,10 +87,14 @@ jobs:
       contents: read
     steps:
       - name: Checkout source code
-        if: ${{ inputs.publish-update-metadata }}
+        if: ${{ inputs.publish-update-metadata || github.ref_type == 'tag' }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
+
+      - name: Check fork release version
+        if: ${{ github.ref_type == 'tag' && github.repository == 'KomeijiReimu/rustdesk' }}
+        run: test "$(< FORK_VERSION)" = "${GITHUB_REF_NAME#v}"
 
       - name: Install Python
         if: ${{ inputs.publish-update-metadata }}

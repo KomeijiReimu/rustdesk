@@ -1101,7 +1101,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               onPressed: (context) =>
                   launchUrlString('https://rustdesk.com/privacy.html'),
               leading: Icon(Icons.privacy_tip),
-            )
+            ),
+            if (!isCustomClient)
+              SettingsTile(
+                title: forkMaintainerInfo(),
+                leading: const Icon(Icons.person),
+                onPressed: (context) => launchUrl(forkMaintainerBlog),
+              ),
           ],
         ),
       ],

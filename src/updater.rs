@@ -187,6 +187,9 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
 }
 
 fn check_update(manually: bool) -> ResultType<()> {
+    if crate::is_custom_client() {
+        return Ok(());
+    }
     // On macOS, auto-update is handled by check_update_as_root() in the service process.
     // The shared check_update() path is only used for manual update checks from the GUI.
     #[cfg(target_os = "macos")]
@@ -194,18 +197,13 @@ fn check_update(manually: bool) -> ResultType<()> {
         return Ok(());
     }
     #[cfg(target_os = "windows")]
-    let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
+    let update_msi = crate::platform::is_msi_installed()?;
     #[cfg(not(target_os = "windows"))]
     let update_msi = false;
     if !(manually || config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)) {
         return Ok(());
     }
-    do_check_software_update()?;
-
-    let update_url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
-    if update_url.is_empty() {
-        log::debug!("No update available.");
-    } else {
+    if let Some(update_url) = do_check_software_update()? {
         let update_format = current_update_format(update_msi);
         if update_format == "unknown" {
             log::debug!("Automatic update is not supported on this platform.");
@@ -557,14 +555,10 @@ pub fn check_update_as_root() -> ResultType<bool> {
             }
         }
     }
-    if let Err(e) = do_check_software_update() {
-        bail!("[root-update] Failed to check for software update: {}", e);
-    }
-    let update_url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
-    if update_url.is_empty() {
-        log::info!("[root-update] No update available.");
+    let Some(update_url) = do_check_software_update()? else {
+        log::info!("[root-update] No automatic update available.");
         return Ok(false);
-    }
+    };
     let query = current_update_artifact_query(false);
     let artifact = verified_update_artifact_from_release_page_url(&update_url, &query)?;
     let dmg_url = artifact.url.as_str();
