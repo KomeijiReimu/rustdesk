@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:ui' as ui;
@@ -170,12 +171,29 @@ class _PrivacySession {
   final String id;
   final PeerInfo peer;
 
-  _PrivacySession(this.ffi)
-      : id = ffi.id,
+  _PrivacySession(this.ffi, [String? peerId])
+      : id = peerId ?? ffi.id,
         peer = ffi.ffiModel.pi;
 
   bool get current =>
       !ffi.closed && ffi.id == id && identical(ffi.ffiModel.pi, peer);
+
+  Future<void> updateImageHint({bool? saved}) async {
+    try {
+      if (saved == null) {
+        final file = await _imageFile(id);
+        if (!await file.exists()) return;
+        saved = true;
+      }
+      if (!current) return;
+      await bind.sessionSetFlutterOption(
+          sessionId: ffi.sessionId,
+          k: 'privacy-screen-image-saved',
+          v: saved ? 'Y' : '');
+    } catch (e) {
+      debugPrint('Privacy screen image hint unavailable: $e');
+    }
+  }
 
   Future<void> apply(PrivacyScreenImage? image) async {
     if (!current || !canSetPrivacyScreenImage(ffi)) {
@@ -194,6 +212,10 @@ class _PrivacySession {
     if (error.isNotEmpty || !current) throw StateError(_applyError);
   }
 }
+
+// Probe in parallel with connection setup. A late hint leaves normal restore intact.
+Future<void> preparePrivacyScreenImage(FFI ffi, String peerId) =>
+    _PrivacySession(ffi, peerId).updateImageHint();
 
 Future<void> restorePrivacyScreenImage(FFI ffi, String peerId) async {
   if (ffi.id != peerId || !canSetPrivacyScreenImage(ffi)) return;
@@ -301,6 +323,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
       if (session?.current == false) return;
       failure = 'Could not save the image.';
       await _saveImage(session?.id, _image);
+      unawaited(session?.updateImageHint(saved: _image != null));
       if (!mounted || session?.current == false) return;
       widget.close();
       showToast(translate('Successful'));
@@ -330,7 +353,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
         ConstrainedBox(
           constraints: const BoxConstraints(maxHeight: 240),
           child: AspectRatio(
-            aspectRatio: ratio,
+            aspectRatio: ratio.isFinite && ratio > 0 ? ratio : 16 / 9,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(6),
               child: ColoredBox(

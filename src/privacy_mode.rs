@@ -58,6 +58,14 @@ pub trait PrivacyMode: Sync + Send {
     fn init(&self) -> ResultType<()>;
     fn clear(&mut self);
     fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool>;
+    #[cfg(windows)]
+    fn turn_on_privacy_with_image(
+        &mut self,
+        conn_id: i32,
+        _image_pending: bool,
+    ) -> ResultType<bool> {
+        self.turn_on_privacy(conn_id)
+    }
     fn turn_off_privacy(&mut self, conn_id: i32, state: Option<PrivacyModeState>)
         -> ResultType<()>;
 
@@ -266,12 +274,19 @@ pub async fn turn_on_privacy(
     impl_key: &str,
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     #[cfg(windows)]
     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         && crate::virtual_display_manager::is_amyuni_idd()
     {
-        return turn_on_privacy_async(impl_key.to_string(), conn_id, prepared_display).await;
+        return turn_on_privacy_async(
+            impl_key.to_string(),
+            conn_id,
+            prepared_display,
+            image_pending,
+        )
+        .await;
     }
     if is_async_privacy_mode() {
         turn_on_privacy_async(
@@ -279,6 +294,8 @@ pub async fn turn_on_privacy(
             conn_id,
             #[cfg(windows)]
             prepared_display,
+            #[cfg(windows)]
+            image_pending,
         )
         .await
     } else {
@@ -287,6 +304,8 @@ pub async fn turn_on_privacy(
             conn_id,
             #[cfg(windows)]
             prepared_display,
+            #[cfg(windows)]
+            image_pending,
         )
     }
 }
@@ -305,6 +324,7 @@ async fn turn_on_privacy_async(
     impl_key: String,
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
@@ -313,6 +333,8 @@ async fn turn_on_privacy_async(
             conn_id,
             #[cfg(windows)]
             prepared_display,
+            #[cfg(windows)]
+            image_pending,
         );
         let _ = tx.send(res);
     });
@@ -332,6 +354,7 @@ fn turn_on_privacy_sync(
     impl_key: &str,
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     // Check if privacy mode is already on or occupied by another one
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
@@ -382,6 +405,10 @@ fn turn_on_privacy_sync(
     }
 
     // turn on privacy mode
+    #[cfg(windows)]
+    if image_pending {
+        return Some(privacy_mode.turn_on_privacy_with_image(conn_id, true));
+    }
     Some(privacy_mode.turn_on_privacy(conn_id))
 }
 

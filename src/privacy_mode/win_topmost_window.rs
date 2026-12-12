@@ -92,6 +92,14 @@ impl PrivacyMode for PrivacyModeImpl {
     }
 
     fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool> {
+        self.turn_on_privacy_with_image(conn_id, false)
+    }
+
+    fn turn_on_privacy_with_image(
+        &mut self,
+        conn_id: i32,
+        image_pending: bool,
+    ) -> ResultType<bool> {
         if self.check_on_conn_id(conn_id)? {
             log::debug!("Privacy mode of conn {} is already on", conn_id);
             return Ok(true);
@@ -116,7 +124,7 @@ impl PrivacyMode for PrivacyModeImpl {
             std::thread::sleep(std::time::Duration::from_millis(1_000));
         }
 
-        if let Err(e) = self.show_privacy_windows(conn_id, true) {
+        if let Err(e) = self.show_privacy_windows(conn_id, true, image_pending) {
             self.stop();
             return Err(e);
         }
@@ -131,7 +139,7 @@ impl PrivacyMode for PrivacyModeImpl {
         self.check_off_conn_id(conn_id)?;
         super::win_input::unhook()?;
         let hwnds = find_privacy_hwnds()?;
-        let hide_result = set_privacy_windows_visible(&hwnds, false);
+        let hide_result = set_privacy_windows_visible(&hwnds, false, false);
         if hide_result.is_err() {
             self.stop();
         }
@@ -338,7 +346,12 @@ impl PrivacyModeImpl {
         self.handlers.reset();
     }
 
-    fn show_privacy_windows(&mut self, conn_id: i32, hook_input: bool) -> ResultType<()> {
+    fn show_privacy_windows(
+        &mut self,
+        conn_id: i32,
+        hook_input: bool,
+        image_pending: bool,
+    ) -> ResultType<()> {
         let hwnds = wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS)?;
         if hwnds.is_empty() {
             bail!("No privacy window created");
@@ -347,13 +360,13 @@ impl PrivacyModeImpl {
         if hook_input {
             super::win_input::hook()?;
         }
-        match set_privacy_windows_visible(&hwnds, true) {
+        match set_privacy_windows_visible(&hwnds, true, image_pending) {
             Ok(_) => {
                 let visible_hwnds =
                     match wait_find_visible_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS) {
                         Ok(hwnds) => hwnds,
                         Err(e) => {
-                            allow_err!(set_privacy_windows_visible(&hwnds, false));
+                            allow_err!(set_privacy_windows_visible(&hwnds, false, false));
                             if hook_input {
                                 allow_err!(super::win_input::unhook());
                             }
@@ -361,7 +374,7 @@ impl PrivacyModeImpl {
                         }
                     };
                 let Some(hwnd) = visible_hwnds.first() else {
-                    allow_err!(set_privacy_windows_visible(&hwnds, false));
+                    allow_err!(set_privacy_windows_visible(&hwnds, false, false));
                     if hook_input {
                         allow_err!(super::win_input::unhook());
                     }
@@ -372,7 +385,7 @@ impl PrivacyModeImpl {
                 Ok(())
             }
             Err(e) => {
-                allow_err!(set_privacy_windows_visible(&hwnds, false));
+                allow_err!(set_privacy_windows_visible(&hwnds, false, false));
                 if hook_input {
                     allow_err!(super::win_input::unhook());
                 }
@@ -527,7 +540,16 @@ fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
     hwnds
         .iter()
         .copied()
-        .filter(|hwnd| unsafe { FALSE != IsWindowVisible(*hwnd) })
+        .filter(|hwnd| unsafe {
+            // A newly shown overlay can still be transparent until its first paint.
+            let mut alpha = 0;
+            let mut flags = 0;
+            IsWindowVisible(*hwnd) != FALSE
+                && GetLayeredWindowAttributes(*hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
+                    != FALSE
+                && flags & LWA_ALPHA != 0
+                && alpha == 255
+        })
         .collect()
 }
 
@@ -567,7 +589,11 @@ pub(crate) fn send_screen_image(conn_id: i32, payload: &[u8]) -> Result<(), &'st
     Err("Privacy window unavailable")
 }
 
-fn set_privacy_windows_visible(hwnds: &[HWND], show: bool) -> ResultType<usize> {
+fn set_privacy_windows_visible(
+    hwnds: &[HWND],
+    show: bool,
+    image_pending: bool,
+) -> ResultType<usize> {
     if hwnds.is_empty() {
         return Ok(0);
     };
@@ -580,7 +606,7 @@ fn set_privacy_windows_visible(hwnds: &[HWND], show: bool) -> ResultType<usize> 
     let mut first_error = None;
     for &hwnd in hwnds {
         unsafe {
-            if FALSE == PostMessageA(hwnd, message, 0, 0) {
+            if FALSE == PostMessageA(hwnd, message, image_pending as _, 0) {
                 if first_error.is_none() {
                     first_error = Some(Error::last_os_error());
                 }

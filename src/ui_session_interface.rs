@@ -81,6 +81,8 @@ pub struct Session<T: InvokeUiSession> {
     // peer sends a shape once, and a window asks for it whenever it has to draw it again.
     #[cfg(feature = "flutter")]
     pub cursor_shapes: Arc<RwLock<HashMap<u64, CursorData>>>,
+    #[cfg(feature = "flutter")]
+    pub privacy_image_saved: Arc<RwLock<bool>>,
 }
 
 #[derive(Clone)]
@@ -383,6 +385,12 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_flutter_option(&self, k: String, v: String) {
+        #[cfg(feature = "flutter")]
+        if k == "privacy-screen-image-saved" {
+            // Session-only: never persist a hint that can outlive the local file.
+            *self.privacy_image_saved.write().unwrap() = v == "Y";
+            return;
+        }
         self.lc.write().unwrap().save_ui_flutter(k, v);
     }
 
@@ -417,9 +425,33 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg));
     }
 
+    #[cfg(feature = "flutter")]
+    pub(crate) fn privacy_image_pending(&self, lc: &LoginConfigHandler, impl_key: &str) -> bool {
+        use crate::privacy_mode::{
+            PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE, PRIVACY_MODE_IMPL_WIN_MAG,
+        };
+
+        matches!(
+            impl_key,
+            "" | PRIVACY_MODE_IMPL_WIN_MAG | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+        ) && *self.privacy_image_saved.read().unwrap()
+            && lc.conn_type == ConnType::DEFAULT_CONN
+            && lc.is_privacy_mode_supported()
+            && !lc.view_only.v
+            && *self.server_keyboard_enabled.read().unwrap()
+            && *self.server_file_transfer_enabled.read().unwrap()
+            && lc.peer_info.as_ref().is_some_and(|pi| {
+                pi.platform == "Windows"
+                    && serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
+                        .is_ok_and(|v| v["privacy_screen_image"] == true)
+            })
+    }
+
     pub fn toggle_privacy_mode(&self, impl_key: String, on: bool) {
         let mut misc = Misc::new();
         misc.set_toggle_privacy_mode(TogglePrivacyMode {
+            #[cfg(feature = "flutter")]
+            image_pending: on && self.privacy_image_pending(&self.lc.read().unwrap(), &impl_key),
             impl_key,
             on,
             ..Default::default()

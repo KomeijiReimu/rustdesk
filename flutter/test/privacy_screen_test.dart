@@ -1,10 +1,29 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+
+class _Binding extends Fake implements RustdeskImpl {
+  @override
+  String translate(
+          {required String name, required String locale, dynamic hint}) =>
+      name;
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) => '';
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) => '';
+  @override
+  bool isDisableAb({dynamic hint}) => true;
+  @override
+  bool isDisableGroupPanel({dynamic hint}) => true;
+}
 
 class _Model extends Fake implements FfiModel {
   @override
@@ -28,6 +47,24 @@ class _Session extends Fake implements FFI {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('Settings preview stays visible when the display size is zero',
+      (tester) async {
+    isTest = true;
+    platformFFI.setBindingForTesting(_Binding());
+    await initGlobalFFI();
+    tester.view.display.size = ui.Size.zero;
+    addTearDown(tester.view.display.resetSize);
+    await tester.pumpWidget(
+        MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
+    showPrivacyScreenImageDialog();
+    addTearDown(gFFI.dialogManager.dismissAll);
+    await tester.pump();
+    await tester.pump(Duration.zero);
+
+    final preview = tester.getSize(find.byType(AspectRatio));
+    expect(preview.aspectRatio, closeTo(16 / 9, 0.001));
+  });
 
   test('Mode 1 alone is enough locally; peers need control and file rights',
       () {

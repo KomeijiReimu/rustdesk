@@ -630,6 +630,7 @@ message ToggleVirtualDisplay {
 message TogglePrivacyMode {
   string impl_key = 1;
   bool on = 2;
+  bool image_pending = 3;
 }
 
 message PermissionInfo {

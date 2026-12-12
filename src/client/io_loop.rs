@@ -1577,6 +1577,8 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             let mut misc = Misc::new();
             misc.set_toggle_privacy_mode(TogglePrivacyMode {
+                #[cfg(feature = "flutter")]
+                image_pending: self.handler.privacy_image_pending(&lc, &impl_key),
                 impl_key,
                 on: true,
                 ..Default::default()

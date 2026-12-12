@@ -5223,7 +5223,8 @@ impl Connection<'_> {
 
     async fn toggle_privacy_mode(&mut self, t: TogglePrivacyMode) {
         if t.on {
-            self.turn_on_privacy(t.impl_key).await;
+            self.turn_on_privacy_with_image(t.impl_key, t.image_pending)
+                .await;
         } else {
             self.turn_off_privacy(t.impl_key).await;
         }
@@ -5648,6 +5649,10 @@ impl Connection<'_> {
     }
 
     async fn turn_on_privacy(&mut self, impl_key: String) {
+        self.turn_on_privacy_with_image(impl_key, false).await;
+    }
+
+    async fn turn_on_privacy_with_image(&mut self, impl_key: String, _image_pending: bool) {
         #[cfg(windows)]
         {
             self.privacy_image = Default::default();
@@ -5707,11 +5712,16 @@ impl Connection<'_> {
                 }
             }
 
+            #[cfg(windows)]
+            let image_pending =
+                _image_pending && self.services_subed && self.peer_keyboard_enabled() && self.file;
             let turn_on_res = privacy_mode::turn_on_privacy(
                 &impl_key,
                 self.inner.id,
                 #[cfg(windows)]
                 prepared_display,
+                #[cfg(windows)]
+                image_pending,
             )
             .await;
             match turn_on_res {
