@@ -1,0 +1,14 @@
+--- a/WindowInjection/dllmain.cpp
++++ b/WindowInjection/dllmain.cpp
+@@ -140,0 +141 @@ After forward declarations
++#include "privacy_screen.h"
+@@ -145,0 +147,2 @@ TrashParentWndProc: switch (message)
++	case WM_COPYDATA:
++		return privacy_screen::receive(hwnd, reinterpret_cast<const COPYDATASTRUCT*>(lParam));
+@@ -490,0 +494,2 @@ SetPrivacyWindowsVisible: before updating g_privacy_windows_visible
++	if (visible != g_privacy_windows_visible)
++		privacy_screen::on_visibility_change(visible);
+@@ -799,0 +805,3 @@ OnPaintGdiPlus: before the stock bitmap path
++	if (privacy_screen::paint(hwnd, hdc))
++		return;
++
