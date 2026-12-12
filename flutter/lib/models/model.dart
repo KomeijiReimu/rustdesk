@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -414,7 +415,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
       } else if (name == 'update_privacy_mode') {
-        updatePrivacyMode(evt, sessionId, peerId);
+        updatePrivacyMode(evt, sessionId, peerId, confirmed: true);
       } else if (name == 'show_elevation') {
         final show = evt['show'].toString() == 'true';
         parent.target?.serverModel.setShowElevation(show);
@@ -1835,7 +1836,8 @@ class FfiModel with ChangeNotifier {
   }
 
   updatePrivacyMode(
-      Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
+      Map<String, dynamic> evt, SessionID sessionId, String peerId,
+      {bool confirmed = false}) async {
     notifyListeners();
     try {
       final isOn = bind.sessionGetToggleOptionSync(
@@ -1847,6 +1849,12 @@ class FfiModel with ChangeNotifier {
         final initDefaultPrivacyMode = 'privacy_mode_impl_mag';
         PrivacyModeState.find(peerId).value =
             privacyModeImpl ?? initDefaultPrivacyMode;
+        final ffi = parent.target;
+        if (confirmed && ffi != null && ffi.sessionId == sessionId &&
+            (privacyModeImpl == kPrivacyModeImplMag ||
+                privacyModeImpl == kPrivacyModeImplExcludeFromCapture)) {
+          unawaited(restorePrivacyScreenImage(ffi, peerId));
+        }
       } else {
         PrivacyModeState.find(peerId).value = '';
       }

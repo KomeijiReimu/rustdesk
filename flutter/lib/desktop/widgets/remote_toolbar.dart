@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
+import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -1792,25 +1793,34 @@ class _DisplayMenuState extends State<_DisplayMenu> {
           (ffiModel.keyboard || privacyModeState.isNotEmpty)) {
         final privacyModeList =
             toolbarPrivacyMode(privacyModeState, context, id, ffi);
-        if (privacyModeList.length == 1) {
+        final canSetImage = canSetPrivacyScreenImage(ffi);
+        if (privacyModeList.length == 1 && !canSetImage) {
           menuChildren.add(CkbMenuButton(
               value: privacyModeList[0].value,
               onChanged: privacyModeList[0].onChanged,
               child: privacyModeList[0].child,
               ffi: ffi));
-        } else if (privacyModeList.length > 1) {
+        } else if (privacyModeList.isNotEmpty) {
           menuChildren.addAll([
             Divider(),
             _SubmenuButton(
                 ffi: widget.ffi,
                 child: Text(translate('Privacy mode')),
-                menuChildren: privacyModeList
-                    .map((e) => CkbMenuButton(
+                menuChildren: [
+                  for (final e in privacyModeList)
+                    CkbMenuButton(
                         value: e.value,
                         onChanged: e.onChanged,
                         child: e.child,
-                        ffi: ffi))
-                    .toList()),
+                        ffi: ffi),
+                  if (canSetImage) ...[
+                    const Divider(),
+                    MenuButton(
+                        ffi: ffi,
+                        child: Text(translate('Privacy screen image')),
+                        onPressed: () => showPrivacyScreenImageDialog(ffi: ffi)),
+                  ],
+                ]),
           ]);
         }
       }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/api_server_warning.dart';
+import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:get/get.dart';
@@ -260,7 +261,18 @@ void setPrivacyModeDialog(
       title: Text(translate('Privacy mode')),
       content: Obx(() => Column(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: privacyModeMenus().map(privacyModeCheckbox).toList())),
+          children: [
+            ...privacyModeMenus().map(privacyModeCheckbox),
+            if (canSetPrivacyScreenImage(gFFI)) ...[
+              const Divider(color: MyTheme.border),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                title: Text(translate('Privacy screen image')),
+                onTap: () => showPrivacyScreenImageDialog(ffi: gFFI),
+              ),
+            ],
+          ])),
     );
   }, backDismiss: true, clickMaskDismiss: true);
 }

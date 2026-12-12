@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
@@ -2257,8 +2258,13 @@ class _DisplayState extends State<_Display> {
       debugPrint('failed to parse supported privacy mode impls, err=$e');
       return Offstage();
     }
+    final imageButton = isWindows && supportsPrivacyScreenImage(privacyModeImpls)
+        ? _Button('Privacy screen image', () => showPrivacyScreenImageDialog())
+        : null;
     if (privacyModeImpls.length < 2) {
-      return Offstage();
+      return imageButton == null
+          ? Offstage()
+          : _Card(title: 'Privacy mode', children: [imageButton]);
     }
 
     final key = 'privacy-mode-impl-key';
@@ -2273,14 +2279,15 @@ class _DisplayState extends State<_Display> {
     }
     return _Card(
       title: 'Privacy mode',
-      children: privacyModeImpls.map((impl) {
-        final d = impl as List<dynamic>;
-        return _Radio(context,
-            value: d[0] as String,
-            groupValue: groupValue,
-            label: d[1] as String,
-            onChanged: onChanged);
-      }).toList(),
+      children: [
+        for (final impl in privacyModeImpls)
+          _Radio(context,
+              value: impl[0] as String,
+              groupValue: groupValue,
+              label: impl[1] as String,
+              onChanged: onChanged),
+        if (imageButton != null) imageButton,
+      ],
     );
   }
 

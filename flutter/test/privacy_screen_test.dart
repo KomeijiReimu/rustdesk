@@ -1,0 +1,117 @@
+import 'dart:ui' as ui;
+
+import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
+
+class _Model extends Fake implements FfiModel {
+  @override
+  final pi = PeerInfo();
+  @override
+  final permissions = <String, bool>{};
+  @override
+  bool keyboard = true, viewOnly = false;
+}
+
+class _Session extends Fake implements FFI {
+  @override
+  final _Model ffiModel = _Model();
+  @override
+  String id = 'peer';
+  @override
+  bool closed = false;
+  @override
+  ConnType connType = ConnType.defaultConn;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('Mode 1 alone is enough locally; peers need control and file rights',
+      () {
+    for (final key in [
+      kPrivacyModeImplMag,
+      kPrivacyModeImplExcludeFromCapture
+    ]) {
+      expect(
+          supportsPrivacyScreenImage([
+            [key, 'Mode 1']
+          ]),
+          isTrue);
+    }
+    expect(
+        supportsPrivacyScreenImage([
+          ['virtual', 'Mode 2']
+        ]),
+        isFalse);
+    final ffi = _Session();
+    final model = ffi.ffiModel;
+    model.pi.features.privacyMode = true;
+    expect(canSetPrivacyScreenImage(ffi), isFalse);
+    model.pi.platformAdditions['privacy_screen_image'] = true;
+    expect(canSetPrivacyScreenImage(ffi), isTrue);
+    for (final key in ['privacy_mode', 'file']) {
+      model.permissions[key] = false;
+      expect(canSetPrivacyScreenImage(ffi), isFalse);
+      model.permissions.clear();
+    }
+    model.viewOnly = true;
+    expect(canSetPrivacyScreenImage(ffi), isFalse);
+    model.viewOnly = false;
+    model.keyboard = false;
+    expect(canSetPrivacyScreenImage(ffi), isFalse);
+    model.keyboard = true;
+    ffi.closed = true;
+    expect(canSetPrivacyScreenImage(ffi), isFalse);
+  });
+
+  test(
+      'large transparent PNG becomes a bounded, black-backed JPEG with fit byte',
+      () async {
+    final source = img.Image(width: 6144, height: 48, numChannels: 4)
+      ..clear(img.ColorRgba8(255, 0, 0, 128));
+    final image = await PrivacyScreenImage.prepare(
+        await ui.ImmutableBuffer.fromUint8List(img.encodePng(source)));
+    expect(image.data.length, lessThanOrEqualTo(1 + 4 * 1024 * 1024));
+    expect(image.data.first, 0);
+    final output = img.decodeJpg(image.jpeg)!;
+    expect((output.width, output.height), (4096, 32));
+    final pixel = output.getPixel(16, 16);
+    expect(pixel.r, closeTo(128, 4));
+    expect(pixel.g, lessThan(4));
+    expect(pixel.b, lessThan(4));
+    image.fit = PrivacyScreenFit.contain;
+    expect(image.data.first, 1);
+    image.fit = PrivacyScreenFit.stretch;
+    expect(image.data.first, 2);
+    expect(
+        PrivacyScreenImage.fromData(image.data).fit, PrivacyScreenFit.stretch);
+    image.data.first = 3;
+    expect(
+        () => PrivacyScreenImage.fromData(image.data), throwsFormatException);
+  });
+
+  test('JPEG rotation is baked in, and only the first GIF frame survives',
+      () async {
+    final portrait = img.Image(width: 32, height: 16)
+      ..exif.imageIfd.orientation = 6;
+    final original = img.encodeJpg(portrait);
+    expect(img.decodeJpgExif(original)?.imageIfd.orientation, 6);
+    final photo = await PrivacyScreenImage.prepare(
+        await ui.ImmutableBuffer.fromUint8List(original));
+    final upright = img.decodeJpg(photo.jpeg)!;
+    expect((upright.width, upright.height), (16, 32));
+    expect(img.decodeJpgExif(photo.jpeg), isNull);
+
+    final frames = img.Image(width: 32, height: 16)
+      ..clear(img.ColorRgb8(255, 0, 0));
+    frames.addFrame().clear(img.ColorRgb8(0, 0, 255));
+    final still = await PrivacyScreenImage.prepare(
+        await ui.ImmutableBuffer.fromUint8List(img.encodeGif(frames)));
+    final pixel = img.decodeJpg(still.jpeg)!.getPixel(8, 8);
+    expect(pixel.r, greaterThan(240));
+    expect(pixel.b, lessThan(16));
+  });
+}
