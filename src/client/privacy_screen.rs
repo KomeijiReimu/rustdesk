@@ -19,7 +19,7 @@ struct Upload {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) supported: bool,
-    active: bool,
+    pub(super) active: bool,
     id: u64,
     upload: Option<Upload>,
 }

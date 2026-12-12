@@ -2815,6 +2815,10 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         self.handler.save_config(config);
 
+        #[cfg(feature = "flutter")]
+        if self.privacy_screen.supported && self.privacy_screen.active {
+            return self.handler.update_privacy_mode_with_image();
+        }
         self.handler.update_privacy_mode();
     }
 

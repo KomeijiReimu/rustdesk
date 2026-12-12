@@ -1851,6 +1851,7 @@ class FfiModel with ChangeNotifier {
             privacyModeImpl ?? initDefaultPrivacyMode;
         final ffi = parent.target;
         if (confirmed && ffi != null && ffi.sessionId == sessionId &&
+            evt['restore_image_session'] == sessionId.toString() &&
             (privacyModeImpl == kPrivacyModeImplMag ||
                 privacyModeImpl == kPrivacyModeImplExcludeFromCapture)) {
           unawaited(restorePrivacyScreenImage(ffi, peerId));

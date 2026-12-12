@@ -711,6 +711,19 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event::<&str>("update_privacy_mode", &[], &[]);
     }
 
+    #[cfg(feature = "flutter")]
+    fn update_privacy_mode_with_image(&self) {
+        // Monitor windows share a connection. All update their menus, only one restores the image.
+        let owner = self
+            .session_handlers
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(_, handler)| handler.event_stream.is_some())
+            .map(|(id, _)| id.to_string());
+        self.push_event("update_privacy_mode", &[("restore_image_session", owner)], &[]);
+    }
+
     fn set_permission(&self, name: &str, value: bool) {
         self.push_event("permission", &[(name, &value.to_string())], &[]);
     }

@@ -298,18 +298,21 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
     var failure = _applyError;
     try {
       if (session != null) await session.apply(_image);
-      if (!mounted || session?.current == false) return;
+      if (session?.current == false) return;
       failure = 'Could not save the image.';
       await _saveImage(session?.id, _image);
       if (!mounted || session?.current == false) return;
       widget.close();
       showToast(translate('Successful'));
     } catch (e) {
+      if (session?.current == false) return;
       if (mounted) {
         setState(() {
           _busy = false;
           _error = failure;
         });
+      } else {
+        showToast(translate(failure));
       }
     }
   }
@@ -414,7 +417,8 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
               style: TextStyle(color: Theme.of(context).colorScheme.error)),
         const SizedBox(height: 16),
         OverflowBar(alignment: MainAxisAlignment.end, spacing: 8, children: [
-          dialogButton('Cancel', onPressed: widget.close, isOutline: true),
+          dialogButton('Cancel',
+              onPressed: _busy ? null : widget.close, isOutline: true),
           dialogButton('Save', onPressed: _busy || !_changed ? null : _save),
         ]),
       ]),
