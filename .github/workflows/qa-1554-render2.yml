@@ -1,0 +1,17 @@
+name: Windows Mode 1 first-paint and exit checks
+permissions:
+  contents: read
+  actions: read
+jobs:
+  render:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+    - run: pwsh -File ./qa/run.ps1
+'on':
+  push:
+    branches:
+    - qa/1554-render2-e46f952d762d
