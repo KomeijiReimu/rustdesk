@@ -1,0 +1,23 @@
+name: Compare previous Android release certificates
+jobs:
+  previous:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+    - name: Verify old public APK file and certificate hashes
+      shell: bash
+      run: "set -euo pipefail\ntools=\"$ANDROID_HOME/build-tools/36.0.0\"\ntest -x \"$tools/apksigner\"\nwhile read -r tag name digest; do\n  curl -qfsSL --proto '=https' --retry\
+        \ 2 \"https://github.com/KomeijiReimu/rustdesk/releases/download/$tag/$name\" -o \"$name\"\n  echo \"$digest  $name\" | sha256sum -c -\n  \"$tools/apksigner\" verify\
+        \ --print-certs \"$name\" > signer.txt\n  \"$tools/aapt2\" dump badging \"$name\" > manifest.txt\n  echo \"LEGACY $tag $name $(grep -m1 'certificate SHA-256 digest:'\
+        \ signer.txt) $(grep -m1 '^package:' manifest.txt)\"\ndone <<'DIGESTS'\n1.5.5-2 rustdesk-1.5.5-aarch64.apk 81935c22d9edc16a1b6a726b423e9eab62ea877b87564c6e3df25d3b957f15b5\n\
+        1.5.5-2 rustdesk-1.5.5-armv7.apk 489065a59b1e254e3bed9bdd8b6e4b24724ca55c3515f82296a1a51b6bc8ae10\n1.5.5-2 rustdesk-1.5.5-universal.apk f733ebb50031fa3c85607d3a14f6e5718605f1fbe56af531a46ec02d62d75d24\n\
+        1.5.5-2 rustdesk-1.5.5-x86_64.apk ce719e355749bdc1123f526bc96180fceac2e308c4097298a69f12fcaccc8bab\n1.5.5-3 rustdesk-1.5.5-aarch64.apk 1ac0e1ab1f6f67d1c7916af2135ebf847cab841f4306f127c9da9379771f3350\n\
+        1.5.5-3 rustdesk-1.5.5-armv7.apk bf3a5131660917a0488d65af097d816b122ff146b3117e308dcabe95f8066d71\n1.5.5-3 rustdesk-1.5.5-universal.apk 4e1675d9b528a7f4fa6ed65fc717567ffe7ee7c37207c5ef48bc180be4b9ca9e\n\
+        1.5.5-3 rustdesk-1.5.5-x86_64.apk 7fccff3e61fbdcf1f80708a64a17f27b6204cf45bb7c067ddc2faa42b21bc6b0\nDIGESTS\n"
+'on':
+  push:
+    branches:
+    - qa/1554-history-64872a4895ed
+permissions:
+  contents: read
+  actions: read
