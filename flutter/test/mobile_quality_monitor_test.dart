@@ -255,7 +255,7 @@ void main() {
         of: find.byType(CustomAlertDialog),
         matching: find.textContaining('Relay Connection'));
     final gesture = await tester.startGesture(tester.getCenter(preview));
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < 3; i++) {
       await gesture.moveBy(const Offset(0, 10));
       await tester.pump();
     }

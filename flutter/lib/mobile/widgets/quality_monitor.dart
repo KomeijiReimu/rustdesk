@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show EagerGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -367,18 +368,26 @@ class _EditorState extends State<_Editor> {
               final area = Offset.zero & bounds.biggest;
               final rect = label.place(area, position ?? _topRight,
                   maxWidth: area.width * .75);
-              return GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onPanUpdate: (event) {
-                  final p = options.positions[orientation] ?? _topRight;
-                  final dx = event.delta.dx /
-                      math.max(1, area.width - rect.width - 16);
-                  final dy = event.delta.dy /
-                      math.max(1, area.height - rect.height - 16);
-                  move(
-                      Offset((p.dx + dx).clamp(0, 1), (p.dy + dy).clamp(0, 1)));
+              // Keep vertical drags in the preview when the dialog scrolls.
+              return RawGestureDetector(
+                gestures: {
+                  EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                          EagerGestureRecognizer>(
+                      EagerGestureRecognizer.new, (_) {}),
                 },
-                child: Stack(children: [label.build(rect, options.opacity)]),
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerMove: (event) {
+                    final p = options.positions[orientation] ?? _topRight;
+                    final dx = event.delta.dx /
+                        math.max(1, area.width - rect.width - 16);
+                    final dy = event.delta.dy /
+                        math.max(1, area.height - rect.height - 16);
+                    move(Offset(
+                        (p.dx + dx).clamp(0, 1), (p.dy + dy).clamp(0, 1)));
+                  },
+                  child: Stack(children: [label.build(rect, options.opacity)]),
+                ),
               );
             }),
           ),
