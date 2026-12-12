@@ -22,6 +22,8 @@ mod win_input;
 pub mod win_mag;
 #[cfg(windows)]
 pub mod win_topmost_window;
+#[cfg(any(windows, test))]
+pub(crate) mod screen_image;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -62,6 +64,11 @@ pub trait PrivacyMode: Sync + Send {
     fn pre_conn_id(&self) -> i32;
 
     fn get_impl_key(&self) -> &str;
+
+    #[cfg(windows)]
+    fn image_broker_pid(&self) -> Option<u32> {
+        None
+    }
 
     #[cfg(windows)]
     fn add_prepared_virtual_display(&mut self, _index: u32) -> ResultType<()> {
@@ -523,6 +530,16 @@ pub fn check_privacy_mode_err(
 #[inline]
 pub fn is_privacy_mode_supported() -> bool {
     !DEFAULT_PRIVACY_MODE_IMPL.is_empty()
+}
+
+#[cfg(windows)]
+pub(crate) fn image_broker_pid(conn_id: i32) -> Option<u32> {
+    let guard = PRIVACY_MODE.lock().unwrap();
+    let mode = guard.as_ref()?;
+    if conn_id == INVALID_PRIVACY_MODE_CONN_ID || mode.pre_conn_id() != conn_id {
+        return None;
+    }
+    mode.image_broker_pid()
 }
 
 #[inline]

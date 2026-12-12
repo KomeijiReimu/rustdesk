@@ -426,6 +426,8 @@ pub struct Connection<'a> {
     recording: bool,
     block_input: bool,
     privacy_mode: bool,
+    #[cfg(windows)]
+    privacy_image: privacy_mode::screen_image::Upload,
     // Dropping the receiver cancels the pending activation.
     #[cfg(windows)]
     privacy_preparation: Option<(
@@ -677,6 +679,8 @@ impl Connection<'_> {
             block_input: Self::permission(keys::OPTION_ENABLE_BLOCK_INPUT, &control_permissions),
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
             #[cfg(windows)]
+            privacy_image: Default::default(),
+            #[cfg(windows)]
             privacy_preparation: None,
             control_permissions,
             last_test_delay: None,
@@ -899,6 +903,10 @@ impl Connection<'_> {
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
                             #[cfg(windows)]
+                            if !enabled && matches!(name.as_str(), "file" | "keyboard" | "privacy_mode") {
+                                conn.privacy_image = Default::default();
+                            }
+                            #[cfg(windows)]
                             if !enabled && (name == "file" || name == "keyboard") {
                                 conn.revoke_file_drag("File drop permission revoked").await;
                             }
@@ -1059,7 +1067,10 @@ impl Connection<'_> {
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
                             #[cfg(windows)]
-                            conn.privacy_preparation.take();
+                            {
+                                conn.privacy_image = Default::default();
+                                conn.privacy_preparation.take();
+                            }
                             let msg_out = match state {
                                 privacy_mode::PrivacyModeState::OffSucceeded => {
                                     crate::common::make_privacy_mode_msg(
@@ -1291,6 +1302,7 @@ impl Connection<'_> {
                         #[cfg(windows)]
                         ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
                             if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
+                                conn.privacy_image = Default::default();
                                 conn.privacy_preparation = None;
                                 conn.send(crate::common::make_privacy_mode_msg(
                                     back_notification::PrivacyModeState::PrvOffUnknown,
@@ -2167,10 +2179,19 @@ impl Connection<'_> {
             if crate::platform::is_installed() {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
             }
-            platform_additions.insert(
-                "supported_privacy_mode_impl".into(),
-                json!(privacy_mode::get_supported_privacy_mode_impl()),
-            );
+            let modes = privacy_mode::get_supported_privacy_mode_impl();
+            if self.is_authed_remote_conn()
+                && modes.iter().any(|&(key, _)| {
+                    matches!(
+                        key,
+                        privacy_mode::PRIVACY_MODE_IMPL_WIN_MAG
+                            | privacy_mode::PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+                    )
+                })
+            {
+                platform_additions.insert("privacy_screen_image".into(), json!(true));
+            }
+            platform_additions.insert("supported_privacy_mode_impl".into(), json!(modes));
         }
         #[cfg(target_os = "macos")]
         {
@@ -3541,6 +3562,10 @@ impl Connection<'_> {
                 return true;
             }
             match msg.union {
+                #[cfg(windows)]
+                Some(message::Union::PrivacyScreenImage(chunk)) => {
+                    self.handle_privacy_screen_image(chunk).await;
+                }
                 #[cfg(windows)]
                 Some(message::Union::FileDrag(f)) => self.handle_file_drag(f, true).await,
                 #[allow(unused_mut)]
@@ -5430,6 +5455,7 @@ impl Connection<'_> {
             if q != BoolOption::NotSet {
                 #[cfg(windows)]
                 if q == BoolOption::Yes && self.peer_keyboard_enabled() {
+                    self.privacy_image = Default::default();
                     self.revoke_file_drag("Remote session is view-only").await;
                     self.revoke_queued_input();
                     self.set_host_pointer_feedback(false);
@@ -5587,7 +5613,45 @@ impl Connection<'_> {
         })
     }
 
+    #[cfg(windows)]
+    async fn handle_privacy_screen_image(&mut self, chunk: PrivacyScreenImage) {
+        if chunk.reply {
+            self.privacy_image = Default::default();
+            return;
+        }
+        let conn_id = self.inner.id();
+        // Like file drop, one-way transfer permits uploads, independent of clipboard sync.
+        let permitted = self.is_authed_remote_conn()
+            && self.services_subed
+            && self.peer_keyboard_enabled()
+            && self.privacy_mode
+            && self.file
+            && privacy_mode::image_broker_pid(conn_id).is_some();
+        let result = match self.privacy_image.receive(&chunk, permitted) {
+            Ok(None) => return,
+            Err(error) => Err(error),
+            // Await delivery so an earlier refresh cannot overtake a reset or newer image.
+            Ok(Some(payload)) => tokio::task::spawn_blocking(move || {
+                privacy_mode::win_topmost_window::send_screen_image(conn_id, &payload)
+            })
+            .await
+            .unwrap_or(Err("Privacy screen image delivery failed")),
+        };
+        let mut msg = Message::new();
+        msg.set_privacy_screen_image(PrivacyScreenImage {
+            id: chunk.id,
+            reply: true,
+            error: result.err().unwrap_or_default().into(),
+            ..Default::default()
+        });
+        self.send(msg).await;
+    }
+
     async fn turn_on_privacy(&mut self, impl_key: String) {
+        #[cfg(windows)]
+        {
+            self.privacy_image = Default::default();
+        }
         if !self.is_authed_remote_conn() || !self.privacy_mode {
             #[cfg(windows)]
             self.privacy_preparation.take();
@@ -5716,6 +5780,10 @@ impl Connection<'_> {
 
     async fn turn_off_privacy(&mut self, impl_key: String) {
         #[cfg(windows)]
+        {
+            self.privacy_image = Default::default();
+        }
+        #[cfg(windows)]
         if self.privacy_preparation.take().is_some() && !privacy_mode::is_in_privacy_mode() {
             // The worker cleans up preparation. Restoring an inactive Mode 2 here
             // would unplug all virtual displays and race that cleanup.
@@ -5781,6 +5849,7 @@ impl Connection<'_> {
             self.cancel_file_drag();
             self.revoke_queued_input();
             self.set_host_pointer_feedback(false);
+            self.privacy_image = Default::default();
             self.privacy_preparation.take();
         }
         // If voice A,B -> C, and A,B has voice call
@@ -6679,6 +6748,7 @@ impl Connection<'_> {
             Some(message::Union::MultiClipboards(_)) => "multi_clipboards",
             Some(message::Union::ScreenshotRequest(_)) => "screenshot_request",
             Some(message::Union::ScreenshotResponse(_)) => "screenshot_response",
+            Some(message::Union::PrivacyScreenImage(_)) => "privacy_screen_image",
             Some(message::Union::TerminalAction(_)) => "terminal_action",
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
@@ -8452,6 +8522,9 @@ mod test {
 
         for (conn_type, messages) in cases {
             assert_scopes(conn_type, messages);
+            let image = msg(|m| m.set_privacy_screen_image(PrivacyScreenImage::new()));
+            let violation = (conn_type != AuthConnType::Remote).then_some("privacy_screen_image");
+            assert_scopes(conn_type, [(image, violation)]);
         }
     }
 

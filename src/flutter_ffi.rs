@@ -431,6 +431,24 @@ pub fn session_toggle_privacy_mode(session_id: SessionID, impl_key: String, on: 
     }
 }
 
+pub fn session_set_privacy_screen_image(
+    result: StreamSink<String>,
+    session_id: SessionID,
+    data: Vec<u8>,
+) -> ResultType<()> {
+    let sender = sessions::get_session_by_session_id(&session_id)
+        .and_then(|session| session.sender.read().unwrap().clone());
+    let result = Arc::new(result);
+    if let Some(sender) = sender {
+        let request = crate::client::Data::PrivacyScreenImage(data, Arc::clone(&result));
+        if sender.send(request).is_ok() {
+            return Ok(());
+        }
+    }
+    result.add("Connection closed".into());
+    Ok(())
+}
+
 pub fn session_get_flutter_option(session_id: SessionID, k: String) -> Option<String> {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         Some(session.get_flutter_option(k))

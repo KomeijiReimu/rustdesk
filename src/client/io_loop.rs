@@ -74,6 +74,9 @@ use std::{
 #[cfg(all(windows, feature = "flutter"))]
 #[path = "windows_file_drag/connection.rs"]
 pub mod file_drag;
+#[cfg(feature = "flutter")]
+#[path = "privacy_screen.rs"]
+mod privacy_screen;
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
@@ -110,6 +113,8 @@ pub struct Remote<T: InvokeUiSession> {
     trusted_device: crate::trusted_devices::client::Session,
     #[cfg(all(windows, feature = "flutter"))]
     file_drag: file_drag::State,
+    #[cfg(feature = "flutter")]
+    privacy_screen: privacy_screen::State,
 }
 
 #[derive(Default)]
@@ -166,6 +171,8 @@ impl<T: InvokeUiSession> Remote<T> {
             trusted_device: Default::default(),
             #[cfg(all(windows, feature = "flutter"))]
             file_drag: Default::default(),
+            #[cfg(feature = "flutter")]
+            privacy_screen: Default::default(),
         }
     }
 
@@ -439,6 +446,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 #[cfg(all(windows, feature = "flutter"))]
                 self.file_drag.finish("Connection closed");
+                #[cfg(feature = "flutter")]
+                self.privacy_screen.finish("Connection closed");
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
@@ -835,6 +844,14 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             #[cfg(all(windows, feature = "flutter"))]
             Data::WindowsFileDrag(event) => return self.file_drag_event(event, peer).await,
+            #[cfg(feature = "flutter")]
+            Data::PrivacyScreenImage(data, result) => {
+                if self.privacy_screen.start(data, result) {
+                    self.send_privacy_screen_chunk(peer).await;
+                }
+            }
+            #[cfg(feature = "flutter")]
+            Data::SendPrivacyScreenChunk => self.send_privacy_screen_chunk(peer).await,
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
@@ -1742,6 +1759,8 @@ impl<T: InvokeUiSession> Remote<T> {
             match msg_in.union {
                 #[cfg(all(windows, feature = "flutter"))]
                 Some(message::Union::FileDrag(drag)) => return self.file_drag_peer(drag, peer).await,
+                #[cfg(feature = "flutter")]
+                Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen.reply(reply),
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
@@ -2321,6 +2340,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::PermissionInfo(p)) => {
                         log::info!("Change permission {:?} -> {}", p.permission, p.enabled);
+                        #[cfg(feature = "flutter")]
+                        if !p.enabled
+                            && matches!(p.permission.enum_value(),
+                                Ok(Permission::Keyboard | Permission::File | Permission::PrivacyMode))
+                        {
+                            self.privacy_screen.finish("Permission denied");
+                        }
                         #[cfg(all(windows, feature = "flutter"))]
                         if !p.enabled
                             && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
@@ -2649,6 +2675,10 @@ impl<T: InvokeUiSession> Remote<T> {
     fn set_peer_info(&mut self, pi: &PeerInfo) {
         self.last_auto_fps = None;
         self.peer_info.platform = pi.platform.clone();
+        #[cfg(feature = "flutter")]
+        {
+            self.privacy_screen.supported = false;
+        }
         #[cfg(all(windows, feature = "flutter"))]
         {
             self.file_drag.advertised = false;
@@ -2667,6 +2697,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 .map(|v| v.as_bool())
                 .flatten()
                 .unwrap_or(false);
+            #[cfg(feature = "flutter")]
+            {
+                self.privacy_screen.supported = pi.platform == "Windows"
+                    && platform_additions
+                        .get("privacy_screen_image")
+                        .and_then(|v| v.as_bool()) == Some(true);
+            }
             #[cfg(all(windows, feature = "flutter"))]
             {
                 self.file_drag.advertised = platform_additions
@@ -2761,6 +2798,8 @@ impl<T: InvokeUiSession> Remote<T> {
 
     #[inline(always)]
     fn update_privacy_mode(&mut self, impl_key: String, on: bool) {
+        #[cfg(feature = "flutter")]
+        self.privacy_screen.mode_change(&impl_key, on);
         let mut config = self.handler.load_config();
         config.privacy_mode.v = on;
         if on {

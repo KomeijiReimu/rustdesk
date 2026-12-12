@@ -18,7 +18,7 @@ use winapi::{
         libloaderapi::{GetModuleHandleA, GetProcAddress},
         memoryapi::{VirtualAllocEx, WriteProcessMemory},
         processthreadsapi::{
-            CreateProcessAsUserW, QueueUserAPC, ResumeThread, TerminateProcess,
+            CreateProcessAsUserW, GetProcessId, QueueUserAPC, ResumeThread, TerminateProcess,
             PROCESS_INFORMATION, STARTUPINFOW,
         },
         winbase::{WTSGetActiveConsoleSessionId, CREATE_SUSPENDED, DETACHED_PROCESS},
@@ -167,6 +167,15 @@ impl PrivacyMode for PrivacyModeImpl {
     #[inline]
     fn get_impl_key(&self) -> &str {
         &self.impl_key
+    }
+
+    fn image_broker_pid(&self) -> Option<u32> {
+        // A window discovered by name alone is not proof that we own its renderer.
+        if self.handlers.hprocess == 0 {
+            return None;
+        }
+        let pid = unsafe { GetProcessId(self.handlers.hprocess as _) };
+        (pid != 0).then_some(pid)
     }
 }
 
@@ -520,6 +529,42 @@ fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
         .copied()
         .filter(|hwnd| unsafe { FALSE != IsWindowVisible(*hwnd) })
         .collect()
+}
+
+pub(crate) fn send_screen_image(conn_id: i32, payload: &[u8]) -> Result<(), &'static str> {
+    let windows = find_privacy_hwnds().map_err(|_| "Privacy window unavailable")?;
+    let data = COPYDATASTRUCT {
+        dwData: 0x52535031,
+        cbData: payload.len() as _,
+        lpData: payload.as_ptr() as _,
+    };
+    for hwnd in windows {
+        let mut pid = 0;
+        unsafe {
+            if IsWindowVisible(hwnd) == FALSE || GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
+                continue;
+            }
+            // Recheck ownership at commit, but never hold the Ctrl+P lock during IPC.
+            if super::image_broker_pid(conn_id) != Some(pid) {
+                continue;
+            }
+            let mut result = 0;
+            if SendMessageTimeoutW(
+                hwnd,
+                WM_COPYDATA,
+                0,
+                &data as *const _ as LPARAM,
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                1_000,
+                &mut result,
+            ) == 0 || result != 1
+            {
+                return Err("Privacy screen image update failed");
+            }
+            return Ok(());
+        }
+    }
+    Err("Privacy window unavailable")
 }
 
 fn set_privacy_windows_visible(hwnds: &[HWND], show: bool) -> ResultType<usize> {

@@ -1,0 +1,121 @@
+use super::{Data, InvokeUiSession, Message, PrivacyScreenImage, Remote, Stream};
+use crate::privacy_mode::{PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE, PRIVACY_MODE_IMPL_WIN_MAG};
+use flutter_rust_bridge::StreamSink;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const CHUNK_SIZE: usize = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Upload {
+    data: Vec<u8>,
+    offset: usize,
+    started: Instant,
+    result: Arc<StreamSink<String>>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) supported: bool,
+    active: bool,
+    id: u64,
+    upload: Option<Upload>,
+}
+
+impl State {
+    pub(super) fn mode_change(&mut self, key: &str, on: bool) {
+        self.active = on
+            && matches!(
+                key,
+                PRIVACY_MODE_IMPL_WIN_MAG | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+            );
+        if !self.active {
+            self.finish("Privacy mode ended");
+        }
+    }
+
+    pub(super) fn start(&mut self, data: Vec<u8>, result: Arc<StreamSink<String>>) -> bool {
+        if !self.supported || !self.active || data.len() > 4 * 1024 * 1024 + 1 {
+            result.add("Not available".into());
+            return false;
+        }
+        if let Some(upload) = &self.upload {
+            if upload.started.elapsed() < TIMEOUT {
+                result.add("An image is already being applied".into());
+                return false;
+            }
+            self.finish("Timeout");
+        }
+        self.id += 1;
+        self.upload = Some(Upload {
+            data,
+            offset: 0,
+            started: Instant::now(),
+            result,
+        });
+        true
+    }
+
+    pub(super) fn finish(&mut self, error: &str) {
+        if let Some(upload) = self.upload.take() {
+            upload.result.add(error.to_owned());
+        }
+    }
+
+    pub(super) fn reply(&mut self, reply: PrivacyScreenImage) {
+        if reply.reply && reply.id == self.id {
+            if !reply.error.is_empty() {
+                self.finish("Could not apply the privacy screen image.");
+            } else if self
+                .upload
+                .as_ref()
+                .is_some_and(|u| u.offset == u.data.len())
+            {
+                self.finish("");
+            }
+        }
+    }
+}
+
+impl<T: InvokeUiSession> Remote<T> {
+    pub(super) async fn send_privacy_screen_chunk(&mut self, peer: &mut Stream) {
+        let state = &mut self.privacy_screen;
+        let Some(upload) = &mut state.upload else {
+            return;
+        };
+        if !self.is_connected
+            || !self.handler.is_default()
+            || !state.supported
+            || self.handler.lc.read().unwrap().view_only.v
+            || !*self.handler.server_keyboard_enabled.read().unwrap()
+            || !*self.handler.server_file_transfer_enabled.read().unwrap()
+        {
+            state.finish("Permission denied");
+            return;
+        }
+        if upload.started.elapsed() >= TIMEOUT {
+            state.finish("Timeout");
+            return;
+        }
+        let end = (upload.offset + CHUNK_SIZE).min(upload.data.len());
+        let last = end == upload.data.len();
+        let mut msg = Message::new();
+        msg.set_privacy_screen_image(PrivacyScreenImage {
+            id: state.id,
+            offset: upload.offset as _,
+            data: upload.data[upload.offset..end].to_vec().into(),
+            last,
+            reset: upload.data.is_empty(),
+            ..Default::default()
+        });
+        upload.offset = end;
+        // Yield to queued input and incoming acknowledgements between chunks.
+        if peer.send(&msg).await.is_err()
+            || (!last && self.sender.send(Data::SendPrivacyScreenChunk).is_err())
+        {
+            state.finish("Connection closed");
+        }
+    }
+}

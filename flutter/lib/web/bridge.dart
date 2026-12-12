@@ -274,6 +274,10 @@ class RustdeskImpl {
         ]));
   }
 
+  Stream<String> sessionSetPrivacyScreenImage(
+          {required UuidValue sessionId, required Uint8List data, dynamic hint}) =>
+      Stream.value('Not supported');
+
   Future<String?> sessionGetFlutterOption(
       {required UuidValue sessionId, required String k, dynamic hint}) {
     return Future(

@@ -1046,6 +1046,18 @@ message FileDrag {
   }
 }
 
+// A session-scoped Windows mode 1 picture, never a file path. The first byte
+// selects the fit; the remaining bytes are a JPEG. Reset carries no data.
+message PrivacyScreenImage {
+  uint64 id = 1;
+  uint32 offset = 2;
+  bytes data = 3;
+  bool last = 4;
+  bool reset = 5;
+  bool reply = 6;
+  string error = 7;
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1082,5 +1094,6 @@ message Message {
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
     FileDrag file_drag = 35;
+    PrivacyScreenImage privacy_screen_image = 36;
   }
 }

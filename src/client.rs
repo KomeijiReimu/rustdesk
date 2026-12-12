@@ -5042,6 +5042,10 @@ pub enum Data {
     Close,
     #[cfg(all(windows, feature = "flutter"))]
     WindowsFileDrag(io_loop::file_drag::Event),
+    #[cfg(feature = "flutter")]
+    PrivacyScreenImage(Vec<u8>, Arc<flutter_rust_bridge::StreamSink<String>>),
+    #[cfg(feature = "flutter")]
+    SendPrivacyScreenChunk,
     RejectInsecureConnection,
     Login((String, String, String, bool)),
     Message(Message),
