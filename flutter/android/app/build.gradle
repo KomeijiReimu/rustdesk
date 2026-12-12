@@ -14,6 +14,7 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 def debugSignRelease = providers.gradleProperty('rustdeskDebugSignRelease').getOrElse('false').toBoolean()
+def unsignedRelease = providers.gradleProperty('rustdeskUnsignedRelease').getOrElse('false').toBoolean()
 
 def localProperties = new Properties()
 def localPropertiesFile = rootProject.file('local.properties')
@@ -122,8 +123,10 @@ android {
 
     buildTypes {
         release {
-            // CI can opt into debug signing without changing the normal release keystore.
-            signingConfig(debugSignRelease ? signingConfigs.debug : signingConfigs.release)
+            // Fork tags are signed on a separate runner, never by Gradle.
+            if (!unsignedRelease) {
+                signingConfig(debugSignRelease ? signingConfigs.debug : signingConfigs.release)
+            }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules'
         }
     }
