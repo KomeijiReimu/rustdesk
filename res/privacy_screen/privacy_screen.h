@@ -18,6 +18,9 @@ namespace privacy_screen
         BYTE mode = 0;
     } current;
 
+    UINT_PTR upload_timer = 0;
+    ULONGLONG upload_deadline = 0;
+
     // Only the normalized, single-scan baseline JPEG format is expected. Bound
     // the frame before handing even the header to the Windows JPEG decoder.
     bool baseline(const BYTE* jpeg, UINT size, UINT& width, UINT& height)
@@ -131,20 +134,66 @@ namespace privacy_screen
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     }
 
-    void on_visibility_change(bool visible)
+    void cancel_upload()
     {
-        if (visible)
+        if (upload_timer)
         {
-            load_default();
-            if (current.pixels)
-                redraw();
+            KillTimer(nullptr, upload_timer);
+            upload_timer = 0;
         }
-        else if (current.pixels)
+    }
+
+    void __stdcall check_upload(HWND, UINT, UINT_PTR id, DWORD)
+    {
+        // KillTimer doesn't remove queued callbacks, and timer IDs can be reused.
+        if (id != upload_timer || GetTickCount64() < upload_deadline)
+            return;
+        cancel_upload();
+        load_default();
+        redraw();
+    }
+
+    void begin_show(WPARAM expect_upload)
+    {
+        // The controller posts SHOW to every monitor for a single activation.
+        if (g_privacy_windows_visible)
+            return;
+        if (expect_upload == 1)
         {
-            // Replace cached layered surfaces before hiding, not on the next show.
-            current = Picture{};
-            redraw();
+            // A thread timer survives monitor removal and window recreation.
+            upload_deadline = GetTickCount64() + 35000;
+            upload_timer = SetTimer(nullptr, 0, 1000, check_upload);
+            if (upload_timer)
+                return;
+            DebugLogLastError(_T("SetTimer privacy upload"));
         }
+        load_default();
+    }
+
+    bool prepare(HWND hwnd)
+    {
+        // A hidden layered window can retain its last surface. Don't expose it
+        // until the first synchronous WM_PAINT has replaced the entire client.
+        if (SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA))
+            return true;
+        DebugLogLastError(_T("Prepare privacy window"));
+        return false;
+    }
+
+    void present(HWND hwnd)
+    {
+        if (!RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) ||
+            !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
+        {
+            DebugLogLastError(_T("Present privacy window"));
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    void after_hide()
+    {
+        cancel_upload();
+        current = Picture{};
     }
 
     LRESULT receive(HWND hwnd, const COPYDATASTRUCT* message)
@@ -153,21 +202,27 @@ namespace privacy_screen
             message->dwData != 0x52535031 || !message->lpData)
             return FALSE;
         const auto data = static_cast<const BYTE*>(message->lpData);
-        if (message->cbData == 1 && data[0] == 255)
-            load_default();
-        else if (!update(data, message->cbData))
+        const bool reset = message->cbData == 1 && data[0] == 255;
+        const bool accepted = reset || update(data, message->cbData);
+        if (!accepted && !upload_timer)
             return FALSE;
+        cancel_upload();
+        if (reset || !accepted)
+            load_default();
         redraw();
-        return TRUE;
+        return accepted;
     }
 
     bool paint(HWND hwnd, HDC dc)
     {
         RECT client;
-        if (!current.pixels || !GetClientRect(hwnd, &client))
+        if (!current.pixels && !upload_timer)
             return false;
+        if (!GetClientRect(hwnd, &client))
+            return true;
         const auto black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         FillRect(dc, &client, black);
+        if (current.pixels)
         {
             using namespace Gdiplus;
             Bitmap image(current.width, current.height, current.width * 4, PixelFormat32bppRGB, current.pixels.get());

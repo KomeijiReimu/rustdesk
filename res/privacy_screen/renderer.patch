@@ -5,10 +5,32 @@
 @@ -145,0 +147,2 @@ TrashParentWndProc: switch (message)
 +	case WM_COPYDATA:
 +		return privacy_screen::receive(hwnd, reinterpret_cast<const COPYDATASTRUCT*>(lParam));
-@@ -490,0 +494,2 @@ SetPrivacyWindowsVisible: before updating g_privacy_windows_visible
-+	if (visible != g_privacy_windows_visible)
-+		privacy_screen::on_visibility_change(visible);
-@@ -799,0 +805,3 @@ OnPaintGdiPlus: before the stock bitmap path
+@@ -168,0 +172,2 @@ TrashParentWndProc: synchronous SHOW
++		if (message == WM_RUSTDESK_SHOW_WINDOWS)
++			privacy_screen::begin_show(wParam);
+@@ -497,0 +503,3 @@ SetPrivacyWindowsVisible: only stage windows that are hidden
++		const bool opening = visible && !IsWindowVisible(hwnd);
++		if (opening && !privacy_screen::prepare(hwnd))
++			continue;
+@@ -498,0 +507,2 @@ SetPrivacyWindowsVisible: immediately after ShowWindow
++		if (opening)
++			privacy_screen::present(hwnd);
+@@ -499,0 +510,2 @@ SetPrivacyWindowsVisible: after hiding every monitor
++	if (!visible)
++		privacy_screen::after_hide();
+@@ -625,0 +638,6 @@ RefreshPrivacyWindows: newly created monitor
++			if (!privacy_screen::prepare(hwnd))
++			{
++				FailCreatedWindow(hwnd, _T("Prepare privacy window"));
++				(void)DestroyPrivacyWindowsFrom(createdBegin);
++				return false;
++			}
+@@ -626,0 +645 @@ RefreshPrivacyWindows: after ShowWindow
++			privacy_screen::present(hwnd);
+@@ -731,0 +751,2 @@ UwU: posted SHOW is handled before DispatchMessage
++		if (msg.message == WM_RUSTDESK_SHOW_WINDOWS)
++			privacy_screen::begin_show(msg.wParam);
+@@ -799,0 +821,3 @@ OnPaintGdiPlus: before the stock bitmap path
 +	if (privacy_screen::paint(hwnd, hdc))
 +		return;
 +
