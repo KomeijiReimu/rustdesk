@@ -1,0 +1,33 @@
+name: Windows Mode 1 first-paint and exit checks
+permissions:
+  contents: read
+  actions: read
+jobs:
+  render:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+    - run: pwsh -File ./qa/run.ps1
+  dll:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - target: windows-2022
+          platform: x64
+        - target: windows-11-arm
+          platform: ARM64
+    with:
+      upload-artifact: true
+      target: ${{ matrix.target }}
+      configuration: Release
+      platform: ${{ matrix.platform }}
+      target_version: Windows10
+'on':
+  push:
+    branches:
+    - qa/1554-renderer-b5fc75f965d0
