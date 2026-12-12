@@ -1075,7 +1075,17 @@ jobs:
 
       - name: Install build runtime
         run: |
-          brew install llvm create-dmg
+          if [[ "${{ matrix.job.arch }}" == x86_64 ]]; then
+            # Homebrew LLVM pulls a conflicting Python on the Intel runner. Use Xcode's SDK for vcpkg and bindgen.
+            sdk=$(xcrun --sdk macosx --show-sdk-path)
+            lib=$(dirname "$(xcrun --sdk macosx --find clang)")/../lib
+            test -r "$sdk/usr/lib/libSystem.tbd"
+            test -r "$lib/libclang.dylib"
+            printf 'LIBCLANG_PATH=%s\nSDKROOT=%s\nCC=/usr/bin/clang\nCXX=/usr/bin/clang++\n' "$lib" "$sdk" >> "$GITHUB_ENV"
+            if ! command -v create-dmg; then HOMEBREW_NO_AUTO_UPDATE=1 brew install create-dmg; fi
+          else
+            brew install llvm create-dmg
+          fi
           # pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner
           if command -v pkg-config &>/dev/null; then
               echo "pkg-config is already installed"
