@@ -20,6 +20,7 @@ import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../utils/image.dart';
+import '../widgets/quality_monitor.dart';
 
 final initText = '1' * 1024;
 
@@ -67,6 +68,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   Timer? _timerDidChangeMetrics;
 
   final _blockableOverlayState = BlockableOverlayState();
+  final _qualityMonitor = GlobalKey<MobileQualityMonitorState>();
 
   final keyboardVisibilityController = KeyboardVisibilityController();
   final FocusNode _mobileFocusNode = FocusNode();
@@ -319,7 +321,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                         icon: Icon(Icons.tv),
                         onPressed: () {
                           setState(() => _showEdit = false);
-                          showOptions(context, widget.id, gFFI.dialogManager);
+                          showOptions(context, widget.id, gFFI.dialogManager,
+                              _qualityMonitor);
                         },
                       )
                   ] +
@@ -372,11 +375,16 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         child: Stack(children: () {
           final paints = [
             ImagePaint(),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
-            ),
+            if (isMobile)
+              Positioned.fill(
+                child: MobileQualityMonitor(key: _qualityMonitor, ffi: gFFI),
+              )
+            else
+              Positioned(
+                top: 10,
+                right: 10,
+                child: QualityMonitor(gFFI.qualityMonitorModel),
+              ),
             SizedBox(
               width: 0,
               height: 0,
@@ -585,8 +593,8 @@ class ImagePaint extends StatelessWidget {
   }
 }
 
-void showOptions(
-    BuildContext context, String id, OverlayDialogManager dialogManager) async {
+void showOptions(BuildContext context, String id, OverlayDialogManager dialogManager,
+    GlobalKey<MobileQualityMonitorState> qualityMonitor) async {
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
   final image = gFFI.ffiModel.getConnectionImageText();
@@ -699,6 +707,7 @@ void showOptions(
             contentPadding: EdgeInsets.zero,
             visualDensity: VisualDensity.compact,
             value: rxToggleValues[e.key].value,
+            secondary: qualityMonitorButton(e.value.actionId, qualityMonitor),
             onChanged: e.value.onChanged != null
                 ? (v) {
                     e.value.onChanged?.call(v);

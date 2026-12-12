@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
@@ -26,6 +27,7 @@ import '../../utils/image.dart';
 import '../android_hardware_input.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
+import '../widgets/quality_monitor.dart';
 
 final initText = '1' * 1024;
 
@@ -98,6 +100,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _iosKeyboardWorkaroundTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
+  final _qualityMonitor = GlobalKey<MobileQualityMonitorState>();
 
   final keyboardVisibilityController = KeyboardVisibilityController();
   late final StreamSubscription<bool> keyboardSubscription;
@@ -738,7 +741,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         icon: Icon(Icons.tv),
                         onPressed: () {
                           setState(() => _showEdit = false);
-                          showOptions(context, widget.id, gFFI.dialogManager);
+                          showOptions(context, widget.id, gFFI.dialogManager,
+                              _qualityMonitor);
                         },
                       )
                   ] +
@@ -832,10 +836,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         Obx(() {
           final chatKeyboardRequested =
               gFFI.chatModel.softKeyboardRequested.value;
-          return KeyHelpTools(
+          final tools = KeyHelpTools(
               keyboardIsVisible: keyboardVisibilityController.isVisible &&
                   (_showEdit || chatKeyboardRequested),
               showGestureHelp: _showGestureHelp);
+          return isMobile
+              ? MobileQualityMonitor.belowKeyHelp(tools, _qualityMonitor, gFFI)
+              : tools;
         }),
         if (showCursorPaint) CursorPaint(widget.id),
         if (gFFI.ffiModel.touchMode)
@@ -850,11 +857,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Stack(children: () {
           final paints = [
             ImagePaint(ffiModel: gFFI.ffiModel),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
-            ),
+            if (!isMobile)
+              Positioned(
+                top: 10,
+                right: 10,
+                child: QualityMonitor(gFFI.qualityMonitorModel),
+              ),
             SizedBox(
               width: 0,
               height: 0,
@@ -1411,8 +1419,8 @@ class CursorPaint extends StatelessWidget {
   }
 }
 
-void showOptions(
-    BuildContext context, String id, OverlayDialogManager dialogManager) async {
+void showOptions(BuildContext context, String id, OverlayDialogManager dialogManager,
+    GlobalKey<MobileQualityMonitorState> qualityMonitor) async {
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
   final image = gFFI.ffiModel.getConnectionImageText();
@@ -1566,6 +1574,7 @@ void showOptions(
             contentPadding: EdgeInsets.zero,
             visualDensity: VisualDensity.compact,
             value: rxToggleValues[e.key].value,
+            secondary: qualityMonitorButton(e.value.actionId, qualityMonitor),
             onChanged: e.value.onChanged != null
                 ? (v) {
                     e.value.onChanged?.call(v);
@@ -1583,7 +1592,9 @@ void showOptions(
     final privacyModeWidget = Obx(() {
       final menus = privacyModeMenus();
       if (menus.isEmpty) return const SizedBox.shrink();
-      if (menus.length == 1) return privacyModeCheckbox(menus.single);
+      if (menus.length == 1 && !canSetPrivacyScreenImage(gFFI)) {
+        return privacyModeCheckbox(menus.single);
+      }
       return ListTile(
         contentPadding: EdgeInsets.zero,
         visualDensity: VisualDensity.compact,

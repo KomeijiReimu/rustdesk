@@ -1,0 +1,282 @@
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:flutter_hbb/mobile/widgets/quality_monitor.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+
+class _Binding extends Fake implements RustdeskImpl {
+  final options = <String, String>{};
+  @override
+  String translate(
+          {required String name, required String locale, dynamic hint}) =>
+      name;
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) =>
+      options[k] ?? '';
+  @override
+  Future<void> setLocalFlutterOption(
+      {required String k, required String v, dynamic hint}) async {
+    options[k] = v;
+  }
+}
+
+class _Frame extends Fake implements ui.Image {
+  _Frame(this.width, this.height);
+  @override
+  final int width;
+  @override
+  final int height;
+}
+
+class _Images extends Fake with ChangeNotifier implements ImageModel {
+  @override
+  ui.Image? image = _Frame(1000, 1000);
+
+  void frame(int width, int height) {
+    image = _Frame(width, height);
+    notifyListeners();
+  }
+}
+
+class _Canvas extends Fake with ChangeNotifier implements CanvasModel {
+  @override
+  double x = 0;
+  @override
+  double y = 0;
+  @override
+  double scale = 2;
+  double adjust = 0;
+  @override
+  double getAdjustY() => adjust;
+}
+
+class _Display extends Fake implements Display {
+  @override
+  double get scale => 2;
+}
+
+class _Peer extends Fake implements FfiModel {
+  @override
+  bool get isPeerLinux => true;
+  @override
+  final pi = PeerInfo()..displays.add(_Display());
+  @override
+  bool direct = true;
+}
+
+class _Quality extends Fake with ChangeNotifier implements QualityMonitorModel {
+  void refresh() => notifyListeners();
+
+  @override
+  bool show = true;
+  @override
+  final data = QualityMonitorData()
+    ..fps = '60'
+    ..delay = '18'
+    ..speed = '42kB/s'
+    ..targetBitrate = '4048'
+    ..codecFormat = 'H264'
+    ..chroma = '4:4:4';
+}
+
+class _Session extends Fake implements FFI {
+  @override
+  final _Quality qualityMonitorModel = _Quality();
+  @override
+  final _Peer ffiModel = _Peer();
+  @override
+  final _Images imageModel = _Images();
+  @override
+  final _Canvas canvasModel = _Canvas();
+  @override
+  final dialogManager = OverlayDialogManager();
+  @override
+  ConnType connType = ConnType.defaultConn;
+}
+
+void main() {
+  late _Session session;
+  const compact = '60 FPS · 18 ms';
+  final badge = find.descendant(
+      of: find.byType(MobileQualityMonitor),
+      matching: find.byType(DecoratedBox));
+  final mobile = isMobile;
+  setUp(() {
+    isMobile = true;
+    session = _Session();
+    platformFFI.setBindingForTesting(_Binding());
+  });
+  tearDown(() => isMobile = mobile);
+
+  Future<void> mount(WidgetTester tester,
+      {Widget? canvas, double? keyBarHeight}) async {
+    final key = GlobalKey<MobileQualityMonitorState>();
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<ImageModel>.value(value: session.imageModel),
+        ChangeNotifierProvider<CanvasModel>.value(value: session.canvasModel),
+      ],
+      child: MaterialApp(
+        navigatorKey: globalKey,
+        home: Scaffold(
+            body: SafeArea(
+                child: Stack(children: [
+          if (canvas != null) Positioned.fill(child: canvas),
+          if (keyBarHeight != null)
+            MobileQualityMonitor.belowKeyHelp(
+                SizedBox(height: keyBarHeight), key, session)
+          else
+            Positioned.fill(
+                child: MobileQualityMonitor(key: key, ffi: session)),
+          Positioned(
+              left: 0,
+              bottom: 0,
+              width: 220,
+              child: CheckboxListTile(
+                value: true,
+                onChanged: (_) => fail('settings must not toggle the monitor'),
+                secondary: qualityMonitorButton(
+                    kShortcutActionToggleQualityMonitor, key),
+              )),
+        ]))),
+      ),
+    ));
+  }
+
+  testWidgets(
+      'uses the actual spare band after scaling, panning and keyboard adjustment',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = const FakeViewPadding(left: 16, top: 28);
+    addTearDown(tester.view.reset);
+    session.canvasModel.adjust = 64;
+    session.imageModel.frame(800, 400);
+    await mount(tester, keyBarHeight: 64);
+    expect(find.text(compact), findsOneWidget);
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 64 + 400));
+
+    session.canvasModel
+      ..x = 400
+      ..y = -120;
+    session.imageModel.frame(400, 800);
+    await tester.pump();
+    expect(find.text('60 FPS\n18 ms'), findsOneWidget);
+    expect(tester.getRect(badge).right, lessThanOrEqualTo(16 + 400));
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 64));
+
+    session.connType = ConnType.viewCamera;
+    session.canvasModel
+      ..x = -12
+      ..y = 0;
+    session.imageModel.frame(400, 200);
+    await mount(tester);
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 64 + 400));
+    session.canvasModel.adjust = 0;
+    await mount(tester, keyBarHeight: 104);
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 400));
+    session.imageModel.frame(400, 300);
+    await tester.pump();
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 104));
+  });
+
+  testWidgets(
+      'compact overlay lets canvas receive touch, mouse, long press and drag',
+      (tester) async {
+    final events = <String>[];
+    await mount(tester,
+        keyBarHeight: 0,
+        canvas: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => events.add('tap'),
+          onLongPress: () => events.add('long'),
+          onPanStart: (_) => events.add('drag'),
+        ));
+    final point = tester.getCenter(find.text(compact));
+    await tester.tapAt(point);
+    await tester.tapAt(point, kind: ui.PointerDeviceKind.mouse);
+    await tester.longPressAt(point);
+    await tester.dragFrom(point, const Offset(-60, 60));
+    expect(events, ['tap', 'tap', 'long', 'drag']);
+  });
+
+  testWidgets(
+      'preview edits are local, persist per orientation and override automatic fallback',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(480, 880);
+    addTearDown(tester.view.reset);
+    await mount(tester);
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    final button = find.byTooltip('Quality monitor');
+    await tap(button);
+    expect(find.text('Background opacity: 35%'), findsOneWidget);
+    await tap(find.text('Standard'));
+    expect(find.text('$compact · 42kB/s'), findsOneWidget);
+    await tap(find.text('Detailed'));
+    await tap(find.byTooltip('Bottom left'));
+    await tester.drag(
+        find.textContaining('Direct Connection'), const Offset(42, -54));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(Slider), const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Background opacity: 0%'), findsOneWidget);
+    await tap(find.text('Apply'));
+    expect(find.textContaining('Target Bitrate 4048 kb · H264 · 4:4:4'),
+        findsOneWidget);
+    final portrait = tester.getRect(badge);
+    expect(portrait.left, greaterThan(8));
+    expect(portrait.bottom, lessThan(872));
+
+    tester.view.physicalSize = const Size(880, 480);
+    await tester.pumpAndSettle();
+    expect(find.text(compact), findsOneWidget);
+    session.ffiModel.direct = false;
+    session.qualityMonitorModel.refresh();
+    session.imageModel.frame(880, 300);
+    await tester.pump();
+    expect(find.textContaining('Relay Connection'), findsOneWidget);
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
+
+    // A short landscape screen has a scrollable settings dialog. A vertical
+    // drag starting in the preview should still move the label, not the form.
+    await tap(button);
+    final preview = find.descendant(
+        of: find.byType(CustomAlertDialog),
+        matching: find.textContaining('Relay Connection'));
+    final gesture = await tester.startGesture(tester.getCenter(preview));
+    for (var i = 0; i < 6; i++) {
+      await gesture.moveBy(const Offset(0, 10));
+      await tester.pump();
+    }
+    await gesture.up();
+    await tap(find.text('Apply'));
+    expect(tester.getRect(badge).top, inExclusiveRange(8, 300));
+
+    tester.view.physicalSize = const Size(480, 880);
+    await mount(tester);
+    expect(tester.getRect(badge), portrait);
+    await tap(button);
+    expect(find.text('Background opacity: 0%'), findsOneWidget);
+    await tap(find.text('Restore default'));
+    expect(find.text('Background opacity: 35%'), findsOneWidget);
+    await tap(find.text('Cancel'));
+    expect(tester.getRect(badge), portrait);
+    await tap(button);
+    await tap(find.text('Restore default'));
+    await tap(find.text('Apply'));
+    await mount(tester);
+    expect(find.text(compact), findsOneWidget);
+    expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
+  });
+}
