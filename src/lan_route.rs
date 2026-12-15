@@ -5,11 +5,10 @@ mod network;
 mod policy;
 
 pub(crate) use network::{route, transport_rtt_ms};
-pub(crate) use policy::advertised;
 
 use base::{
     config::keys,
-    message_proto::{lan_route::Stage, message, misc, LanRoute, LoginRequest, Message},
+    message_proto::{lan_route::Stage, message, LanRoute, LoginRequest, Message},
 };
 use hbb_common::{
     anyhow::{anyhow, ensure},
@@ -226,11 +225,6 @@ async fn read_stage(
             Some(message::Union::TestDelay(ref t)) if !t.from_client && last_delay.is_some() => {
                 *last_delay = None;
             }
-            Some(message::Union::Misc(ref m))
-                if matches!(m.union, Some(misc::Union::CloseReason(_))) =>
-            {
-                return Err(anyhow!("Peer closed during LAN negotiation"));
-            }
             _ => {
                 *deferred = Some(msg);
                 return Ok(None);
@@ -239,6 +233,8 @@ async fn read_stage(
     }
 }
 
+// False means the peer explicitly closed, not a failed probe. The host must
+// revoke the reconnect session before sending any LoginResponse in that case.
 #[cfg(not(target_os = "ios"))]
 pub(crate) async fn upgrade(
     peer: &mut Stream,
@@ -247,16 +243,18 @@ pub(crate) async fn upgrade(
     last_delay: &mut Option<Instant>,
     deferred: &mut Option<Message>,
     send_timeout: u64,
-) -> ResultType<()> {
+) -> ResultType<bool> {
     let client = &login.lan_challenge;
     if client.len() != 32
         || !eligible(peer)
-        || !Config::get_option(keys::OPTION_WHITELIST).trim().is_empty()
+        || Config::get_option(keys::OPTION_WHITELIST)
+            .split(',')
+            .any(|entry| !entry.trim().is_empty())
     {
-        return Ok(());
+        return Ok(true);
     }
     let Some(root) = policy::root().await else {
-        return Ok(());
+        return Ok(true);
     };
     let nonce = rand::random::<[u8; 32]>();
     let Ok(Ok(grant)) = timeout(
@@ -266,11 +264,11 @@ pub(crate) async fn upgrade(
     .await
     else {
         log::trace!("LAN policy unavailable or denied; keeping relay");
-        return Ok(());
+        return Ok(true);
     };
     let deadline = Instant::now() + PROBE;
     let Ok(Ok((mut lan, endpoint))) = timeout_at(deadline, Candidate::open("")).await else {
-        return Ok(());
+        return Ok(true);
     };
     send(
         peer,
@@ -296,9 +294,16 @@ pub(crate) async fn upgrade(
             send(peer, stage(Stage::COMMIT)).await?;
             lan.commit(peer, send_timeout);
             *last_delay = None;
-            return Ok(());
+            return Ok(true);
         }
     }
+    if deferred
+        .as_ref()
+        .is_some_and(|m| m.misc().has_close_reason())
+    {
+        return Ok(false);
+    }
     log::trace!("LAN probe declined or unreachable; keeping relay");
-    send(peer, stage(Stage::ABORT)).await
+    send(peer, stage(Stage::ABORT)).await?;
+    Ok(true)
 }

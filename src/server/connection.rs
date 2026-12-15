@@ -2451,7 +2451,7 @@ impl Connection<'_> {
         }
         if res.has_peer_info() && self.is_authed_remote_conn() && !self.from_switch {
             if let Some(server) = self.lan_rendezvous.take() {
-                if let Err(error) = Box::pin(crate::lan_route::upgrade(
+                match Box::pin(crate::lan_route::upgrade(
                     self.stream,
                     &server,
                     &self.lr,
@@ -2461,8 +2461,16 @@ impl Connection<'_> {
                 ))
                 .await
                 {
-                    self.on_close(&error.to_string(), true).await;
-                    return false;
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.on_close("Peer close", true).await;
+                        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+                        return false;
+                    }
+                    Err(error) => {
+                        self.on_close(&error.to_string(), true).await;
+                        return false;
+                    }
                 }
             }
         }

@@ -279,7 +279,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.lan_attempt = crate::lan_route::Controller::new(
                         &peer,
                         key,
-                        !direct && pk.is_some() && !lc.force_relay && lc.other_server.is_none(),
+                        // A path can pass the proof and fail during video. Reconnect
+                        // on the original transports without changing relay settings.
+                        round == 1
+                            && !direct
+                            && pk.is_some()
+                            && !lc.force_relay
+                            && lc.other_server.is_none(),
                     );
                     lc.lan_challenge = self
                         .lan_attempt

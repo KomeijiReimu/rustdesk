@@ -154,6 +154,12 @@ fn candidates() -> Vec<Ipv4Addr> {
     default_net::get_interfaces()
         .into_iter()
         .filter(|i| {
+            // An administratively up bridge with no carrier can still gather ICE
+            // sockets. Its translated source does not match the advertised pair.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if i.flags & hbb_common::libc::IFF_RUNNING as u32 == 0 {
+                return false;
+            }
             i.is_up()
                 && i.is_broadcast()
                 && !i.is_loopback()

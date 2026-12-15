@@ -57,13 +57,12 @@ pub(super) fn verify(
         "Invalid LAN grant size"
     );
     let key = delegation(root, &grant[..CERT_LEN])?;
-    let signed = [
-        &grant[CERT_LEN..],
-        b"RustDesk/LAN/allow/v1\0",
-        &challenge(root, client, host),
-    ]
-    .concat();
-    ensure!(sign::verify(&signed, &key).is_ok(), "Invalid LAN grant");
+    verify_allow(&key, &challenge(root, client, host), &grant[CERT_LEN..])
+}
+
+fn verify_allow(key: &sign::PublicKey, digest: &[u8; 32], signature: &[u8]) -> ResultType<()> {
+    let signed = [signature, b"RustDesk/LAN/allow/v1\0", digest].concat();
+    ensure!(sign::verify(&signed, key).is_ok(), "Invalid LAN grant");
     Ok(())
 }
 
@@ -82,40 +81,23 @@ pub(super) async fn root() -> Option<sign::PublicKey> {
     crate::get_rs_pk(&key)
 }
 
-async fn connect(server: &str, root: &sign::PublicKey) -> ResultType<(TcpStream, [u8; GRANT_LEN])> {
-    let (name, port) =
-        split_host_port(server).ok_or_else(|| anyhow!("Invalid rendezvous endpoint"))?;
-    ensure!((1..=65530).contains(&port), "Invalid LAN policy port");
-    let mut socket = TcpStream::connect(format!("{name}:{}", port + 5)).await?;
-    let mut grant = [0; GRANT_LEN];
-    socket.read_exact(&mut grant[..CERT_LEN]).await?;
-    let _signer = delegation(root, &grant[..CERT_LEN])?;
-    Ok((socket, grant))
-}
-
-pub(crate) async fn advertised(server: &str) -> bool {
-    if crate::is_public(server) || !permitted() {
-        return false;
-    }
-    let Some(root) = root().await else {
-        return false;
-    };
-    matches!(
-        hbb_common::timeout(480, connect(server, &root)).await,
-        Ok(Ok(_))
-    )
-}
-
 pub(super) async fn request(
     server: &str,
     root: &sign::PublicKey,
     client: &[u8],
     host: &[u8],
 ) -> ResultType<Vec<u8>> {
-    let (mut socket, mut grant) = connect(server, root).await?;
-    socket.write_all(&challenge(root, client, host)).await?;
+    let (name, port) =
+        split_host_port(server).ok_or_else(|| anyhow!("Invalid rendezvous endpoint"))?;
+    ensure!((1..=65530).contains(&port), "Invalid LAN policy port");
+    let mut socket = TcpStream::connect(format!("{name}:{}", port + 5)).await?;
+    let mut grant = [0; GRANT_LEN];
+    socket.read_exact(&mut grant[..CERT_LEN]).await?;
+    let signer = delegation(root, &grant[..CERT_LEN])?;
+    let digest = challenge(root, client, host);
+    socket.write_all(&digest).await?;
     socket.read_exact(&mut grant[CERT_LEN..]).await?;
-    verify(root, client, host, &grant)?;
+    verify_allow(&signer, &digest, &grant[CERT_LEN..])?;
     Ok(grant.to_vec())
 }
 
