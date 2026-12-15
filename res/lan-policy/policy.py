@@ -25,6 +25,10 @@ ADMIN = ('127.0.0.1', 21115)
 ALLOW = b'ALWAYS_USE_RELAY: false\n'
 LIFETIME = 12 * 3600
 RECORD = struct.Struct('!QQ32s112s')
+PER_IP_PENDING = 8
+MAX_SOURCES = 8192
+WINDOW = 60
+BAN_SECONDS = 600
 
 
 def start_ticks(pid):
@@ -223,8 +227,42 @@ def listen(channel):
         serve(server, channel, cert)
 
 
+class SourceLimits:
+    def __init__(self):
+        self.recent = {}
+        self.banned_until = {}
+        self.next_cleanup = 0
+
+    def blocked(self, ip, now):
+        if now >= self.next_cleanup:
+            self.next_cleanup = now + WINDOW
+            self.recent = {k: v for k, v in self.recent.items() if v[-1][0] > now - WINDOW}
+            self.banned_until = {k: v for k, v in self.banned_until.items() if v > now}
+        return self.banned_until.get(ip, 0) > now
+
+    def admit(self, ip, malformed, now):
+        # Connections accepted together can still be pending when a ban starts.
+        if self.blocked(ip, now):
+            return False
+        if ip not in self.recent and len(self.recent) + len(self.banned_until) >= MAX_SOURCES:
+            return False
+        events = [(t, bad) for t, bad in self.recent.get(ip, ()) if t > now - WINDOW]
+        events.append((now, malformed))
+        invalid = sum(bad for _, bad in events)
+        if invalid >= 5 or len(events) - invalid > 60:
+            self.recent.pop(ip, None)
+            self.banned_until[ip] = now + BAN_SECONDS
+            reason = 'malformed' if malformed else 'rate'
+            print(f'LAN policy ban ip={ip} reason={reason} seconds={BAN_SECONDS}',
+                  file=sys.stderr, flush=True)
+            return False
+        self.recent[ip] = events
+        return not malformed
+
+
 def serve(server, channel, cert):
     clients = {}
+    limits = SourceLimits()
     server.setblocking(False)
     channel.settimeout(1)
     while True:
@@ -236,17 +274,21 @@ def serve(server, channel, cert):
             return
         if server in ready:
             try:
-                client, _ = server.accept()
+                client, (ip, _) = server.accept()
             except (BlockingIOError, ConnectionAbortedError):
                 continue
-            client.settimeout(0.1)
-            try:
-                client.sendall(cert)
-            except OSError:
+            if limits.blocked(ip, time.monotonic()) or sum(
+                    addr == ip for addr, _, _ in clients.values()) >= PER_IP_PENDING:
                 client.close()
             else:
-                clients[client] = time.monotonic() + 2, b''
-        for client, (deadline, data) in list(clients.items()):
+                client.settimeout(0.1)
+                try:
+                    client.sendall(cert)
+                except OSError:
+                    client.close()
+                else:
+                    clients[client] = ip, time.monotonic() + 2, b''
+        for client, (ip, deadline, data) in list(clients.items()):
             if time.monotonic() >= deadline:
                 client.close()
                 del clients[client]
@@ -259,11 +301,12 @@ def serve(server, channel, cert):
                 chunk = b''
             data += chunk
             if chunk and len(data) < 32:
-                clients[client] = deadline, data
+                clients[client] = ip, deadline, data
                 continue
             del clients[client]
             with client:
-                if len(data) != 32:
+                # EOF, resets and partial requests are not evidence of abuse.
+                if not chunk or not limits.admit(ip, len(data) > 32, time.monotonic()):
                     continue
                 channel.sendall(data)
                 answer = channel.recv(65)

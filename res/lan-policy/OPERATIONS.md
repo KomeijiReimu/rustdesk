@@ -30,6 +30,19 @@ the same hbbs process and sends only `aur` to `127.0.0.1:21115`; anything other
 than the exact false line and EOF denies signing. The listener cannot initiate
 connections. At most 32 challenges are pending and checks are capped at 20/s.
 
+TCP 21121 has its own per-source IPv4 limits. Up to eight requests from one IP
+may wait for data at once; excess connections close without a penalty. In a
+rolling 60 seconds, the fifth oversized request or the 61st complete 32-byte
+challenge starts a 10-minute ban. A policy denial is not a malformed request.
+Timeouts, disconnects and incomplete messages do not count. Rejected attempts
+do not extend the ban. Devices behind a shared NAT share these quotas.
+
+Inspect `journalctl -u rd-lan-policy.service -g 'LAN policy ban'` for the IP,
+reason and duration. Counters are local to the listener and reset on restart.
+At most 8192 source records are kept; if full, new sources are declined until
+space is reclaimed. No firewall rules or hbbs/hbbr sessions are changed. An
+unavailable grant leaves the client on its original relay.
+
 `RuntimeMaxSec=11h` and `Restart=always` renew via a companion restart, with a
 10-second retry gap; there is no separate timer. A stopped/replaced hbbs closes
 the signer via pidfd. Only the companion retries; it never starts hbbs. After
