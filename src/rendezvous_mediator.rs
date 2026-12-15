@@ -300,6 +300,7 @@ async fn wait_for_retry(delay: f32, restarted: tokio::sync::futures::Notified<'_
 pub struct RendezvousMediator {
     addr: TargetAddr<'static>,
     host: String,
+    private_signaling: bool,
     host_prefix: String,
     keep_alive: i32,
 }
@@ -419,6 +420,7 @@ impl RendezvousMediator {
         let mut rz = Self {
             addr: addr.clone(),
             host: host.clone(),
+            private_signaling: crate::lan_route::advertised(&host).await,
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
@@ -643,6 +645,7 @@ impl RendezvousMediator {
         let mut rz = Self {
             addr: conn.local_addr().into_target_addr()?,
             host: host.clone(),
+            private_signaling: crate::lan_route::advertised(&host).await,
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
@@ -789,6 +792,10 @@ impl RendezvousMediator {
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
+        let mut meta = meta;
+        if secure && !crate::is_public(&self.host) && !use_ws() && !Config::is_proxy() {
+            meta.lan_rendezvous = Some(self.host.clone());
+        }
         crate::create_relay_connection(
             server,
             relay_server,
@@ -813,7 +820,9 @@ impl RendezvousMediator {
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
         let relay_server = self.get_relay_server(fla.relay_server.clone());
         remember_reported_relay(&relay_server, Instant::now());
-        let relay = use_ws() || Config::is_proxy();
+        // An enrolled deployment exchanges LAN addresses only after authorization.
+        // Older controllers receive the normal relay response, never silence.
+        let relay = self.private_signaling || use_ws() || Config::is_proxy();
         let mut socket_addr_v6 = Default::default();
         let meta = connection_meta(
             fla.control_permissions.clone().into_option(),
@@ -1117,7 +1126,8 @@ impl RendezvousMediator {
         // syncs over IPC, so this (server) process would read the private-server default of "N"
         // and refuse to answer in exactly the self-hosted deployments the transport is for.
         // A proxy still rules it out — ICE would bypass it and leak the real IP.
-        let webrtc_viable = !ph.webrtc_sdp_offer.is_empty()
+        let webrtc_viable = !self.private_signaling
+            && !ph.webrtc_sdp_offer.is_empty()
             && !Config::is_proxy()
             && (!webrtc_relay_only || WebRTCStream::has_turn_server());
         let webrtc_sdp_answer = if webrtc_viable {
@@ -1840,6 +1850,7 @@ mod tests {
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
+            private_signaling: false,
             host_prefix: String::new(),
             keep_alive: 0,
         };
@@ -1906,6 +1917,7 @@ mod tests {
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
+            private_signaling: false,
             host_prefix: String::new(),
             keep_alive: 0,
         };

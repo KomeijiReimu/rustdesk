@@ -400,6 +400,9 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
+    lan_rendezvous: Option<String>,
+    lan_deferred: Option<Message>,
+    diagnostics: crate::session_diagnostics::Host,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -613,6 +616,7 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            lan_rendezvous,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -655,6 +659,9 @@ impl Connection<'_> {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            lan_rendezvous,
+            lan_deferred: None,
+            diagnostics: Default::default(),
             server,
             hash,
             read_jobs: Vec::new(),
@@ -833,6 +840,11 @@ impl Connection<'_> {
 
         let mut manual_disconnect = false;
         loop {
+            if let Some(message) = conn.lan_deferred.take() {
+                if !conn.on_message(message).await {
+                    break;
+                }
+            }
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -1207,14 +1219,19 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    let queued = instant.elapsed();
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
+                    let writing = Instant::now();
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
+                    }
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        conn.diagnostics.sent(vf.encode_us, queued, writing.elapsed());
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -1352,10 +1369,21 @@ impl Connection<'_> {
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
                     if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
+                        let mut video_timing = Default::default();
+                        if let Some(peak) = conn.diagnostics.take() {
+                            video_timing = hbb_common::protobuf::MessageField::some(VideoTiming {
+                                encode_us: peak.encode_us,
+                                queue_us: peak.queue_us,
+                                write_us: peak.write_us,
+                                transport_rtt_ms: crate::lan_route::transport_rtt_ms(conn.stream).unwrap_or_default(),
+                                ..Default::default()
+                            });
+                        }
                         conn.last_test_delay = Some(Instant::now());
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
+                            video_timing,
                             target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
                             ..Default::default()
                         });
@@ -2420,6 +2448,23 @@ impl Connection<'_> {
         }
         if !self.enroll_trusted_device(&mut res).await {
             return false;
+        }
+        if res.has_peer_info() && self.is_authed_remote_conn() && !self.from_switch {
+            if let Some(server) = self.lan_rendezvous.take() {
+                if let Err(error) = Box::pin(crate::lan_route::upgrade(
+                    self.stream,
+                    &server,
+                    &self.lr,
+                    &mut self.last_test_delay,
+                    &mut self.lan_deferred,
+                    SEND_TIMEOUT_VIDEO,
+                ))
+                .await
+                {
+                    self.on_close(&error.to_string(), true).await;
+                    return false;
+                }
+            }
         }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);

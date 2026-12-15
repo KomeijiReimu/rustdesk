@@ -111,6 +111,8 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    lan_attempt: Option<crate::lan_route::Controller>,
+    diagnostics: crate::session_diagnostics::Controller,
     #[cfg(all(windows, feature = "flutter"))]
     file_drag: file_drag::State,
     #[cfg(feature = "flutter")]
@@ -169,6 +171,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            lan_attempt: None,
+            diagnostics: Default::default(),
             #[cfg(all(windows, feature = "flutter"))]
             file_drag: Default::default(),
             #[cfg(feature = "flutter")]
@@ -268,6 +272,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 self.handler.update_direct(Some(direct));
+                self.diagnostics
+                    .set_route(crate::lan_route::route(&peer, direct));
+                if conn_type == ConnType::DEFAULT_CONN {
+                    let mut lc = self.handler.lc.write().unwrap();
+                    self.lan_attempt = crate::lan_route::Controller::new(
+                        &peer,
+                        key,
+                        !direct && pk.is_some() && !lc.force_relay && lc.other_server.is_none(),
+                    );
+                    lc.lan_challenge = self
+                        .lan_attempt
+                        .as_ref()
+                        .map(|x| x.challenge())
+                        .unwrap_or_default();
+                }
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
@@ -421,7 +440,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
-                            self.fps_control(direct, fps.clone(), &mut peer).await;
+                            let active_direct = direct || (stream_type == "Relay" && peer.is_webrtc());
+                            self.fps_control(active_direct, fps.clone(), &mut peer).await;
+                            if !self.video_threads.is_empty() {
+                                let rtt = crate::lan_route::transport_rtt_ms(&peer);
+                                let samples = self.video_threads.iter_mut().map(|(&display, v)| {
+                                    v.diagnostics.sample(display, v.video_queue.read().unwrap().len())
+                                });
+                                if let Some(line) = self.diagnostics.incident(
+                                    std::time::Instant::now(), rtt, elapsed, samples,
+                                ) {
+                                    log::warn!("{line}");
+                                }
+                            }
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -1759,6 +1790,22 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
+                Some(message::Union::LanRoute(offer)) if !self.is_connected => {
+                    if let Some(attempt) = self.lan_attempt.take() {
+                        match attempt.answer(peer, offer).await {
+                            Ok(true) => {
+                                self.handler.update_direct(Some(true));
+                                self.handler.set_connection_type(true, true, "LAN/WebRTC");
+                                self.diagnostics.set_route("LAN/WebRTC");
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.handler.on_establish_connection_error(e.to_string());
+                                return false;
+                            }
+                        }
+                    }
+                }
                 #[cfg(all(windows, feature = "flutter"))]
                 Some(message::Union::FileDrag(drag)) => return self.file_drag_peer(drag, peer).await,
                 #[cfg(feature = "flutter")]
@@ -1781,6 +1828,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
+                    thread.diagnostics.received(vf.encode_us);
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
@@ -1788,6 +1836,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             .ok();
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
+                        thread.diagnostics.queued(video_queue.len());
                         if video_queue.force_push(vf).is_some() {
                             drop(video_queue);
                             self.handler.refresh_video(display as _);
@@ -1822,6 +1871,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        self.lan_attempt = None;
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -2559,7 +2609,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     _ => {}
                 },
-                Some(message::Union::TestDelay(t)) => {
+                Some(message::Union::TestDelay(mut t)) => {
+                    if !t.from_client {
+                        let host = t.video_timing.take().map(|v| {
+                            let peak = crate::session_diagnostics::Host {
+                                encode_us: v.encode_us,
+                                queue_us: v.queue_us,
+                                write_us: v.write_us,
+                            };
+                            (peak, v.transport_rtt_ms)
+                        });
+                        self.diagnostics.test_delay(t.last_delay, host);
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
@@ -3003,6 +3064,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
+            diagnostics: Default::default(),
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
@@ -3019,6 +3081,7 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            video_thread.diagnostics.decoder.clone(),
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -3253,6 +3316,7 @@ struct FpsControl {
 }
 
 struct VideoThread {
+    diagnostics: crate::session_diagnostics::Display,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
@@ -3343,6 +3407,7 @@ mod tests {
         remote.video_threads.insert(
             0,
             VideoThread {
+                diagnostics: Default::default(),
                 video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),

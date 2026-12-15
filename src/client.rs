@@ -2693,6 +2693,7 @@ impl VideoHandler {
         vf: VideoFrame,
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
+        diagnostics: &crate::session_diagnostics::Decoder,
     ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
@@ -2700,6 +2701,7 @@ impl VideoHandler {
         }
         match &vf.union {
             Some(frame) => {
+                let decoding = std::time::Instant::now();
                 let res = self.decoder.handle_video_frame(
                     frame,
                     &mut self.rgb,
@@ -2707,6 +2709,7 @@ impl VideoHandler {
                     pixelbuffer,
                     chroma,
                 );
+                diagnostics.decoded(decoding.elapsed());
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
                 } else {
@@ -2870,6 +2873,7 @@ pub struct LoginConfigHandler {
     // The peer-scoped part of it, and the only part that may be written back to the peer.
     pub peer_relay: bool,
     pub direct: Option<bool>,
+    lan_challenge: Bytes,
     pub received: bool,
     switch_uuid: Option<String>,
     #[cfg(feature = "flutter")]
@@ -3869,6 +3873,7 @@ impl LoginConfigHandler {
             my_platform,
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
+            lan_challenge: self.lan_challenge.clone(),
             version: crate::VERSION.to_string(),
             os_login,
             hwid,
@@ -4003,6 +4008,7 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    diagnostics: Arc<crate::session_diagnostics::Decoder>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4061,7 +4067,12 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            match handler.handle_frame(
+                                vf,
+                                &mut pixelbuffer,
+                                &mut tmp_chroma,
+                                &diagnostics,
+                            ) {
                                 Ok(true) => {
                                     video_callback(
                                         display,

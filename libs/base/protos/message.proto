@@ -33,6 +33,7 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  uint32 encode_us = 15;
 }
 
 message DisplayInfo {
@@ -86,6 +87,23 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bytes lan_challenge = 20;
+}
+
+// Only inside the authenticated session, before its successful LoginResponse.
+message LanRoute {
+  enum Stage {
+    UNKNOWN = 0;
+    OFFER = 1;
+    ANSWER = 2;
+    READY = 3;
+    COMMIT = 4;
+    ABORT = 5;
+  }
+  Stage stage = 1;
+  string endpoint = 2;
+  bytes host_challenge = 3;
+  bytes grant = 4;
 }
 
 message Terminal {
@@ -706,11 +724,19 @@ message OptionMessage {
   BoolOption host_pointer_feedback = 20;
 }
 
+message VideoTiming {
+  uint32 encode_us = 1;
+  uint32 queue_us = 2;
+  uint32 write_us = 3;
+  uint32 transport_rtt_ms = 4;
+}
+
 message TestDelay {
   int64 time = 1;
   bool from_client = 2;
   uint32 last_delay = 3;
   uint32 target_bitrate = 4;
+  VideoTiming video_timing = 5;
 }
 
 message PublicKey {
@@ -1096,5 +1122,6 @@ message Message {
     OSLogin os_login = 34;
     FileDrag file_drag = 35;
     PrivacyScreenImage privacy_screen_image = 36;
+    LanRoute lan_route = 37;
   }
 }

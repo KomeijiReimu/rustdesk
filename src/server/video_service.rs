@@ -1300,8 +1300,10 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
+    let encoding = Instant::now();
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
+            vf.encode_us = crate::session_diagnostics::micros(encoding.elapsed());
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
             vf.display = display as _;
