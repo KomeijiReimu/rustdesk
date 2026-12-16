@@ -400,7 +400,8 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
-    lan_rendezvous: Option<String>,
+    wan_kcp: &'a mut Option<Arc<crate::kcp_stream::KcpStream>>,
+    lan_rendezvous: Option<crate::lan_route::Scope>,
     lan_deferred: Option<Message>,
     diagnostics: crate::session_diagnostics::Host,
     server: super::ServerPtrWeak,
@@ -588,13 +589,15 @@ impl Connection<'_> {
         mut stream: super::Stream,
         id: i32,
         server: super::ServerPtrWeak,
-        meta: super::ConnectionMeta,
+        mut meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
     ) {
+        // KCP must outlive the final-message drain unless a LAN handoff retires it first.
+        let mut wan_kcp = meta.wan_kcp.take();
         // The admission place stays held while the transport drains, unless a newer
         // connection needs it.
         let (close_timeout, unauthorized) =
-            Self::_start(addr, &mut stream, id, server, meta, unauthorized).await;
+            Self::_start(addr, &mut stream, id, server, meta, unauthorized, &mut wan_kcp).await;
         if let Some(timeout) = close_timeout {
             // Only the transport is needed here. Session cleanup must not wait for the peer.
             tokio::select! {
@@ -611,12 +614,14 @@ impl Connection<'_> {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
+        wan_kcp: &mut Option<Arc<crate::kcp_stream::KcpStream>>,
     ) -> (Option<Duration>, Option<UnauthorizedID>) {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
             is_kcp,
             lan_rendezvous,
+            ..
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -659,6 +664,7 @@ impl Connection<'_> {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            wan_kcp,
             lan_rendezvous,
             lan_deferred: None,
             diagnostics: Default::default(),
@@ -2461,7 +2467,11 @@ impl Connection<'_> {
                 ))
                 .await
                 {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if self.stream.is_webrtc() {
+                            self.wan_kcp.take();
+                        }
+                    }
                     Ok(false) => {
                         self.on_close("Peer close", true).await;
                         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());

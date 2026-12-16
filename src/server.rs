@@ -91,7 +91,9 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
-    pub lan_rendezvous: Option<String>,
+    pub require_verified_direct: bool,
+    pub wan_kcp: Option<Arc<crate::kcp_stream::KcpStream>>,
+    pub lan_rendezvous: Option<crate::lan_route::Scope>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -235,6 +237,9 @@ pub async fn create_tcp_connection(
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }
+    }
+    if meta.require_verified_direct && !(stream.is_secured() && (stream.is_webrtc() || meta.wan_kcp.is_some())) {
+        bail!("Unverified direct handshake");
     }
 
     #[cfg(target_os = "macos")]
@@ -869,7 +874,12 @@ async fn wait_initial_config_sync() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) {
-    let mut cfg0 = (Config::get(), Config2::get());
+    let for_root = || {
+        let mut config2 = Config2::get();
+        config2.options.remove(crate::client::wan_route::APPROVALS);
+        (Config::get(), config2)
+    };
+    let mut cfg0 = for_root();
     let mut synced = false;
     let mut is_root_config_empty = false;
     let mut sync_done_tx = sync_done_tx;
@@ -894,7 +904,7 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                             crate::trusted_devices::config::update(move || {
                                                 crate::trusted_devices::config::sync_config(
                                                     config.clone(),
-                                                    config2.clone(),
+                                                    crate::ipc::for_current_profile(config2.clone()),
                                                 )?;
                                                 Ok((config, config2))
                                             })
@@ -938,7 +948,7 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
 
                 loop {
                     sleep(CONFIG_SYNC_INTERVAL_SECS).await;
-                    let cfg = (Config::get(), Config2::get());
+                    let cfg = for_root();
                     let should_sync = cfg != cfg0 || (is_root_config_empty && !cfg.0.is_empty());
                     if should_sync {
                         if is_root_config_empty {

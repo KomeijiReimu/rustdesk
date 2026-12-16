@@ -1665,8 +1665,72 @@ bool mainGetBoolOptionSync(String key) {
   return option2bool(key, bind.mainGetOptionSync(key: key));
 }
 
+const kOptionSecureSignalEnrolled = 'secure-signal-enrolled';
+
+String get secureSignalScope =>
+    isWeb ? '' : bind.mainGetOptionSync(key: 'secure-signal-scope');
+
+bool isSecureSignalEnrolled() =>
+    !isWeb && bind.mainGetOptionSync(key: kOptionSecureSignalEnrolled) == 'Y';
+
+Future<void> setSecureSignalEnrollment(bool enabled) async {
+  final scope = secureSignalScope;
+  if (scope.isEmpty) return;
+  final tip = enabled ? 'secure-signal-enable-tip' : 'secure-signal-disable-tip';
+  var allowPublicStun = false;
+  final confirmed = await gFFI.dialogManager.show<bool>(
+    (setState, close, context) => CustomAlertDialog(
+      title: Text(translate('Authenticated direct connections')),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SelectableText(translate(tip).replaceFirst('{}', scope)),
+          if (enabled)
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              title: Text(translate('secure-signal-public-stun-tip')),
+              value: allowPublicStun,
+              onChanged: (v) => setState(() => allowPublicStun = v == true),
+            ),
+        ],
+      ),
+      actions: [
+        dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton('OK', onPressed: () => close(true)),
+      ],
+      onCancel: close,
+    ),
+    backDismiss: true,
+  );
+  if (confirmed != true) return;
+  // The disable write carries no endpoint, so don't apply it to a new server.
+  if (!enabled && scope != secureSignalScope) {
+    showToast('${translate('Failed')}: $scope');
+    return;
+  }
+  final value = allowPublicStun ? 'stun-v1|$scope' : scope;
+  await _setSecureSignalOption(kOptionSecureSignalEnrolled, enabled ? value : '');
+}
+
+Future<void> _setSecureSignalOption(String key, String value) async {
+  try {
+    await bind.mainSetOption(key: key, value: value);
+  } catch (e) {
+    showToast('${translate('Failed')}: $e');
+  }
+}
+
 mainSetLocalBoolOption(String key, bool value) async {
   String v = bool2option(key, value);
+  if ((key == kOptionEnableWebrtc ||
+          key == kOptionEnableIpv6Punch ||
+          key == kOptionEnableUdpPunch) &&
+      isSecureSignalEnrolled()) {
+    await _setSecureSignalOption('secure-signal-consent-$key', v);
+    return;
+  }
   await bind.mainSetLocalOption(key: key, value: v);
 }
 

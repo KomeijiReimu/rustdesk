@@ -877,5 +877,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Network latency is high. You can reconnect from Connection method.", "网络延迟持续偏高，可在“连接方式”中重新选路。"),
         ("Recent delay: {} ms", "最近一次延迟：{} 毫秒"),
         ("Reconnecting can end privacy mode or lock the remote screen.", "重新连接可能会退出隐私模式或锁定远端屏幕。"),
+        ("Authenticated direct connections", "已验证身份的直连"),
+        ("secure-signal-enable-tip", "为 {} 启用已验证身份的直连？\n\n本设备将记住当前服务器的公钥。服务器管理员批准后，双方设备可以在直连前互相验证身份。\n\n直连时，对方设备可能看到你的网络地址。\n\n启用后，请分别打开要使用的 UDP、IPv6 或 WebRTC 选项。"),
+        ("secure-signal-disable-tip", "关闭 {} 的已验证身份直连？本设备将恢复使用常规连接设置，其他服务器的设置不变。"),
+        ("secure-signal-public-stun-tip", "未配置 ICE 服务器时，允许使用 stun.cloudflare.com:3478 和 stun.l.google.com:19302 为 UDP 或 WebRTC 直连探测本机公网 IP。这两项服务都能看到该地址。"),
     ].iter().cloned().collect();
 }

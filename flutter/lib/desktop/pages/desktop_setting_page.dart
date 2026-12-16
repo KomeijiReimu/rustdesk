@@ -629,6 +629,17 @@ class _GeneralState extends State<_General> {
           kOptionEnableTcpPunch,
           isServer: false,
         ),
+        if (secureSignalScope.isNotEmpty)
+          _OptionCheckBox(
+            context,
+            'Authenticated direct connections',
+            kOptionSecureSignalEnrolled,
+            optGetter: isSecureSignalEnrolled,
+            optSetter: (_, enabled) => setSecureSignalEnrollment(enabled),
+            update: (_) {
+              if (mounted) setState(() {});
+            },
+          ),
         _OptionCheckBox(
           context,
           'Enable UDP hole punching',

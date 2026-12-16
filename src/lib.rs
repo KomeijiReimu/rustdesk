@@ -16,6 +16,7 @@ pub use self::server::*;
 mod client;
 mod lan;
 mod lan_route;
+mod secure_signal;
 mod session_diagnostics;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;

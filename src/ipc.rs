@@ -32,6 +32,7 @@ pub(crate) use ipc_drm::DrmConn;
 pub(crate) use ipc_drm::connect_drm;
 
 use crate::{
+    client::wan_route,
     common::{is_server, CheckTestNatType},
     privacy_mode,
     privacy_mode::PrivacyModeState,
@@ -694,7 +695,7 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                                 ipc_auth::log_rejected_sync_client(err);
                                                 break;
                                             }
-                                            handle(data, &mut stream).await;
+                                            handle(data, &mut stream, &postfix).await;
                                         } else {
                                             log::warn!(
                                                 "Rejected non-sync data on protected _service IPC channel: postfix={}, data_kind={:?}, peer_uid={:?}",
@@ -708,7 +709,7 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         }
                                         continue;
                                     }
-                                    handle(data, &mut stream).await;
+                                    handle(data, &mut stream, &postfix).await;
                                 }
                                 Ok(None) => {
                                     // `Ok(None)` means a complete frame arrived but did not
@@ -880,7 +881,17 @@ impl Drop for CheckIfRestart {
     }
 }
 
-async fn handle(data: Data, stream: &mut Connection) {
+// SyncConfig can cross account boundaries. A receiver keeps its own approvals,
+// including their absence, even when the sender is an older service.
+pub(crate) fn for_current_profile(mut incoming: Config2) -> Config2 {
+    wan_route::preserve_approvals(
+        &mut incoming.options,
+        &Config::get_option(wan_route::APPROVALS),
+    );
+    incoming
+}
+
+async fn handle(data: Data, stream: &mut Connection, _postfix: &str) {
     match data {
         Data::SystemInfo(_) => {
             let info = format!(
@@ -1054,6 +1065,16 @@ async fn handle(data: Data, stream: &mut Connection) {
                         Config::set_key_confirmed(false);
                         Config::set_id(&value);
                     }
+                } else if name.starts_with("secure-signal-") {
+                    let result = serde_json::from_str::<(wan_route::Consent, String)>(&value)
+                        .map_err(hbb_common::anyhow::Error::from)
+                        .and_then(|(current, command)| current.apply(&name, &command));
+                    let reply = match result {
+                        Ok(()) => Data::Config((name, Some(value))),
+                        Err(error) => Data::SecurityConfigError(error.to_string()),
+                    };
+                    allow_err!(stream.send(&reply).await);
+                    return;
                 } else if name == "temporary-password" {
                     password::update_temporary_password();
                 } else if name == "permanent-password" {
@@ -1114,7 +1135,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                 remove_preserved_keys(&mut v);
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
             }
-            Some(value) => {
+            Some(mut value) => {
+                // An unrelated settings window may still have the pre-revocation snapshot.
+                wan_route::preserve_approvals(&mut value, &Config::get_option(wan_route::APPROVALS));
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
                 if let Some(v) = value.get("privacy-mode-impl-key") {
@@ -1153,6 +1176,7 @@ async fn handle(data: Data, stream: &mut Connection) {
             let (config, config2) = *configs;
             let _chk = CheckIfRestart::new();
             if let Err(error) = crate::trusted_devices::config::update(move || {
+                let config2 = for_current_profile(config2);
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     crate::trusted_devices::config::sync_config(config, config2)
@@ -1192,6 +1216,10 @@ async fn handle(data: Data, stream: &mut Connection) {
             let config2 = Config2::get();
             let mut config2 = config2;
             remove_preserved_keys(&mut config2.options);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if _postfix == crate::POSTFIX_SERVICE {
+                config2.options.remove(wan_route::APPROVALS);
+            }
             allow_err!(
                 stream
                     .send(&Data::SyncConfig(Some((Config::get(), config2).into())))
@@ -1878,6 +1906,17 @@ async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<Stri
 }
 
 pub async fn set_config_async(name: &str, value: String) -> ResultType<()> {
+    if name.starts_with("secure-signal-") {
+        let mut c = connect(1_000, "").await?;
+        c.send_config(name, value.clone()).await?;
+        match c.next_timeout(1_000).await? {
+            Some(Data::Config((key, Some(applied)))) if key == name && applied == value => {
+                return Ok(())
+            }
+            Some(Data::SecurityConfigError(error)) => bail!(error),
+            _ => bail!("The host did not confirm the authenticated server preference"),
+        }
+    }
     set_data_async(&Data::Config((name.to_owned(), Some(value)))).await
 }
 
@@ -2181,6 +2220,7 @@ pub fn set_option(key: &str, value: &str) {
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
     remove_preserved_keys(&mut value);
+    value.retain(|key, _| !key.starts_with("secure-signal-"));
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
     let connection = connect(1000, "").await;
@@ -2201,10 +2241,15 @@ pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
             _ if affected => bail!("The host did not confirm the configuration update"),
             _ => {}
         }
-        cache_ipc_options(value);
-    } else {
-        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS);
+        // A consent ACK may have arrived while this unrelated write was in flight.
+        if !crate::trusted_devices::config::uses_windows_host_profile() {
+            Config::set_options_preserving_keys(value, &[wan_route::APPROVALS]);
+            return Ok(());
+        }
     }
+    let mut preserved = keys::IPC_PRESERVED_KEYS.to_vec();
+    preserved.push(wan_route::APPROVALS);
+    Config::set_options_preserving_keys(value, &preserved);
     Ok(())
 }
 

@@ -39,6 +39,8 @@ use crate::{
 
 type Message = RendezvousMessage;
 
+mod wan_answer;
+
 const FAST_RETRY_TIMEOUT: u64 = 3_000;
 
 fn connection_meta(
@@ -434,6 +436,7 @@ impl RendezvousMediator {
         let mut last_register_resp: Option<Instant> = None;
         let mut last_register_sent: Option<Instant> = None;
         let mut last_dns_check = Instant::now();
+        let mut last_wake = None;
         let mut old_latency = 0;
         let mut ema_latency = 0;
         loop {
@@ -467,8 +470,14 @@ impl RendezvousMediator {
             select! {
                 n = socket.next() => {
                     match n {
-                        Some(Ok((bytes, _))) => {
+                        Some(Ok((bytes, from))) => {
                             if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                                if let Some(rendezvous_message::Union::SecureSignal(wake)) = msg.union {
+                                    if matches!((&from, &addr), (TargetAddr::Ip(a), TargetAddr::Ip(b)) if a == b) {
+                                        rz.wake_answerer(wake, &server, &mut last_wake);
+                                    }
+                                    continue;
+                                }
                                 rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), &server, &mut update_latency).await?;
                             } else {
                                 log::debug!("Non-protobuf message bytes received: {:?}", bytes);
@@ -584,7 +593,12 @@ impl RendezvousMediator {
                     log::info!("keep_alive: {}ms", self.keep_alive);
                 }
             }
-            Some(rendezvous_message::Union::PunchHole(ph)) => {
+            Some(rendezvous_message::Union::PunchHole(mut ph)) => {
+                if crate::client::wan_route::protected(&self.host) {
+                    ph.webrtc_sdp_offer.clear();
+                    ph.socket_addr_v6 = Default::default();
+                    ph.udp_port = 0;
+                }
                 let rz = self.clone();
                 let server = server.clone();
                 tokio::spawn(async move {
@@ -606,6 +620,9 @@ impl RendezvousMediator {
                 });
             }
             Some(rendezvous_message::Union::IceCandidate(ice)) => {
+                if crate::client::wan_route::protected(&self.host) {
+                    return Ok(());
+                }
                 let queued = {
                     let mut txs = WEBRTC_ICE_TXS.lock().await;
                     txs.get_mut(&ice.session_key)
@@ -739,7 +756,7 @@ impl RendezvousMediator {
 
     fn with_lan_route(&self, mut meta: ConnectionMeta, allowed: bool) -> ConnectionMeta {
         if allowed && !crate::is_public(&self.host) && !use_ws() && !Config::is_proxy() {
-            meta.lan_rendezvous = Some(self.host.clone());
+            meta.lan_rendezvous = Some(crate::lan_route::Scope::new(&self.host));
         }
         meta
     }
@@ -826,7 +843,7 @@ impl RendezvousMediator {
             fla.control_permissions.clone().into_option(),
             fla.controlled_context.clone().into_option(),
         );
-        if peer_addr_v6.port() > 0 && !relay {
+        if peer_addr_v6.port() > 0 && !relay && !crate::client::wan_route::protected(&self.host) {
             socket_addr_v6 = start_ipv6(
                 peer_addr_v6,
                 addr,
@@ -1252,6 +1269,7 @@ impl RendezvousMediator {
             );
             return Ok(());
         };
+        let meta = self.with_lan_route(meta, !relay && crate::client::wan_route::allowed(&self.host));
         punch_tcp_until_connected(server, peer_addr, local_addr, meta, slot).await;
         Ok(())
     }

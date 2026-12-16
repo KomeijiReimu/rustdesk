@@ -1,18 +1,31 @@
-# Optional LAN policy service (Debian 12, stock OSS hbbs 1.1.16)
+# Optional LAN policy service (Debian 12)
 
 This companion only answers LAN authorization challenges. It does not register peers,
 receive candidates or change hbbs/hbbr. Keep the existing connection as the fallback.
 
 * Require `/usr/bin/python3 -I` with `cryptography`, `libseccomp.so.2`, Linux pidfds
-  and the stock `rustdesk-hbbs.service` running `/usr/bin/hbbs` without arguments in
+  and `rustdesk-hbbs.service` running `/usr/bin/hbbs` without arguments in
   `/var/lib/rustdesk-server`. Keep the root-owned identity pair there, private mode
   `0600`. No `.env` or mask/port/key/config override is supported.
-* Provisioning checks the contiguous stock startup block in
+* Provisioning checks the contiguous startup block for stock OSS 1.1.16 or the
+  matching Fork hbbs build in
   `/var/log/rustdesk-server/hbbs.log` (root-owned file and directory, neither
   group- nor world-writable) from systemd's microsecond start time through `Start`,
   including the public key and `mask: None`. It never searches subsequent
   peer traffic for replacement evidence. Missing, rotated or inconsistent evidence
   disables issuance. Do not restart hbbs just to recover it.
+* For the Fork, first verify the binary against the intended build digest. The
+  log check is not a binary signature. The companion accepts either the default
+  startup or `SECURE_SIGNAL=Y`, `SIGNAL_BUILDS=1.5.5-8` and `SIGNAL_DEVICES`
+  containing exactly two comma-separated `ID:base64-public-key` pairs. Verify
+  each device's signing public key independently; never copy its private key.
+  A mismatched pin also blocks ordinary ID requests for that device. Do not
+  apply these environment variables to stock hbbs.
+* Keep legacy UDP/IPv6 punching disabled. Legacy WebRTC forwarding is disabled
+  even with `--webrtc=Y`. The new paths require both devices to approve the
+  server and enable a common method. Public STUN requires separate approval
+  when no ICE server is configured. No new inbound port is needed for signaling.
+  The optional LAN grant still uses TCP 21121.
 * Install `policy.py` at `/usr/local/lib/rd-lan-policy/policy.py` and the unit at
   `/etc/systemd/system/rd-lan-policy.service`, root-owned and not writable by others.
   Run `systemctl daemon-reload`, then `systemctl start rd-lan-policy.service`.
@@ -50,7 +63,14 @@ three starts in five minutes, systemd refuses further starts and stops retrying.
 After correcting the cause, run `systemctl reset-failed rd-lan-policy.service`
 and `systemctl start rd-lan-policy.service`.
 
-**Rollback:** `systemctl disable --now rd-lan-policy.service`. Remove only its
+**Rendezvous rollback:** Before a pilot, keep an independent administrative
+session, the original hbbs binary, service definition, identity and a consistent
+database backup. Verify a timed rollback in isolation first. Leave hbbr running.
+If the pilot fails, remove the three pilot variables, restore stock hbbs and
+its original unit, and verify registration, an encrypted ID session and a new
+signed LAN grant. Do not overwrite a live database or regenerate keys.
+
+**Remove only the companion:** `systemctl disable --now rd-lan-policy.service`. Remove only its
 added ingress rule, drop-in, unit and script, then `systemctl daemon-reload`.
 No identity, database, hbbs or hbbr restore/restart is required. Stopping the
 service does not revoke a copied delegation before its signed expiration.

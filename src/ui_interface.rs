@@ -24,7 +24,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::common::SOFTWARE_UPDATE_URL;
+use crate::{client::wan_route, common::SOFTWARE_UPDATE_URL};
 #[cfg(feature = "flutter")]
 use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
@@ -171,6 +171,14 @@ pub fn refresh_options() {
 
 #[inline]
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
+    if key.as_ref().starts_with("secure-signal-") {
+        return match key.as_ref() {
+            wan_route::SCOPE | wan_route::ENROLLED => {
+                selected_consent().option(key.as_ref()).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let map = OPTIONS.lock().unwrap();
@@ -234,7 +242,50 @@ pub fn is_option_fixed(key: &str) -> bool {
 
 #[inline]
 pub fn get_local_option(key: String) -> String {
+    if wan_route::is_method(&key) {
+        if let Some(value) = selected_consent().option(&key) {
+            return value;
+        }
+    }
     crate::get_local_option(&key)
+}
+
+fn selected_consent() -> wan_route::Consent {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return wan_route::Consent::selected(&OPTIONS.lock().unwrap());
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return wan_route::Consent::selected(&Config::get_options());
+}
+
+// The desktop session core reads Config, not the UI's OPTIONS mirror. Only
+// mirror confirmed host state; a GUI hosting IPC already owns the live Config.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn cache_host_approvals(options: &HashMap<String, String>) {
+    if crate::common::is_server_running() {
+        return;
+    }
+    let applied = options.get(wan_route::APPROVALS).map_or("", String::as_str);
+    if Config::get_option(wan_route::APPROVALS) != applied {
+        Config::set_option(wan_route::APPROVALS.into(), applied.into());
+    }
+}
+
+#[cfg(any(feature = "flutter", target_os = "android", target_os = "ios"))]
+pub(crate) fn set_signal_consent(name: &str, value: &str) -> hbb_common::ResultType<()> {
+    let current = selected_consent();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let updated = current.changed(name, value)?;
+        ipc::set_config(name, serde_json::to_string(&(&current, value))?)?;
+        let mut options = OPTIONS.lock().unwrap();
+        if current == wan_route::Consent::selected(&options) {
+            options.insert(wan_route::APPROVALS.into(), updated);
+            cache_host_approvals(&options);
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    current.apply(name, value)?;
+    Ok(())
 }
 
 #[inline]
@@ -255,6 +306,12 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    if key.starts_with("secure-signal-")
+        || (wan_route::is_method(&key) && selected_consent().option(&key).is_some())
+    {
+        log::warn!("Use the authenticated server preference command");
+        return;
+    }
     #[cfg(windows)]
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
@@ -361,6 +418,9 @@ pub fn get_options() -> String {
     };
     let mut m = serde_json::Map::new();
     for (k, v) in options.iter() {
+        if k.starts_with("secure-signal-") {
+            continue;
+        }
         m.insert(k.into(), v.to_owned().into());
     }
     serde_json::to_string(&m).unwrap_or_default()
@@ -426,7 +486,8 @@ pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
 }
 
-pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
+pub fn try_set_options(mut m: HashMap<String, String>) -> hbb_common::ResultType<()> {
+    wan_route::preserve_approvals(&mut m, &selected_consent().prior);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if !crate::trusted_devices::config::changes_authentication(&m) {
@@ -462,6 +523,10 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    if key.starts_with("secure-signal-") {
+        log::warn!("Use the authenticated server preference command");
+        return;
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1431,7 +1496,10 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 UI_STATUS.lock().unwrap().mouse_time = v;
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
-                                *OPTIONS.lock().unwrap() = v;
+                                let mut options = OPTIONS.lock().unwrap();
+                                cache_host_approvals(&v);
+                                *options = v;
+                                drop(options);
                                 *OPTION_SYNCED.lock().unwrap() = true;
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {

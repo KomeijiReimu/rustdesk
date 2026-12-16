@@ -1,4 +1,4 @@
-"""Optional, single-purpose LAN authorization for the stock OSS hbbs 1.1.16 unit."""
+"""LAN authorization for stock OSS hbbs 1.1.16 and the fixed WAN pilot."""
 
 import base64
 from ctypes import CDLL, c_void_p
@@ -29,6 +29,52 @@ PER_IP_PENDING = 8
 MAX_SOURCES = 8192
 WINDOW = 60
 BAN_SECONDS = 600
+SERVICE_ENV = frozenset(b'''
+    PATH HOME USER LOGNAME SHELL LANG LANGUAGE TZ TERM TMPDIR
+    LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES LC_PAPER
+    LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION
+    INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID NOTIFY_SOCKET WATCHDOG_PID WATCHDOG_USEC
+    MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE CREDENTIALS_DIRECTORY RUNTIME_DIRECTORY
+    STATE_DIRECTORY CACHE_DIRECTORY LOGS_DIRECTORY CONFIGURATION_DIRECTORY
+    XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
+'''.split())
+
+
+def check_environment(env, pilot):
+    if not env.endswith(b'\0'):
+        raise ValueError('incomplete hbbs environment')
+    if not pilot:
+        if any(item.partition(b'=')[0].upper().replace(b'-', b'_') in (
+                b'MASK', b'PORT', b'KEY', b'CONFIG', b'BIND',
+                b'SECURE_SIGNAL', b'SIGNAL_BUILDS', b'SIGNAL_DEVICES')
+                for item in env.split(b'\0')):
+            raise ValueError('unexpected hbbs environment')
+        return
+    signal = {}
+    for item in env[:-1].split(b'\0'):
+        name, sep, value = item.partition(b'=')
+        if not sep:
+            raise ValueError('invalid hbbs environment')
+        if name in SERVICE_ENV:
+            continue
+        if name not in (b'SECURE_SIGNAL', b'SIGNAL_BUILDS', b'SIGNAL_DEVICES') or name in signal:
+            raise ValueError('unexpected hbbs environment')
+        signal[name] = value
+    if not signal:
+        return
+    if signal.get(b'SECURE_SIGNAL') != b'Y' or signal.get(b'SIGNAL_BUILDS') != b'1.5.5-8':
+        raise ValueError('unsupported pilot flags')
+    ids, keys = set(), set()
+    for entry in signal.get(b'SIGNAL_DEVICES', b'').split(b','):
+        device, _, encoded = entry.partition(b':')
+        key = base64.b64decode(encoded, validate=True)
+        if (not re.fullmatch(rb'[A-Za-z0-9_.-]{1,253}', device) or len(key) != 32
+                or base64.b64encode(key) != encoded or device in ids or key in keys):
+            raise ValueError('invalid pilot device')
+        ids.add(device)
+        keys.add(key)
+    if len(ids) != 2:
+        raise ValueError('unexpected pilot device count')
 
 
 def start_ticks(pid):
@@ -51,10 +97,6 @@ def checked_hbbs():
             or (proc / 'cmdline').read_bytes() != b'/usr/bin/hbbs\0'):
         raise ValueError('unexpected hbbs launch')
     env = (proc / 'environ').read_bytes()
-    if not env.endswith(b'\0') or any(
-            item.partition(b'=')[0].upper() in (b'MASK', b'PORT', b'KEY', b'CONFIG')
-            for item in env.split(b'\0')):
-        raise ValueError('unexpected hbbs environment')
     try:
         (DATA / '.env').lstat()
     except FileNotFoundError:
@@ -63,7 +105,7 @@ def checked_hbbs():
         raise ValueError('unexpected .env')
 
     started = datetime.strptime(fields['ExecMainStartTimestamp'], '%a %Y-%m-%d %H:%M:%S.%f UTC')
-    return pid, ticks, started.replace(tzinfo=timezone.utc)
+    return pid, ticks, started.replace(tzinfo=timezone.utc), env
 
 
 def check_startup(started, public):
@@ -89,6 +131,22 @@ def check_startup(started, public):
         rb'rendezvous_server\.rs:161\] ALWAYS_USE_RELAY=[YN]',
         rb'rendezvous_server\.rs:193\] Start',
     )
+    pilot = (
+        rb'common\.rs:366\] Private key comes from id_ed25519',
+        rb'rendezvous_server\.rs:1718\] Key: ' + re.escape(public),
+        rb'peer\.rs:91\] DB_URL=\./db_v2\.sqlite3',
+        rb'rendezvous_server\.rs:183\] serial=0',
+        rb'common\.rs:105\] rendezvous-servers=\[\]',
+        rb'rendezvous_server\.rs:230\] mask: None',
+        rb'rendezvous_server\.rs:231\] local-ip: ""',
+        rb'common\.rs:105\] relay-servers=\[\]',
+        rb'rendezvous_server\.rs:238\] Listening on tcp/udp \[::\]:21116',
+        rb'rendezvous_server\.rs:239\] Listening on tcp \[::\]:21115, extra port for NAT test',
+        rb'rendezvous_server\.rs:243\] Listening on websocket \[::\]:21118',
+        rb'rendezvous_server\.rs:248\] ALWAYS_USE_RELAY=N',
+        rb'rendezvous_server\.rs:1824\] SECURE_TCP=Y',
+        rb'rendezvous_server\.rs:288\] Start',
+    )
     previous = started
     index = 0
     with LOG.open('rb') as log:
@@ -99,20 +157,22 @@ def check_startup(started, public):
             logged = datetime.strptime(record[1].decode('ascii'), '%Y-%m-%d %H:%M:%S.%f %z')
             if not index and logged < started:
                 continue
+            if not index and re.fullmatch(rb'INFO \[src/' + pilot[0], record[2]):
+                expected = pilot
             if (logged < previous or (logged - started).total_seconds() >= 2
                     or not re.fullmatch(rb'INFO \[src/' + expected[index], record[2])):
                 break
             previous = logged
             index += 1
             if index == len(expected):
-                return
+                return expected is pilot
     raise ValueError('unverified hbbs startup')
 
 
 def issue():
     if CDLL(None).prctl(4, 0, 0, 0, 0):  # PR_SET_DUMPABLE
         raise RuntimeError('cannot protect issuer')
-    pid, ticks, started = checked_hbbs()
+    pid, ticks, started, env = checked_hbbs()
     private = DATA / 'id_ed25519'
     public = DATA / 'id_ed25519.pub'
     for path in (private, public):
@@ -122,7 +182,8 @@ def issue():
             raise ValueError('unsafe identity')
     encoded = public.read_bytes().strip()
     pub = base64.b64decode(encoded, validate=True)
-    check_startup(started, encoded)
+    pilot = check_startup(started, encoded)
+    check_environment(env, pilot)
     raw = base64.b64decode(private.read_bytes().strip(), validate=True)
     root = Ed25519PrivateKey.from_private_bytes(raw[:32])
     if (len(raw) != 64 or raw[32:] != pub

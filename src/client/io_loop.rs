@@ -231,7 +231,7 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok(((mut peer, direct, pk, mut kcp, stream_type), (feedback, rendezvous_server))) => {
                 self.handler
                     .connection_round_state
                     .lock()
@@ -284,6 +284,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     #[cfg(feature = "flutter")]
                     let allow_lan = allow_lan
                         || self.handler.recovery.as_ref().is_some_and(|r| r.allow_lan());
+                    // A public connection can win even on a shared LAN with different
+                    // egress addresses. The authenticated bearer stays live until COMMIT.
+                    let allow_lan = allow_lan && if client::wan_route::protected(&rendezvous_server) {
+                        client::wan_route::allowed(&rendezvous_server)
+                    } else {
+                        !direct && LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) != "N"
+                    };
                     let mut lc = self.handler.lc.write().unwrap();
                     self.lan_attempt = crate::lan_route::Controller::new(
                         &peer,
@@ -291,10 +298,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         // A path can pass the proof and fail during video. Reconnect
                         // on the original transports without changing relay settings.
                         allow_lan
-                            && !direct
-                            && pk.is_some()
-                            && !lc.force_relay
-                            && lc.other_server.is_none(),
+                             && pk.is_some()
+                             && !lc.force_relay
+                             && lc.other_server.is_none(),
+                        &rendezvous_server,
                     );
                     lc.lan_challenge = self
                         .lan_attempt
@@ -365,7 +372,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        let keep = self.handle_msg_from_peer(bytes, &mut peer).await;
+                                        if kcp.is_some() && peer.is_webrtc() {
+                                            kcp.take();
+                                        }
+                                        if !keep {
                                             break
                                         }
                                     }
@@ -1922,6 +1933,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             Ok(false) => {}
                             Err(e) => {
+                                // A failed LAN write may already have advanced the KCP stream's nonce.
+                                self.sent_close_reason = true;
                                 if e.is::<hbb_common::protobuf::Error>()
                                     || e.downcast_ref::<std::io::Error>()
                                         .is_some_and(Self::is_peer_protocol_error)

@@ -877,5 +877,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Network latency is high. You can reconnect from Connection method.", ""),
         ("Recent delay: {} ms", ""),
         ("Reconnecting can end privacy mode or lock the remote screen.", ""),
+        ("Authenticated direct connections", ""),
+        ("secure-signal-enable-tip", ""),
+        ("secure-signal-disable-tip", ""),
+        ("secure-signal-public-stun-tip", ""),
     ].iter().cloned().collect();
 }

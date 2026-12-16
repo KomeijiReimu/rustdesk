@@ -1,4 +1,4 @@
-//! Upgrade a verified relay once, after authorization and before the first PeerInfo.
+//! Upgrade a verified connection once, after authorization and before the first PeerInfo.
 //! Only the host decides. Until READY the controller may abandon its new socket;
 //! after READY it must receive a decision or reconnect, never guess the route.
 mod network;
@@ -6,6 +6,7 @@ mod policy;
 
 pub(crate) use network::{route, transport_rtt_ms};
 
+use crate::client::wan_route;
 use base::{
     config::keys,
     message_proto::{lan_route::Stage, message, LanRoute, LoginRequest, Message},
@@ -13,7 +14,7 @@ use base::{
 use hbb_common::{
     anyhow::{anyhow, ensure},
     bytes::Bytes,
-    config::{self, Config, LocalConfig},
+    config::{self, Config},
     log,
     protobuf::Message as _,
     rand,
@@ -31,7 +32,9 @@ const PROBE: Duration = Duration::from_millis(1800);
 const DECISION: Duration = Duration::from_secs(5);
 
 fn eligible(peer: &Stream) -> bool {
-    matches!(peer, Stream::Tcp(_)) && peer.is_secured() && policy::permitted()
+    (matches!(peer, Stream::Tcp(_)) || matches!(peer, Stream::WebRTC(s) if s.is_dedicated()))
+        && peer.is_secured()
+        && policy::permitted()
 }
 
 fn stage(stage: Stage) -> LanRoute {
@@ -54,7 +57,7 @@ async fn receive(peer: &mut Stream) -> ResultType<Message> {
     let bytes = peer
         .next()
         .await
-        .ok_or_else(|| anyhow!("Relay closed during LAN negotiation"))??;
+        .ok_or_else(|| anyhow!("Connection closed during LAN negotiation"))??;
     Ok(Message::parse_from_bytes(&bytes)?)
 }
 
@@ -100,7 +103,7 @@ impl Candidate {
         } else {
             (remote, local)
         };
-        // TCP authenticated both endpoints and carried both fresh nonces. Prove
+        // The authenticated connection carried both fresh nonces. Prove
         // receipt in each direction on the corresponding DTLS channel itself.
         let binding = Sha256::new()
             .chain_update(b"RustDesk/LAN/channel/v1\0")
@@ -125,27 +128,46 @@ impl Candidate {
         self.channel.set_send_timeout(send_timeout);
         *peer = Stream::WebRTC(self.channel.clone());
         self.committed = true;
-        log::info!("Authenticated LAN/WebRTC committed; relay released");
+        log::info!("Authenticated LAN/WebRTC committed; previous transport released");
+    }
+}
+
+// A pending login can outlive its approval. Removing the server from the
+// approvals list must not turn that login into a legacy LAN attempt.
+#[derive(Clone)]
+pub struct Scope {
+    pub(crate) server: String,
+    enrolled: bool,
+}
+
+impl Scope {
+    pub(crate) fn new(server: &str) -> Self {
+        Self {
+            server: server.into(),
+            enrolled: wan_route::protected(server),
+        }
+    }
+
+    fn allowed(&self) -> bool {
+        (!self.enrolled && !wan_route::protected(&self.server)) || wan_route::allowed(&self.server)
     }
 }
 
 pub(crate) struct Controller {
     root: sign::PublicKey,
     nonce: Bytes,
+    scope: Scope,
 }
 
 impl Controller {
-    pub fn new(peer: &Stream, key: &str, allowed: bool) -> Option<Self> {
-        if !allowed
-            || !eligible(peer)
-            || key == config::RS_PUB_KEY
-            || LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) == "N"
-        {
+    pub fn new(peer: &Stream, key: &str, allowed: bool, server: &str) -> Option<Self> {
+        if !allowed || !eligible(peer) || key == config::RS_PUB_KEY {
             return None;
         }
         Some(Self {
             root: crate::get_rs_pk(key)?,
             nonce: rand::random::<[u8; 32]>().to_vec().into(),
+            scope: Scope::new(server),
         })
     }
 
@@ -156,6 +178,7 @@ impl Controller {
     pub async fn answer(self, peer: &mut Stream, offer: LanRoute) -> ResultType<bool> {
         let deadline = Instant::now() + PROBE;
         if !eligible(peer)
+            || !self.scope.allowed()
             || offer.stage.enum_value() != Ok(Stage::OFFER)
             || offer.endpoint.is_empty()
             || policy::verify(&self.root, &self.nonce, &offer.host_challenge, &offer.grant).is_err()
@@ -169,6 +192,10 @@ impl Controller {
             send(peer, stage(Stage::ABORT)).await?;
             return Ok(false);
         };
+        if !self.scope.allowed() || !policy::permitted() {
+            send(peer, stage(Stage::ABORT)).await?;
+            return Ok(false);
+        }
         send(
             peer,
             LanRoute {
@@ -185,6 +212,7 @@ impl Controller {
             .await,
             Ok(Ok(()))
         ) || !policy::permitted()
+            || !self.scope.allowed()
         {
             send(peer, stage(Stage::ABORT)).await?;
             return Ok(false);
@@ -193,7 +221,11 @@ impl Controller {
         let decision = timeout(DECISION, receive(peer)).await??;
         match decision.union {
             Some(message::Union::LanRoute(msg)) if msg.stage.enum_value() == Ok(Stage::COMMIT) => {
+                let needs_ack = network::tcp_socket(peer).is_none();
                 lan.commit(peer, config::CONNECT_TIMEOUT);
+                if needs_ack {
+                    send(peer, stage(Stage::COMMIT)).await?;
+                }
                 Ok(true)
             }
             Some(message::Union::LanRoute(msg)) if msg.stage.enum_value() == Ok(Stage::ABORT) => {
@@ -213,7 +245,7 @@ async fn read_stage(
     deferred: &mut Option<Message>,
 ) -> ResultType<Option<LanRoute>> {
     loop {
-        // Framed TCP keeps any partial message in its read buffer on timeout.
+        // Both transports retain partial messages on a read timeout.
         let Ok(result) = timeout_at(deadline, receive(peer)).await else {
             return Ok(None);
         };
@@ -238,7 +270,7 @@ async fn read_stage(
 #[cfg(not(target_os = "ios"))]
 pub(crate) async fn upgrade(
     peer: &mut Stream,
-    server: &str,
+    scope: &Scope,
     login: &LoginRequest,
     last_delay: &mut Option<Instant>,
     deferred: &mut Option<Message>,
@@ -247,6 +279,7 @@ pub(crate) async fn upgrade(
     let client = &login.lan_challenge;
     if client.len() != 32
         || !eligible(peer)
+        || !scope.allowed()
         || Config::get_option(keys::OPTION_WHITELIST)
             .split(',')
             .any(|entry| !entry.trim().is_empty())
@@ -259,17 +292,20 @@ pub(crate) async fn upgrade(
     let nonce = rand::random::<[u8; 32]>();
     let Ok(Ok(grant)) = timeout(
         Duration::from_millis(700),
-        policy::request(server, &root, client, &nonce),
+        policy::request(&scope.server, &root, client, &nonce),
     )
     .await
     else {
-        log::trace!("LAN policy unavailable or denied; keeping relay");
+        log::trace!("LAN policy unavailable or denied; keeping current route");
         return Ok(true);
     };
     let deadline = Instant::now() + PROBE;
     let Ok(Ok((mut lan, endpoint))) = timeout_at(deadline, Candidate::open("")).await else {
         return Ok(true);
     };
+    if !scope.allowed() || !policy::permitted() {
+        return Ok(true);
+    }
     send(
         peer,
         LanRoute {
@@ -290,8 +326,19 @@ pub(crate) async fn upgrade(
                 .await?
                 .is_some()
             && policy::permitted()
+            && scope.allowed()
         {
             send(peer, stage(Stage::COMMIT)).await?;
+            if network::tcp_socket(peer).is_none() {
+                // Dropping the old WebRTC or KCP transport can discard its queued COMMIT.
+                // Keep it alive until the peer acknowledges on the proven channel.
+                let bytes = timeout(DECISION, lan.channel.next())
+                    .await?
+                    .ok_or_else(|| anyhow!("LAN closed before COMMIT acknowledgement"))??;
+                let mut expected = Message::new();
+                expected.set_lan_route(stage(Stage::COMMIT));
+                ensure!(Message::parse_from_bytes(&bytes)? == expected, "Missing LAN COMMIT acknowledgement");
+            }
             lan.commit(peer, send_timeout);
             *last_delay = None;
             return Ok(true);
@@ -303,7 +350,7 @@ pub(crate) async fn upgrade(
     {
         return Ok(false);
     }
-    log::trace!("LAN probe declined or unreachable; keeping relay");
+    log::trace!("LAN probe declined or unreachable; keeping current route");
     send(peer, stage(Stage::ABORT)).await?;
     Ok(true)
 }

@@ -146,15 +146,19 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             isWeb;
     _enableTrustedDevices = mainGetBoolOptionSync(kOptionEnableTrustedDevices);
     _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
-    _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
-    _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
-    _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+    _refreshDirectConnections();
     _allowAskForNoteAtEndOfConnection =
         mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
     _preventSleepWhileConnected =
         mainGetLocalBoolOptionSync(kOptionKeepAwakeDuringOutgoingSessions);
     _showTerminalExtraKeys =
         mainGetLocalBoolOptionSync(kOptionEnableShowTerminalExtraKeys);
+  }
+
+  void _refreshDirectConnections() {
+    _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
+    _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
+    _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
   }
 
   @override
@@ -773,6 +777,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 onPressed: (context) {
                   showServerSettings(gFFI.dialogManager, (callback) async {
                     _isUsingPublicServer = await bind.mainIsUsingPublicServer();
+                    _refreshDirectConnections();
                     setState(callback);
                   });
                 }),
@@ -850,6 +855,17 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       setState(() {
                         _enableTcpPunch = newValue;
                       });
+                    },
+            ),
+          if (!incomingOnly && secureSignalScope.isNotEmpty)
+            SettingsTile.switchTile(
+              title: Text(translate('Authenticated direct connections')),
+              initialValue: isSecureSignalEnrolled(),
+              onToggle: isOptionFixed(kOptionSecureSignalEnrolled)
+                  ? null
+                  : (enabled) async {
+                      await setSecureSignalEnrollment(enabled);
+                      if (mounted) setState(_refreshDirectConnections);
                     },
             ),
           if (!incomingOnly)

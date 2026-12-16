@@ -1,7 +1,7 @@
 use hbb_common::{tokio::net::TcpStream, Stream};
 use std::net::Ipv4Addr;
 
-fn tcp_socket(stream: &Stream) -> Option<&TcpStream> {
+pub(super) fn tcp_socket(stream: &Stream) -> Option<&TcpStream> {
     let Stream::Tcp(tcp) = stream else {
         return None;
     };
