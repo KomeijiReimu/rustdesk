@@ -71,6 +71,8 @@ pub struct Session<T: InvokeUiSession> {
     pub server_clipboard_enabled: Arc<RwLock<bool>>,
     pub last_change_display: Arc<Mutex<ChangeDisplayRecord>>,
     pub connection_round_state: Arc<Mutex<ConnectionRoundState>>,
+    #[cfg(feature = "flutter")]
+    pub(crate) recovery: Option<Arc<crate::client::recovery::Controller>>,
     pub printer_names: Arc<RwLock<HashMap<i32, String>>>,
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
@@ -733,6 +735,17 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn input_os_password(&self, pass: String, activate: bool) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            let sender = self.sender.read().unwrap().clone();
+            if sender.is_some() && recovery.allow_os_login(activate && pass.is_empty()) {
+                let mut login = self.clone();
+                login.sender = Arc::new(RwLock::new(sender));
+                login.recovery = None;
+                input_os_password(pass, activate, login);
+            }
+            return;
+        }
         input_os_password(pass, activate, self.clone());
     }
 
@@ -1358,6 +1371,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn reconnect(&self, force_relay: bool) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            recovery.reconnect(force_relay);
+            return;
+        }
         // 1. If current session is connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
@@ -1474,6 +1492,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            recovery.close();
+            return;
+        }
         self.send(Data::Close);
     }
 
@@ -1676,6 +1699,10 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn send_selected_session_id(&self, sid: String) {
         if let Ok(sid) = sid.parse::<u32>() {
+            #[cfg(feature = "flutter")]
+            if let Some(recovery) = &self.recovery {
+                recovery.submitted();
+            }
             self.lc.write().unwrap().selected_windows_session_id = Some(sid);
             let mut misc = Misc::new();
             misc.set_selected_sid(sid);
@@ -1700,6 +1727,10 @@ impl<T: InvokeUiSession> Session<T> {
                             }
                         }
                     } else if !self.is_terminal() {
+                        #[cfg(feature = "flutter")]
+                        if let Some(recovery) = &self.recovery {
+                            recovery.image();
+                        }
                         self.msgbox(
                             "success",
                             "Successful",
@@ -1842,12 +1873,39 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn send(&self, data: Data) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            // Pin the destination but release its lock before publishing UI events.
+            let sender = self.sender.read().unwrap().clone();
+            let Some(sender) = sender else { return };
+            match &data {
+                Data::Login(_) | Data::ContinueInsecureConnection => recovery.submitted(),
+                Data::Message(msg) => match &msg.union {
+                    Some(message::Union::Auth2fa(_)) => recovery.submitted(),
+                    Some(
+                        message::Union::KeyEvent(_)
+                        | message::Union::MouseEvent(_)
+                        | message::Union::PointerDeviceEvent(_),
+                    ) if !recovery.ready() => return,
+                    _ => {}
+                },
+                _ => {}
+            }
+            let _ = sender.send(data);
+            return;
+        }
         if let Some(sender) = self.sender.read().unwrap().as_ref() {
             sender.send(data).ok();
         }
     }
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            recovery.prompt(msgtype);
+            self.ui_handler.msgbox(msgtype, title, text, link, false);
+            return;
+        }
         let direct = self.lc.read().unwrap().direct;
         let received = self.lc.read().unwrap().received;
         let retry_for_relay = direct == Some(true) && !received;
@@ -1856,10 +1914,18 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn handle_login_error(&self, err: &str) -> bool {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            recovery.login_error(err);
+        }
         handle_login_error(self.lc.clone(), err, self)
     }
 
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.recovery {
+            recovery.auth();
+        }
         self.ui_handler.set_multiple_windows_session(sessions);
     }
 
@@ -1886,6 +1952,10 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 } else {
                     "No displays"
                 };
+                #[cfg(feature = "flutter")]
+                if let Some(recovery) = &self.recovery {
+                    recovery.legacy();
+                }
                 self.msgbox("error", "Error", msg, "");
                 return;
             }
@@ -1893,7 +1963,15 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 self.try_change_init_resolution(pi.current_display);
                 let p = self.lc.read().unwrap().should_auto_login();
                 if !p.is_empty() {
-                    crate::client::auto_login(p, &pi, self.clone());
+                    #[allow(unused_mut)]
+                    let mut login = self.clone();
+                    #[cfg(feature = "flutter")]
+                    {
+                        // OS login is part of setup, not UI input. This clone has
+                        // only the round-local sender, never the next round's.
+                        login.recovery = None;
+                    }
+                    crate::client::auto_login(p, &pi, login);
                 }
             }
             let current = &pi.displays[pi.current_display as usize];
@@ -1916,6 +1994,10 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         if self.is_file_transfer() {
             self.close_success();
         } else if !self.is_port_forward() && !self.is_terminal() {
+            #[cfg(feature = "flutter")]
+            if let Some(recovery) = &self.recovery {
+                recovery.image();
+            }
             self.msgbox(
                 "success",
                 "Successful",
@@ -2022,6 +2104,11 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    #[cfg(feature = "flutter")]
+    if let Some(recovery) = &handler.recovery {
+        recovery.run(&handler, round).await;
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

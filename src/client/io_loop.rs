@@ -113,6 +113,8 @@ pub struct Remote<T: InvokeUiSession> {
     trusted_device: crate::trusted_devices::client::Session,
     lan_attempt: Option<crate::lan_route::Controller>,
     diagnostics: crate::session_diagnostics::Controller,
+    #[cfg(feature = "flutter")]
+    pub(super) recovery_reason: Option<&'static str>,
     #[cfg(all(windows, feature = "flutter"))]
     file_drag: file_drag::State,
     #[cfg(feature = "flutter")]
@@ -173,6 +175,8 @@ impl<T: InvokeUiSession> Remote<T> {
             trusted_device: Default::default(),
             lan_attempt: None,
             diagnostics: Default::default(),
+            #[cfg(feature = "flutter")]
+            recovery_reason: None,
             #[cfg(all(windows, feature = "flutter"))]
             file_drag: Default::default(),
             #[cfg(feature = "flutter")]
@@ -276,13 +280,17 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.diagnostics
                     .set_route(crate::lan_route::route(&peer, direct));
                 if conn_type == ConnType::DEFAULT_CONN {
+                    let allow_lan = round == 1;
+                    #[cfg(feature = "flutter")]
+                    let allow_lan = allow_lan
+                        || self.handler.recovery.as_ref().is_some_and(|r| r.allow_lan());
                     let mut lc = self.handler.lc.write().unwrap();
                     self.lan_attempt = crate::lan_route::Controller::new(
                         &peer,
                         key,
                         // A path can pass the proof and fail during video. Reconnect
                         // on the original transports without changing relay settings.
-                        round == 1
+                        allow_lan
                             && !direct
                             && pk.is_some()
                             && !lc.force_relay
@@ -335,13 +343,19 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
 
+                #[cfg(feature = "flutter")]
+                if let Some(recovery) = &self.handler.recovery {
+                    recovery.io_progress();
+                }
                 loop {
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        if Self::is_peer_protocol_error(&err) || !self.recover_transport(Some("network")) {
+                                            self.handler.on_establish_connection_error(err.to_string());
+                                        }
                                         break;
                                     }
                                     Ok(ref bytes) => {
@@ -360,7 +374,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
-                                } else {
+                                } else if !self.recover_transport(Some("network")) {
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
@@ -380,7 +394,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                if !self.recover_transport(Some("timeout")) {
+                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                }
                                 break;
                             }
                             if !self.read_jobs.is_empty() {
@@ -394,6 +410,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            #[cfg(feature = "flutter")]
+                            if let Some(recovery) = &self.handler.recovery {
+                                recovery.io_progress();
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -423,7 +443,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
                                 #[cfg(feature = "flutter")]
-                                self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                                if !self.recover_transport(Some("timeout")) {
+                                    if self.handler.recovery.is_some() && !self.handler.is_restarting_remote_device() {
+                                        self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                    } else {
+                                        self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                                    }
+                                }
                                 // Sciter knows no `restarting-show` and would show a dialog that
                                 // waits for a click, where the timeout this arrives ahead of is
                                 // retryable and reconnects on its own. Keep that message for it.
@@ -459,6 +485,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 ) {
                                     log::warn!("{line}");
                                 }
+                                #[cfg(feature = "flutter")]
+                                if let Some(recovery) = &self.handler.recovery {
+                                    if self.diagnostics.take_route_hint() {
+                                        recovery.suggest_route();
+                                    }
+                                }
                             }
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -482,18 +514,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
-                #[cfg(all(windows, feature = "flutter"))]
-                self.file_drag.finish("Connection closed");
-                #[cfg(feature = "flutter")]
-                self.privacy_screen.finish("Connection closed");
-                log::debug!("Exit io_loop of id={}", self.handler.get_id());
-                // Stop client audio server.
-                if let Some(s) = self.stop_voice_call_sender.take() {
-                    s.send(()).ok();
-                }
+                self.finish_services();
                 if kcp.is_some() {
                     // Attempted rather than skipped even here: if the loss was one-way the peer
                     // does get it, and drops its side instead of waiting out its own timeout.
+                    #[cfg(feature = "flutter")]
+                    let peer_gone = peer_gone || self.handler.recovery.is_some();
                     if peer_gone {
                         peer.set_send_timeout(KCP_CLOSE_REASON_GONE_DEADLINE.as_millis() as u64);
                     }
@@ -505,6 +531,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
+                #[cfg(feature = "flutter")]
+                if self.recover_transport(super::recovery::transport_reason(&err.to_string())) {
+                    self.handle_disconnected(round);
+                    return;
+                }
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
@@ -522,6 +553,63 @@ impl<T: InvokeUiSession> Remote<T> {
                 );
             }
         }
+    }
+
+    fn is_peer_protocol_error(err: &std::io::Error) -> bool {
+        use std::io::ErrorKind;
+        // Decryption and wrapped WebSocket errors arrive as Other.
+        // An abrupt WebSocket disconnect is still a network loss.
+        let text = err.to_string();
+        matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput)
+            || text == "decryption error"
+            || text == "Attack attempt detected"
+            || text.starts_with("Space limit exceeded:")
+            || text.starts_with("UTF-8 encoding error:")
+            || text.starts_with("TLS error:")
+            || (text.starts_with("WebSocket protocol error:")
+                && text != "WebSocket protocol error: Connection reset without closing handshake")
+    }
+
+    fn recover_transport(&mut self, _reason: Option<&'static str>) -> bool {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.handler.recovery {
+            if _reason.is_some() && !self.handler.is_restarting_remote_device() && recovery.can_retry()
+            {
+                self.recovery_reason = _reason;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(all(windows, feature = "flutter"))]
+    fn file_drag_send_failed(&mut self) {
+        // The drag handlers return false only when sending a protocol message fails.
+        if !self.recover_transport(Some("network")) {
+            self.handler
+                .on_establish_connection_error("Connection closed".to_owned());
+        }
+    }
+
+    fn finish_services(&mut self) {
+        #[cfg(all(windows, feature = "flutter"))]
+        self.file_drag.finish("Connection closed");
+        #[cfg(feature = "flutter")]
+        self.privacy_screen.finish("Connection closed");
+        log::debug!("Exit io_loop of id={}", self.handler.get_id());
+        if let Some(s) = self.stop_voice_call_sender.take() {
+            s.send(()).ok();
+        }
+    }
+
+    #[cfg(feature = "flutter")]
+    pub(super) async fn end_recovery_round(&mut self, round: u32, finished: bool) {
+        self.handler.sender.write().unwrap().take();
+        if !finished {
+            self.finish_services();
+            self.handle_disconnected(round);
+        }
+        let _ = self.sync_jobs_status_to_local().await;
     }
 
     fn handle_disconnected(&self, round: u32) {
@@ -881,7 +969,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             #[cfg(all(windows, feature = "flutter"))]
-            Data::WindowsFileDrag(event) => return self.file_drag_event(event, peer).await,
+            Data::WindowsFileDrag(event) => {
+                if !self.file_drag_event(event, peer).await {
+                    self.file_drag_send_failed();
+                    return false;
+                }
+            }
             #[cfg(feature = "flutter")]
             Data::PrivacyScreenImage(data, result) => {
                 if self.privacy_screen.start(data, result) {
@@ -906,6 +999,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     return true;
                 }
                 match &msg.union {
+                    // An earlier broadcast can still be queued when this round's
+                    // permission denials and PeerInfo are processed first.
+                    #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+                    Some(message::Union::Clipboard(_) | message::Union::MultiClipboards(_))
+                        if self.handler.recovery.is_some()
+                            && !self.handler.is_text_clipboard_required() =>
+                    {
+                        return true;
+                    }
                     Some(message::Union::Cliprdr(_)) if !self.is_connected => {
                         log::debug!("Discarding outgoing file clipboard message before login");
                         return true;
@@ -918,6 +1020,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(message::Union::Cliprdr(clip))
                         if matches!(clip.union.as_ref(), Some(cliprdr::Union::FormatList(_))) =>
                     {
+                        #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
+                        if self.handler.recovery.is_some()
+                            && !self.handler.is_file_clipboard_required()
+                        {
+                            return true;
+                        }
                         self.initial_clipboard_pending = false;
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
@@ -926,6 +1034,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes)
                                 && !self.cancel_file_drag(peer, "Control disabled").await
                             {
+                                self.file_drag_send_failed();
                                 return false;
                             }
                             if option.custom_fps > 0 {
@@ -1557,6 +1666,12 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.is_connected {
             return false;
         }
+        // An empty desktop round does not own the peer's file-transfer history.
+        #[cfg(feature = "flutter")]
+        if self.handler.recovery.is_some() && self.read_jobs.is_empty() && self.write_jobs.is_empty()
+        {
+            return false;
+        }
         let mut config: PeerConfig = self.handler.load_config();
         let mut transfer_metas = TransferSerde::default();
         for job in self.read_jobs.iter() {
@@ -1807,14 +1922,25 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                self.handler.on_establish_connection_error(e.to_string());
+                                if e.is::<hbb_common::protobuf::Error>()
+                                    || e.downcast_ref::<std::io::Error>()
+                                        .is_some_and(Self::is_peer_protocol_error)
+                                    || !self.recover_transport(Some("network"))
+                                {
+                                    self.handler.on_establish_connection_error(e.to_string());
+                                }
                                 return false;
                             }
                         }
                     }
                 }
                 #[cfg(all(windows, feature = "flutter"))]
-                Some(message::Union::FileDrag(drag)) => return self.file_drag_peer(drag, peer).await,
+                Some(message::Union::FileDrag(drag)) => {
+                    if !self.file_drag_peer(drag, peer).await {
+                        self.file_drag_send_failed();
+                        return false;
+                    }
+                }
                 #[cfg(feature = "flutter")]
                 Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen.reply(reply),
                 Some(message::Union::VideoFrame(vf)) => {
@@ -2411,6 +2537,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
                             && !self.cancel_file_drag(peer, "Permission revoked").await
                         {
+                            self.file_drag_send_failed();
                             return false;
                         }
                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
@@ -3080,6 +3207,12 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        #[cfg(feature = "flutter")]
+        let round_sender = self
+            .handler
+            .recovery
+            .as_ref()
+            .map(|_| self.handler.sender.clone());
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -3093,6 +3226,12 @@ impl<T: InvokeUiSession> Remote<T> {
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
+                #[cfg(feature = "flutter")]
+                let active = round_sender.as_ref().map(|sender| sender.read().unwrap());
+                #[cfg(feature = "flutter")]
+                if active.as_ref().is_some_and(|sender| sender.is_none()) {
+                    return;
+                }
                 *frame_count.write().unwrap() += 1;
                 if pixelbuffer {
                     handler.on_rgba(display, data);
@@ -3405,6 +3544,27 @@ mod tests {
             arrives(&mut far).await,
             "a clipboard after the login was held back"
         );
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[tokio::test]
+    async fn queued_broadcast_respects_this_rounds_clipboard_denial() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.handler.recovery = Some(crate::client::recovery::Controller::new(
+            remote.handler.ui_handler.clone(),
+            "peer",
+            false,
+        ));
+        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
+        let queued = clipboard();
+        *remote.handler.server_clipboard_enabled.write().unwrap() = false;
+        remote.is_connected = true;
+        assert!(remote.handle_msg_from_ui(queued, &mut peer).await);
+        assert!(!arrives(&mut far).await);
+        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
+        assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+        assert!(arrives(&mut far).await);
     }
 
     #[tokio::test]

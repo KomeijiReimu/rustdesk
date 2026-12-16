@@ -5,6 +5,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:flutter_hbb/models/connection_recovery.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,6 +27,8 @@ class _Binding extends Fake implements RustdeskImpl {
 }
 
 class _Model extends Fake implements FfiModel {
+  @override
+  final recovery = ConnectionRecovery();
   @override
   final pi = PeerInfo();
   @override
@@ -99,6 +102,12 @@ void main() {
     model.viewOnly = false;
     model.keyboard = false;
     expect(canSetPrivacyScreenImage(ffi), isFalse);
+    model.recovery.phase = 'image';
+    expect(canSetPrivacyScreenImage(ffi), isFalse);
+    expect(canSetPrivacyScreenImage(ffi, restoring: true), isTrue);
+    model.permissions['keyboard'] = false;
+    expect(canSetPrivacyScreenImage(ffi, restoring: true), isFalse);
+    model.permissions.clear();
     model.keyboard = true;
     ffi.closed = true;
     expect(canSetPrivacyScreenImage(ffi), isFalse);

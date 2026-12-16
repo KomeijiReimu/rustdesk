@@ -94,9 +94,29 @@ pub(crate) struct Controller {
     report_gap_ms: Option<u128>,
     incident: bool,
     last_log: Option<Instant>,
+    #[cfg(any(feature = "flutter", test))]
+    route_hint: RouteHint,
+}
+
+#[cfg(any(feature = "flutter", test))]
+#[derive(Default, PartialEq)]
+enum RouteHint {
+    #[default]
+    Watching,
+    Pending,
+    Sent,
 }
 
 impl Controller {
+    #[cfg(any(feature = "flutter", test))]
+    pub fn take_route_hint(&mut self) -> bool {
+        if self.route_hint != RouteHint::Pending {
+            return false;
+        }
+        self.route_hint = RouteHint::Sent;
+        true
+    }
+
     pub fn set_route(&mut self, route: &'static str) {
         *self = Self {
             route,
@@ -194,6 +214,24 @@ impl Controller {
             self.incident = false;
             return None;
         };
+        // A single spike is useful in the log, not a reason to interrupt the user.
+        // Require distinct slow probes and corroborating transport measurements.
+        #[cfg(any(feature = "flutter", test))]
+        if self.route_hint == RouteHint::Watching && signal == "transport" && tick_ms < STALE_MS {
+            if let [Some(new), Some(mid), Some(old)] = self.reports {
+                let reports = [old, mid, new];
+                if (now - old.received).as_millis() < STALE_MS
+                    && new.received - old.received >= Duration::from_millis(1500)
+                    && reports.iter().all(|r| r.delay_ms >= Some(SLOW_MS))
+                    && (controller_rtt_ms >= Some(SLOW_MS)
+                        || reports
+                            .iter()
+                            .all(|r| r.host.is_some_and(|(_, ms)| ms >= SLOW_MS)))
+                {
+                    self.route_hint = RouteHint::Pending;
+                }
+            }
+        }
         if self.incident
             || self
                 .last_log
@@ -239,6 +277,35 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sustained_network_delay_suggests_a_new_route_once() {
+        let now = Instant::now();
+        let mut c = Controller::default();
+        for i in 0..3 {
+            c.test_delay(400, None);
+            c.reports[0].as_mut().unwrap().received = now - Duration::from_secs(2 - i);
+        }
+        for (rtt, backlog, age, expected) in [
+            (10, 0, 0, false),
+            (300, 6, 0, false),
+            (300, 0, 1, false),
+            (300, 0, 0, true),
+            (300, 0, 0, false),
+        ] {
+            let sample = Sample {
+                backlog,
+                ..Default::default()
+            };
+            c.incident(
+                now + Duration::from_secs(age),
+                Some(rtt),
+                1000,
+                std::iter::once(sample),
+            );
+            assert_eq!(c.take_route_hint(), expected);
+        }
+    }
 
     #[test]
     fn host_reports_independent_peaks_once_per_active_interval() {

@@ -105,6 +105,8 @@ mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
+#[cfg(any(feature = "flutter", test))]
+pub(crate) mod recovery;
 pub mod screenshot;
 #[cfg(any(all(windows, feature = "flutter"), test))]
 pub mod windows_file_drag;
@@ -612,6 +614,10 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
+        #[cfg(feature = "flutter")]
+        if interface.get_lch().read().unwrap().temporary_relay {
+            return false;
+        }
         if !crate::get_webrtc_enabled() {
             return false;
         }
@@ -2872,6 +2878,8 @@ pub struct LoginConfigHandler {
     pub policy_relay: bool,
     // The peer-scoped part of it, and the only part that may be written back to the peer.
     pub peer_relay: bool,
+    #[cfg(feature = "flutter")]
+    pub(crate) temporary_relay: bool,
     pub direct: Option<bool>,
     lan_challenge: Bytes,
     pub received: bool,
@@ -2992,10 +3000,15 @@ impl LoginConfigHandler {
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
         // config — persisting the others would make a local setup a permanent peer property.
+        let temporary = cfg!(feature = "flutter") && conn_type == ConnType::DEFAULT_CONN;
+        #[cfg(feature = "flutter")]
+        {
+            self.temporary_relay = temporary && force_relay;
+        }
         self.peer_relay =
             config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
+                || (!temporary && force_relay);
+        self.policy_relay = self.peer_relay || force_relay || Config::is_proxy();
         self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
@@ -4122,6 +4135,15 @@ pub fn start_video_thread<F, T>(
                             if !handler.decoder.valid()
                                 || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
                             {
+                                #[cfg(feature = "flutter")]
+                                let active = session
+                                    .recovery
+                                    .as_ref()
+                                    .map(|_| session.sender.read().unwrap());
+                                #[cfg(feature = "flutter")]
+                                if active.as_ref().is_some_and(|sender| sender.is_none()) {
+                                    break;
+                                }
                                 let mut lc = session.lc.write().unwrap();
                                 let format = handler.decoder.format();
                                 if !lc.mark_unsupported.contains(&format) {

@@ -22,10 +22,12 @@ sealed class EventToUI {
   ) = EventToUI_Event;
   const factory EventToUI.rgba(
     int field0,
+    int field1,
   ) = EventToUI_Rgba;
   const factory EventToUI.texture(
     int field0,
     bool field1,
+    int field2,
   ) = EventToUI_Texture;
   const factory EventToUI.cursor({
     required String id,
@@ -44,17 +46,19 @@ class EventToUI_Event implements EventToUI {
 }
 
 class EventToUI_Rgba implements EventToUI {
-  const EventToUI_Rgba(final int field0) : field = field0;
+  const EventToUI_Rgba(final int field0, this.field1) : field = field0;
   final int field;
+  final int field1;
   int get field0 => field;
 }
 
 class EventToUI_Texture implements EventToUI {
-  const EventToUI_Texture(final int field0, final bool field1)
+  const EventToUI_Texture(final int field0, final bool field1, this.field2)
       : f0 = field0,
         f1 = field1;
   final int f0;
   final bool f1;
+  final int field2;
   int get field0 => f0;
   bool get field1 => f1;
 }
@@ -256,6 +260,13 @@ class RustdeskImpl {
       {required UuidValue sessionId, required bool forceRelay, dynamic hint}) {
     return Future(() => js.context.callMethod('setByName', ['reconnect']));
   }
+
+  // The web client owns its connection lifecycle in JS.
+  Future<void> sessionRecoveryAction(
+      {required UuidValue sessionId,
+      required String action,
+      required int round,
+      dynamic hint}) async {}
 
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
@@ -1578,12 +1589,12 @@ class RustdeskImpl {
   }
 
   int sessionGetRgbaSize(
-      {required UuidValue sessionId, required int display, dynamic hint}) {
+      {required UuidValue sessionId, required int display, required int round, dynamic hint}) {
     return 0;
   }
 
   void sessionNextRgba(
-      {required UuidValue sessionId, required int display, dynamic hint}) {}
+      {required UuidValue sessionId, required int display, required int round, dynamic hint}) {}
 
   void sessionRegisterPixelbufferTexture(
       {required UuidValue sessionId,

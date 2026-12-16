@@ -16,6 +16,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
+import 'package:flutter_hbb/models/connection_recovery.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -106,6 +107,7 @@ class CachedPeerData {
 }
 
 class FfiModel with ChangeNotifier {
+  final recovery = ConnectionRecovery();
   void Function(int, String, String)? onWindowsFileDrag;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -254,9 +256,10 @@ class FfiModel with ChangeNotifier {
     notifyListeners();
   }
 
-  bool get keyboard => _permissions['keyboard'] != false;
+  bool get keyboard => !recovery.obscured && _permissions['keyboard'] != false;
 
   clear() {
+    recovery.reset();
     _pi = PeerInfo();
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -327,6 +330,53 @@ class FfiModel with ChangeNotifier {
     _permissions.clear();
   }
 
+  Future<void> recoveryAction(String action) => bind.sessionRecoveryAction(
+      sessionId: sessionId, action: action, round: recovery.round);
+
+  void _handleRecovery(Map<String, dynamic> evt, String peerId) {
+    final ffi = parent.target;
+    final wasObscured = recovery.obscured;
+    final previousRound = recovery.round;
+    final previousPhase = recovery.phase;
+    if (ffi == null || ffi.closed || !recovery.update(evt)) return;
+    if (recovery.phase == 'image' &&
+        (previousPhase != 'image' || previousRound != recovery.round)) {
+      waitForFirstImage.value = true;
+    }
+    if (recovery.obscured) {
+      if (!wasObscured) {
+        _timer?.cancel();
+        resetRestartReconnectState();
+        waitForImageTimer?.cancel();
+        _cancelPendingMonitorRestore();
+        waitForFirstImage.value = true;
+        ffi.inputModel.suspendForRecovery();
+        cachedPeerData.updatePrivacyMode = {};
+        if (Get.isRegistered<RxString>(tag: PrivacyModeState.tag(peerId))) {
+          PrivacyModeState.find(peerId).value = '';
+        }
+      }
+      // After submitting credentials the login spinner lives above the panel.
+      // A failed transport may never send PeerInfo to dismiss it.
+      if (recovery.active &&
+          (!wasObscured ||
+              (previousPhase == 'auth' && recovery.phase == 'connecting'))) {
+        ffi.dialogManager.dismissAll();
+      }
+      if (!wasObscured || previousRound != recovery.round) {
+        _clearConnectionType();
+        clearPermissions();
+        ffi.qualityMonitorModel.resetForRecovery();
+      }
+    }
+    if (wasObscured && recovery.phase == 'ready' &&
+        Get.isRegistered<RxBool>(tag: KeyboardEnabledState.tag(peerId))) {
+      // A new host connection reports denials, not the default grant.
+      KeyboardEnabledState.find(peerId).value = keyboard;
+    }
+    if (wasObscured != recovery.obscured) notifyListeners();
+  }
+
   handleCachedPeerData(CachedPeerData data, String peerId) async {
     handleMsgBox({
       'type': 'success',
@@ -351,7 +401,14 @@ class FfiModel with ChangeNotifier {
   StreamEventHandler startEventListener(SessionID sessionId, String peerId) {
     return (evt) async {
       var name = evt['name'];
-      if (name == 'msgbox') {
+      if (name == 'recovery') {
+        _handleRecovery(evt, peerId);
+      } else if (name == 'route_hint') {
+        if (recovery.phase == 'ready' && !recovery.forcedRelay &&
+            parent.target?.dialogManager.hasOpenDialogs.value == false) {
+          showToast(translate('Network latency is high. You can reconnect from Connection method.'));
+        }
+      } else if (name == 'msgbox') {
         handleMsgBox(evt, sessionId, peerId);
       } else if (name == 'close_connection') {
         closeConnection(id: peerId);
@@ -377,7 +434,7 @@ class FfiModel with ChangeNotifier {
         handleCursorId(evt);
       } else if (name == 'cursor_position') {
         await parent.target?.cursorModel.updateCursorPosition(evt, peerId);
-      } else if (name == 'clipboard') {
+      } else if (name == 'clipboard' && !recovery.obscured) {
         Clipboard.setData(ClipboardData(text: evt['content']));
       } else if (name == 'permission') {
         updatePermission(evt, peerId);
@@ -420,7 +477,7 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.addConnection(evt);
       } else if (name == 'on_client_remove') {
         parent.target?.serverModel.onClientRemove(evt);
-      } else if (name == 'update_quality_status') {
+      } else if (name == 'update_quality_status' && !recovery.obscured) {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
@@ -933,6 +990,7 @@ class FfiModel with ChangeNotifier {
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
     // device reaches the same type from a path this change does not touch.
     if (isAndroid &&
+        recovery.round == 0 &&
         _androidDocumentPickerActive &&
         (title == 'Connection Error' ||
             (type == 'restarting-show' && title == 'Connecting...'))) {
@@ -981,13 +1039,13 @@ class FfiModel with ChangeNotifier {
           if (parent.target?.closed == true) {
             return;
           }
-          reconnect(dialogManager, sessionId, false);
+          reconnect(dialogManager, sessionId, false, restarting: true);
         });
       }
     } else if (type == 'restarting-show') {
       _restartReconnectDelayTimer?.cancel();
       _restartReconnectDelayTimer = null;
-      reconnect(dialogManager, sessionId, false);
+      reconnect(dialogManager, sessionId, false, restarting: true);
     } else if (type == 'wait-remote-accept-nook') {
       showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
     } else if (type == 'on-uac' || type == 'on-foreground-elevated') {
@@ -1006,7 +1064,7 @@ class FfiModel with ChangeNotifier {
           sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
+      if (!hasRetry && recovery.round == 0) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
@@ -1019,7 +1077,7 @@ class FfiModel with ChangeNotifier {
   }
 
   void beginAndroidDocumentPicker() {
-    if (!isAndroid) return;
+    if (!isAndroid || recovery.round != 0) return;
     _androidDocumentPickerActive = true;
     _androidDocumentPickerInterruptedConnection = false;
   }
@@ -1151,8 +1209,14 @@ class FfiModel with ChangeNotifier {
     _pendingRestoreTimer = null;
   }
 
-  void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
-      bool forceRelay) {
+  void reconnect(
+      OverlayDialogManager dialogManager, SessionID sessionId, bool forceRelay,
+      {bool restarting = false}) {
+    if (!restarting && recovery.round != 0) {
+      _timer?.cancel();
+      unawaited(recoveryAction(forceRelay ? 'relay' : 'retry'));
+      return;
+    }
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1225,7 +1289,7 @@ class FfiModel with ChangeNotifier {
       closeConnection();
     }
 
-    if (waitForFirstImage.isFalse) return;
+    if (waitForFirstImage.isFalse || recovery.active) return;
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
     dialogManager.show(
@@ -1258,7 +1322,10 @@ class FfiModel with ChangeNotifier {
     // There are display changes on the remote side,
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
+    final round = recovery.round;
     Future.delayed(Duration(milliseconds: 3000), () {
+      if (parent.target?.closed == true || recovery.round != round ||
+          recovery.obscured) return;
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     });
   }
@@ -1380,6 +1447,7 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    final round = recovery.round;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1430,6 +1498,7 @@ class FfiModel with ChangeNotifier {
     }
 
     final connType = parent.target?.connType;
+    Future<String?>? pendingTouchMode;
     if (isPeerAndroid) {
       _touchMode = true;
     } else {
@@ -1442,6 +1511,11 @@ class FfiModel with ChangeNotifier {
       final optLocal = bind.mainGetLocalOption(key: kOptionTouchMode);
       if (optLocal != '') {
         _touchMode = optLocal == 'Y';
+      } else if (round != 0) {
+        // Publish display geometry and permissions before the first frame.
+        // The independently delivered image event can win this option read.
+        pendingTouchMode = bind.sessionGetOption(
+            sessionId: sessionId, arg: kOptionTouchMode);
       } else {
         final optSession = await bind.sessionGetOption(
             sessionId: sessionId, arg: kOptionTouchMode);
@@ -1495,7 +1569,7 @@ class FfiModel with ChangeNotifier {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
-        waitForFirstImage.value = true;
+        if (round == 0) waitForFirstImage.value = true;
         isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -1527,6 +1601,11 @@ class FfiModel with ChangeNotifier {
     _pi.isSet.value = true;
     stateGlobal.resetLastResolutionGroupValues(peerId);
 
+    if (pendingTouchMode != null) {
+      final value = await pendingTouchMode;
+      if (round != recovery.round) return;
+      _touchMode = value != '';
+    }
     if (isDesktop || isWebDesktop) {
       // checkDesktopKeyboardMode may change the keyboard mode if the current
       // mode is not supported. Re-sync InputModel.keyboardMode afterwards.
@@ -1855,8 +1934,10 @@ class FfiModel with ChangeNotifier {
       final isOn = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: 'privacy-mode');
       if (isOn) {
+        final round = recovery.round;
         var privacyModeImpl = await bind.sessionGetOption(
             sessionId: sessionId, arg: 'privacy-mode-impl-key');
+        if (round != recovery.round) return;
         // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
         final initDefaultPrivacyMode = 'privacy_mode_impl_mag';
         PrivacyModeState.find(peerId).value =
@@ -2017,13 +2098,16 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba) async {
+  onRgba(int display, Uint8List rgba, {int round = 0}) async {
+    final stream = parent.target?._sessionStream;
     try {
       await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
     }
-    platformFFI.nextRgba(sessionId, display);
+    if (stream == parent.target?._sessionStream) {
+      platformFFI.nextRgba(sessionId, display, round);
+    }
   }
 
   // web only: image already created from a decoded WebCodecs frame
@@ -2034,6 +2118,9 @@ class ImageModel with ChangeNotifier {
 
   decodeAndUpdate(int display, Uint8List rgba) async {
     final pid = parent.target?.id;
+    final stream = parent.target?._sessionStream;
+    final recovery = parent.target?.ffiModel.recovery;
+    final round = recovery?.round;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
     final image = await img.decodeImageFromPixels(
       rgba,
@@ -2043,11 +2130,28 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
-    if (parent.target?.id != pid) {
+    if (parent.target?.id != pid || parent.target?._sessionStream != stream) {
       image?.dispose();
       return;
     }
-    await update(image);
+    // Another display can acknowledge this round while this one is decoding.
+    if (recovery != null &&
+        (recovery.phase == 'image' || recovery.phase == 'ready') &&
+        parent.target?.ffiModel.waitForFirstImage.value == true) {
+      if (image == null) return;
+      bool current() => parent.target?.closed == false &&
+          parent.target?._sessionStream == stream &&
+          recovery.round == round &&
+          (recovery.phase == 'image' || recovery.phase == 'ready');
+      await update(image, isCurrentSession: current);
+      if (image == _image && current()) {
+        await parent.target?.onEvent2UIRgba();
+      }
+    } else if (round == recovery?.round && recovery?.obscured != true) {
+      await update(image);
+    } else {
+      image?.dispose();
+    }
   }
 
   Future<void> update(ui.Image? image,
@@ -3994,12 +4098,26 @@ class QualityMonitorModel with ChangeNotifier {
 
   QualityMonitorModel(this.parent);
   var _show = false;
-  final _data = QualityMonitorData();
+  var _data = QualityMonitorData();
+  final _delayAge = Stopwatch();
+
+  String? get recentDelay => _delayAge.isRunning && _delayAge.elapsed.inSeconds < 3
+      ? _data.delay
+      : null;
+
+  void resetForRecovery() {
+    _delayAge.stop();
+    _data = QualityMonitorData();
+    notifyListeners();
+  }
 
   bool get show => _show;
   QualityMonitorData get data => _data;
 
-  void _onConnectionChanged() => notifyListeners();
+  void _onConnectionChanged() {
+    _delayAge.stop();
+    notifyListeners();
+  }
 
   List<String>? get connectionLabels {
     if (isWeb) return null;
@@ -4069,6 +4187,9 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
         _data.delay = evt['delay'];
+        _delayAge
+          ..reset()
+          ..start();
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -4143,6 +4264,8 @@ class FFI {
   var version = '';
   var connType = ConnType.defaultConn;
   var closed = false;
+  // Mobile reuses both the session ID and the FFI object across connections.
+  Stream<EventToUI>? _sessionStream;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
@@ -4210,6 +4333,7 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
+    ffiModel.recovery.reset();
     ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;
@@ -4352,9 +4476,9 @@ class FFI {
     imageModel.updateUserTextureRender();
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
-    // Preserved for the rgba data.
+    _sessionStream = stream;
     stream.listen((message) {
-      if (closed) return;
+      if (closed || _sessionStream != stream) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
         // Get the cached data and handle the cached data.
@@ -4362,6 +4486,7 @@ class FFI {
           final args = jsonEncode({'id': id, 'close': display == null});
           final cachedData = await DesktopMultiWindow.invokeMethod(
               tabWindowId, kWindowEventGetCachedSessionData, args);
+          if (closed || _sessionStream != stream || ffiModel.recovery.obscured) return;
           if (cachedData == null) {
             // unreachable
             debugPrint('Unreachable, the cached data is empty.');
@@ -4399,23 +4524,31 @@ class FFI {
           }
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;
+          final round = message.field1;
+          if (round != ffiModel.recovery.round) {
+            platformFFI.nextRgba(sessionId, display, round);
+            return;
+          }
           // Fetch the image buffer from rust codes.
-          final sz = platformFFI.getRgbaSize(sessionId, display);
+          final sz = platformFFI.getRgbaSize(sessionId, display, round);
           if (sz == 0) {
-            platformFFI.nextRgba(sessionId, display);
+            platformFFI.nextRgba(sessionId, display, round);
             return;
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            onEvent2UIRgba();
-            await imageModel.onRgba(display, rgba);
+            // In the recovery protocol a received buffer is not proof of a
+            // usable image. The software renderer acknowledges after decode.
+            if (round == 0) onEvent2UIRgba();
+            await imageModel.onRgba(display, rgba, round: round);
           } else {
-            platformFFI.nextRgba(sessionId, display);
+            platformFFI.nextRgba(sessionId, display, round);
           }
         } else if (message is EventToUI_Cursor) {
           await ffiModel.handleCursorData(message.id, message.hotx,
               message.hoty, message.width, message.height, message.colors);
         } else if (message is EventToUI_Texture) {
+          if (message.field2 != ffiModel.recovery.round) return;
           final display = message.field0;
           final gpuTexture = message.field1;
           debugPrint(
@@ -4434,6 +4567,12 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba() async {
+    final recovery = ffiModel.recovery;
+    final round = recovery.round;
+    if (recovery.obscured && recovery.phase != 'image') return;
+    if (recovery.phase == 'image' && ffiModel.waitForFirstImage.value) {
+      unawaited(ffiModel.recoveryAction('frame'));
+    }
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
@@ -4448,11 +4587,12 @@ class FFI {
         await canvasModel.updateViewStyle();
         await canvasModel.updateScrollStyle();
         await canvasModel.initializeEdgeScrollEdgeThickness();
+        if (closed || recovery.round != round) return;
         for (final cb in imageModel.callbacksOnFirstImage) {
           cb(id);
         }
       } finally {
-        _applyPendingMonitorRestore();
+        if (!closed && recovery.round == round) _applyPendingMonitorRestore();
       }
     }
   }
@@ -4489,6 +4629,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    _sessionStream = null;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

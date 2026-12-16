@@ -29,7 +29,7 @@ bool _mode1(String key) =>
 bool supportsPrivacyScreenImage(List<dynamic> impls) => impls.any(
     (impl) => impl is List && impl.isNotEmpty && _mode1(impl.first as String));
 
-bool canSetPrivacyScreenImage(FFI ffi) {
+bool canSetPrivacyScreenImage(FFI ffi, {bool restoring = false}) {
   final model = ffi.ffiModel;
   return !isWeb &&
       !ffi.closed &&
@@ -37,7 +37,11 @@ bool canSetPrivacyScreenImage(FFI ffi) {
       ffi.connType == ConnType.defaultConn &&
       model.pi.features.privacyMode &&
       model.pi.platformAdditions['privacy_screen_image'] == true &&
-      model.keyboard &&
+      // A confirmed restore can precede the first frame, while interactive
+      // input is still blocked. Never override an actual permission denial.
+      (model.keyboard ||
+          (restoring && model.recovery.phase == 'image' &&
+              model.permissions['keyboard'] != false)) &&
       !model.viewOnly &&
       model.permissions['privacy_mode'] != false &&
       model.permissions['file'] != false;
@@ -170,13 +174,16 @@ class _PrivacySession {
   final FFI ffi;
   final String id;
   final PeerInfo peer;
+  final int round;
 
   _PrivacySession(this.ffi, [String? peerId])
       : id = peerId ?? ffi.id,
-        peer = ffi.ffiModel.pi;
+        peer = ffi.ffiModel.pi,
+        round = ffi.ffiModel.recovery.round;
 
   bool get current =>
-      !ffi.closed && ffi.id == id && identical(ffi.ffiModel.pi, peer);
+      !ffi.closed && ffi.id == id && identical(ffi.ffiModel.pi, peer) &&
+      (round == 0 || ffi.ffiModel.recovery.round == round);
 
   Future<void> updateImageHint({bool? saved}) async {
     try {
@@ -195,8 +202,8 @@ class _PrivacySession {
     }
   }
 
-  Future<void> apply(PrivacyScreenImage? image) async {
-    if (!current || !canSetPrivacyScreenImage(ffi)) {
+  Future<void> apply(PrivacyScreenImage? image, {bool restoring = false}) async {
+    if (!current || !canSetPrivacyScreenImage(ffi, restoring: restoring)) {
       throw StateError(_applyError);
     }
     if (!_mode1(PrivacyModeState.find(id).value) ||
@@ -218,14 +225,14 @@ Future<void> preparePrivacyScreenImage(FFI ffi, String peerId) =>
     _PrivacySession(ffi, peerId).updateImageHint();
 
 Future<void> restorePrivacyScreenImage(FFI ffi, String peerId) async {
-  if (ffi.id != peerId || !canSetPrivacyScreenImage(ffi)) return;
+  if (ffi.id != peerId || !canSetPrivacyScreenImage(ffi, restoring: true)) return;
   final session = _PrivacySession(ffi);
   var failure = _openError;
   try {
     final saved = await _readImage(peerId);
     if (saved == null || !session.current) return;
     failure = _applyError;
-    await session.apply(saved);
+    await session.apply(saved, restoring: true);
   } catch (e) {
     if (session.current) showToast(translate(failure));
   }

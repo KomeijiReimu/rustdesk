@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
+import '../../common/widgets/connection_recovery.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
@@ -119,6 +120,7 @@ class _RemotePageState extends State<RemotePage>
   final _uniqueKey = UniqueKey();
 
   var _blockableOverlayState = BlockableOverlayState();
+  late final _recoveryLayer = ConnectionRecoveryLayer(_ffi);
 
   final FocusNode _rawKeyFocusNode = FocusNode(debugLabel: "rawkeyFocusNode");
 
@@ -244,7 +246,7 @@ class _RemotePageState extends State<RemotePage>
     //   _isCustomCursorInited = true;
     // }
 
-    _blockableOverlayState.applyFfi(_ffi);
+    _recoveryLayer.attach(_blockableOverlayState);
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.tabController?.onSelected?.call(widget.id);
@@ -316,10 +318,13 @@ class _RemotePageState extends State<RemotePage>
   // Every Windows requestFocus() must pass this, or a blocking dialog or an
   // inactive tab could hand remote input to this page.
   bool get _windowsCanFocusRemoteInput =>
-      _isSelectedTab && _blockableOverlayState.middleBlocked.isFalse;
+      !_recoveryLayer.desktopInputBlocked &&
+      _isSelectedTab &&
+      _blockableOverlayState.middleBlocked.isFalse;
 
   bool get _isMacOSKeyboardContextActive {
-    return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
+    return !_recoveryLayer.desktopInputBlocked &&
+        stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
   }
 
   void _onMacOSTabStateChanged(DesktopTabState _) {
@@ -544,6 +549,7 @@ class _RemotePageState extends State<RemotePage>
     }
     if (isMacOS) stateGlobal.getInputSource(force: true);
     stateGlobal.isFocused.value = true;
+    if (_recoveryLayer.desktopInputBlocked) return;
 
     // Normal macOS windows wait for PointerEnter or PointerDown. A focused
     // fullscreen Space queues delayed recovery; if this window blurs again, the
@@ -765,7 +771,7 @@ class _RemotePageState extends State<RemotePage>
     bodyWidget() {
       return Stack(
         children: [
-          Container(
+          _recoveryLayer.wrapDesktopCanvas(Container(
               color: kColorCanvas,
               child: RawKeyFocusScope(
                   focusNode: _rawKeyFocusNode,
@@ -780,7 +786,7 @@ class _RemotePageState extends State<RemotePage>
                           _rawKeyFocusNode.unfocus();
                         });
                       }
-                      if (imageFocused) {
+                      if (imageFocused && !_recoveryLayer.desktopInputBlocked) {
                         _ffi.inputModel.enterOrLeave(true);
                       } else {
                         _ffi.inputModel.enterOrLeave(false);
@@ -790,7 +796,7 @@ class _RemotePageState extends State<RemotePage>
                     }
                   },
                   inputModel: _ffi.inputModel,
-                  child: getBodyForDesktop(context))),
+                  child: getBodyForDesktop(context)))),
           Stack(
             children: [
               _ffi.ffiModel.pi.isSet.isTrue &&
@@ -842,10 +848,10 @@ class _RemotePageState extends State<RemotePage>
               const Duration(milliseconds: 3000)) {
             // `dismissAll()` is to ensure that the state is clean.
             // It's ok to call dismissAll() here.
-            _ffi.dialogManager.dismissAll();
+            if (!_ffi.ffiModel.recovery.obscured) _ffi.dialogManager.dismissAll();
             // Recreate the block state to refresh the state.
             _blockableOverlayState = BlockableOverlayState();
-            _blockableOverlayState.applyFfi(_ffi);
+            _recoveryLayer.attach(_blockableOverlayState);
           }
           // Block the whole `bodyWidget()` when dialog shows.
           return BlockableOverlay(
@@ -875,10 +881,12 @@ class _RemotePageState extends State<RemotePage>
           ChangeNotifierProvider.value(value: _ffi.cursorModel),
           ChangeNotifierProvider.value(value: _ffi.canvasModel),
           ChangeNotifierProvider.value(value: _ffi.recordingModel),
-        ], child: buildBody(context)));
+        ], child: _recoveryLayer.wrap(buildBody(context),
+            onClose: () => clientClose(sessionId, _ffi))));
   }
 
   void enterView(PointerEnterEvent evt) {
+    if (_recoveryLayer.desktopInputBlocked) return;
     _ffi.canvasModel.rearmEdgeScroll();
 
     _cursorOverImage.value = true;
@@ -958,6 +966,7 @@ class _RemotePageState extends State<RemotePage>
       onEnter: onEnter,
       onExit: onExit,
       onPointerDown: (event) {
+        if (_recoveryLayer.desktopInputBlocked) return;
         // A double check for blur status on Windows and macOS.
         // Note: If there's an `onPointerDown` event is triggered, `_isWindowBlur` is expected being false.
         // Sometimes the system does not send the necessary focus event to flutter. We should manually

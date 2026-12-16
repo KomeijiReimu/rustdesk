@@ -99,8 +99,8 @@ pub fn stop_global_event_stream(app_type: String) {
 }
 pub enum EventToUI {
     Event(String),
-    Rgba(usize),
-    Texture(usize, bool), // (display, gpu_texture)
+    Rgba(usize, u32), // (display, round)
+    Texture(usize, bool, u32), // (display, gpu_texture, round)
     // A shape's RGBA as bytes: as text it was four times the size and parsed on the UI thread.
     // The id stays text, since the peer's ids can exceed Dart's int.
     Cursor {
@@ -400,6 +400,12 @@ pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
         session.reconnect(force_relay);
     }
     session_on_waiting_for_image_dialog_show(session_id);
+}
+
+pub fn session_recovery_action(session_id: SessionID, action: String, round: u32) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.recovery_action(&action, round);
+    }
 }
 
 pub fn session_toggle_option(session_id: SessionID, value: String) {
@@ -2452,12 +2458,12 @@ pub fn translate(name: String, locale: String) -> SyncReturn<String> {
     SyncReturn(crate::client::translate_locale(name, &locale))
 }
 
-pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> SyncReturn<usize> {
-    SyncReturn(super::flutter::session_get_rgba_size(session_id, display))
+pub fn session_get_rgba_size(session_id: SessionID, display: usize, round: u32) -> SyncReturn<usize> {
+    SyncReturn(super::flutter::session_get_rgba_size(session_id, display, round))
 }
 
-pub fn session_next_rgba(session_id: SessionID, display: usize) -> SyncReturn<()> {
-    SyncReturn(super::flutter::session_next_rgba(session_id, display))
+pub fn session_next_rgba(session_id: SessionID, display: usize, round: u32) -> SyncReturn<()> {
+    SyncReturn(super::flutter::session_next_rgba(session_id, display, round))
 }
 
 pub fn session_register_pixelbuffer_texture(

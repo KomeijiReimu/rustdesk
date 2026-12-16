@@ -126,10 +126,10 @@ class PlatformFFI {
     throw UnimplementedError();
   }
 
-  int getRgbaSize(SessionID sessionId, int display) =>
-      _ffiBind.sessionGetRgbaSize(sessionId: sessionId, display: display);
-  void nextRgba(SessionID sessionId, int display) =>
-      _ffiBind.sessionNextRgba(sessionId: sessionId, display: display);
+  int getRgbaSize(SessionID sessionId, int display, int round) =>
+      _ffiBind.sessionGetRgbaSize(sessionId: sessionId, display: display, round: round);
+  void nextRgba(SessionID sessionId, int display, int round) =>
+      _ffiBind.sessionNextRgba(sessionId: sessionId, display: display, round: round);
   void registerPixelbufferTexture(SessionID sessionId, int display, int ptr) =>
       _ffiBind.sessionRegisterPixelbufferTexture(
           sessionId: sessionId, display: display, ptr: ptr);

@@ -24,7 +24,7 @@ use std::{
     os::raw::{c_char, c_int, c_void},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc, RwLock,
     },
 };
@@ -255,6 +255,7 @@ pub struct FlutterHandler {
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
+    render_round: Arc<AtomicU32>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
 }
@@ -264,6 +265,7 @@ impl Default for FlutterHandler {
         Self {
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
+            render_round: Default::default(),
             peer_info: Default::default(),
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
@@ -278,6 +280,7 @@ struct RgbaData {
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    round: u32,
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -567,6 +570,15 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    pub(crate) fn reset_recovery_renderers(&self, round: u32) {
+        // Old decoders lose their sender before the next round starts. Events
+        // already queued in Flutter still belong to the round that drew them.
+        self.render_round.store(round, Ordering::Release);
+        for handler in self.session_handlers.read().unwrap().values() {
+            handler.on_waiting_for_image_dialog_show();
+        }
+    }
+
     /// Push an event to all the event queues.
     /// An event is stored as json in the event queues.
     ///
@@ -908,7 +920,11 @@ impl InvokeUiSession for FlutterHandler {
         for (_, session) in self.session_handlers.read().unwrap().iter() {
             if session.renderer.on_texture(display, texture) {
                 if let Some(stream) = &session.event_stream {
-                    stream.add(EventToUI::Texture(display, true));
+                    stream.add(EventToUI::Texture(
+                        display,
+                        true,
+                        self.render_round.load(Ordering::Acquire),
+                    ));
                 }
             }
         }
@@ -1225,6 +1241,7 @@ impl InvokeUiSession for FlutterHandler {
 impl FlutterHandler {
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        let round = self.render_round.load(Ordering::Acquire);
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
@@ -1233,11 +1250,13 @@ impl FlutterHandler {
                 return;
             } else {
                 rgba_data.valid = true;
+                rgba_data.round = round;
             }
             // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
         } else {
             let mut rgba_data = RgbaData::default();
+            rgba_data.round = round;
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
             rgba_data.valid = true;
             rgba_write_lock.insert(display, rgba_data);
@@ -1258,7 +1277,7 @@ impl FlutterHandler {
                 }
             }
             if let Some(stream) = &h.event_stream {
-                stream.add(EventToUI::Rgba(display));
+                stream.add(EventToUI::Rgba(display, round));
                 is_sent = true;
             }
         }
@@ -1288,7 +1307,11 @@ impl FlutterHandler {
             if use_texture_render || session.displays.len() > 1 {
                 if session.renderer.on_rgba(display, rgba) {
                     if let Some(stream) = &session.event_stream {
-                        stream.add(EventToUI::Texture(display, false));
+                        stream.add(EventToUI::Texture(
+                            display,
+                            false,
+                            self.render_round.load(Ordering::Acquire),
+                        ));
                     }
                 }
             }
@@ -1371,7 +1394,7 @@ pub fn session_add(
         None
     };
 
-    let session: Session<FlutterHandler> = Session {
+    let mut session: Session<FlutterHandler> = Session {
         password: preset_password,
         server_keyboard_enabled: Arc::new(RwLock::new(true)),
         server_file_transfer_enabled: Arc::new(RwLock::new(true)),
@@ -1397,6 +1420,15 @@ pub fn session_add(
         login_method,
     );
 
+    #[cfg(feature = "flutter")]
+    if conn_type == ConnType::DEFAULT_CONN {
+        let lc = session.lc.read().unwrap();
+        session.recovery = Some(crate::client::recovery::Controller::new(
+            session.ui_handler.clone(),
+            lc.get_id(),
+            lc.temporary_relay,
+        ));
+    }
     let session = Arc::new(session.clone());
     sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
 
@@ -1437,6 +1469,18 @@ pub fn session_start_(
     }
 
     if let Some(session) = sessions::get_session_by_session_id(session_id) {
+        #[cfg(feature = "flutter")]
+        if session.recovery.is_some() {
+            let mut thread = session.thread.lock().unwrap();
+            if thread.is_some() {
+                session.recovery_action("sync", 0);
+            } else {
+                let round = session.connection_round_state.lock().unwrap().new_round();
+                let handler = (*session).clone();
+                *thread = Some(std::thread::spawn(move || io_loop(handler, round)));
+            }
+            return Ok(());
+        }
         let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
         if !is_connected && is_first_ui_session {
             log::info!(
@@ -1740,13 +1784,14 @@ fn char_to_session_id(c: *const char) -> ResultType<SessionID> {
     SessionID::from_str(str).map_err(|e| anyhow!("{:?}", e))
 }
 
-pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> usize {
+pub fn session_get_rgba_size(session_id: SessionID, display: usize, round: u32) -> usize {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         return session
             .display_rgbas
             .read()
             .unwrap()
             .get(&display)
+            .filter(|rgba| rgba.valid && rgba.round == round)
             .map_or(0, |rgba| rgba.data.len());
     }
     0
@@ -1763,9 +1808,13 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
     std::ptr::null()
 }
 
-pub fn session_next_rgba(session_id: SessionID, display: usize) {
+pub fn session_next_rgba(session_id: SessionID, display: usize, round: u32) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        return s.ui_handler.next_rgba(display);
+        if let Some(rgba) = s.display_rgbas.write().unwrap().get_mut(&display) {
+            if rgba.round == round {
+                rgba.valid = false;
+            }
+        }
     }
 }
 

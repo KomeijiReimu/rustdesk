@@ -749,6 +749,9 @@ class InputModel {
   }
 
   KeyEventResult handleRawKeyEvent(RawKeyEvent e) {
+    if (parent.target?.ffiModel.recovery.obscured == true) {
+      return KeyEventResult.ignored;
+    }
     if (_localFlutterShortcuts.tryDispatchRaw(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -845,6 +848,9 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    if (parent.target?.ffiModel.recovery.obscured == true) {
+      return KeyEventResult.ignored;
+    }
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -1454,7 +1460,20 @@ class InputModel {
     await _sendMouseUnchecked(type, button);
   }
 
+  void suspendForRecovery() {
+    // The old connection owns these presses. Do not synthesize releases on
+    // its replacement, even if the pointer never left the window.
+    toReleaseKeys.reset();
+    toReleaseRawKeys.reset();
+    _localFlutterShortcuts.clear();
+    _sideButtonDownModels.removeWhere((_, owner) => owner == this);
+    _lastButtons = _pressedMouseButtons = 0;
+    setRelativeMouseMode(false);
+    enterOrLeave(false);
+  }
+
   void enterOrLeave(bool enter) {
+    if (enter && parent.target?.ffiModel.recovery.obscured == true) return;
     toReleaseKeys.release(handleKeyEvent);
     toReleaseRawKeys.release(handleRawKeyEvent);
     _pointerMovedAfterEnter = false;

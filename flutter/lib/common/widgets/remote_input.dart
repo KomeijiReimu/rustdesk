@@ -372,6 +372,8 @@ class _RawTouchGestureDetectorRegionState
     if (_androidDirectTouch) {
       final cursor = ffi.cursorModel;
       final input = inputModel;
+      final recovery = ffiModel.recovery;
+      if (recovery.obscured) return;
       final position = d.localPosition;
       bool pressed = false;
       // Queue the down before teardown can send its paired up, even if permission changes.
@@ -379,7 +381,17 @@ class _RawTouchGestureDetectorRegionState
           sessionId: input.sessionId,
           msg: json.encode(input
               .modify({'type': type, 'buttons': MouseButtons.left.value})));
+      void cancelOnDisconnect() {
+        // The disconnected host releases its own buttons. An up here could
+        // instead release a press on the replacement connection.
+        if (!recovery.obscured) return;
+        pressed = false;
+        onOneFingerPanCancel();
+      }
+
+      recovery.addListener(cancelOnDisconnect);
       final finish = _finishAndroidDirectTouch = () {
+        recovery.removeListener(cancelOnDisconnect);
         cursor.androidDirectTouchDrag = false;
         if (pressed) button('up');
       };
