@@ -1089,7 +1089,43 @@ pub fn event_to_key_events(
             }
         }
     }
+    #[cfg(windows)]
+    if peer == OS_LOWER_WINDOWS
+        && matches!(keyboard_mode, KeyboardMode::Map | KeyboardMode::Translate)
+        // VK_HOME can be keypad 7. Only non-extended keypad digits and decimal switch roles.
+        && matches!(event.position_code, 0x47..=0x49 | 0x4B..=0x4D | 0x4F..=0x53)
+    {
+        let (left, right) = {
+            let keys = MODIFIERS_STATE.lock().unwrap();
+            (keys[&Key::ShiftLeft], keys[&Key::ShiftRight])
+        };
+        let num_lock = _lock_modes.map_or_else(
+            || get_key_state(enigo::Key::NumLock),
+            |m| m & (1 << 2) != 0,
+        );
+        windows_shift_keypad(&mut key_events, num_lock, left, right);
+    }
     key_events
+}
+
+#[cfg(any(windows, test))]
+fn windows_shift_keypad(events: &mut Vec<KeyEvent>, num_lock: bool, left: bool, right: bool) {
+    let [key] = events.as_mut_slice() else { return };
+    if !num_lock || !(left || right) || !matches!(key.union, Some(key_event::Union::Chr(_))) {
+        return;
+    }
+    // Native NumLock inversion can leave right Shift stuck. Send navigation with
+    // NumLock off and consume just one Shift; two Shifts request selection.
+    key.modifiers.retain(|m| *m != ControlKey::NumLock.into());
+    if !key.down || (left && right) {
+        return;
+    }
+    let mut shift = KeyEvent::new();
+    shift.mode = key.mode;
+    shift.set_chr(if left { 0x2A } else { 0x36 });
+    events.insert(0, shift.clone());
+    shift.down = true;
+    events.push(shift);
 }
 
 pub fn send_key_event(key_event: &KeyEvent) {
@@ -1794,6 +1830,39 @@ impl UnicodePacket {
 #[cfg(test)]
 mod tests {
     use super::UnicodePacket;
+
+    #[test]
+    fn windows_keypad_home_preserves_scan_and_num_lock() {
+        use super::{windows_shift_keypad, ControlKey, KeyEvent, KeyboardMode};
+
+        let packet = |scan, down| {
+            let mut key = KeyEvent::new();
+            key.mode = KeyboardMode::Map.into();
+            key.down = down;
+            key.set_chr(scan);
+            key
+        };
+        let encode = |key: &KeyEvent, (left, right), num_lock| {
+            let mut events = vec![key.clone()];
+            windows_shift_keypad(&mut events, num_lock, left, right);
+            events
+        };
+        let home = packet(0x47, true);
+        let mut digit = home.clone();
+        digit.modifiers.push(ControlKey::NumLock.into());
+        let (left, right, both) = ((true, false), (false, true), (true, true));
+        for (key, held, shift) in [(&home, left, 0x2A), (&digit, right, 0x36)] {
+            assert_eq!(
+                encode(key, held, true),
+                [packet(shift, false), home.clone(), packet(shift, true)]
+            );
+        }
+        assert_eq!(encode(&digit, both, true), [home.clone()]);
+        assert_eq!(encode(&home, right, false), [home]);
+        assert_eq!(encode(&digit, (false, false), true), [digit.clone()]);
+        digit.down = false;
+        assert_eq!(encode(&digit, right, true), [packet(0x47, false)]);
+    }
 
     #[test]
     fn unicode_packets_preserve_bmp_and_surrogate_pairs() {
