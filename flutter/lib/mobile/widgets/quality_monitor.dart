@@ -89,8 +89,10 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
       return CustomAlertDialog(
         title: Text(translate('Quality monitor')),
         contentBoxConstraints: const BoxConstraints(maxWidth: 380),
-        content:
-            _Editor(draft, ffi.qualityMonitorModel.data, ffi.ffiModel.direct),
+        content: ListenableBuilder(
+          listenable: ffi.qualityMonitorModel,
+          builder: (context, _) => _Editor(draft, ffi.qualityMonitorModel),
+        ),
         actions: [
           TextButton(
             onPressed: () => update(() => draft = _Options()),
@@ -120,8 +122,8 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
         listenable: model,
         builder: (context, _) {
           if (!model.show) return const SizedBox.shrink();
-          final fields =
-              _fields(model.data, _options.mode, ffi.ffiModel.direct);
+          final fields = _fields(model.data, _options.mode);
+          final connection = model.connectionLabels ?? const <String>[];
           final scaler = MediaQuery.textScalerOf(context);
           return _MonitorLayout(
             ffi: ffi,
@@ -133,8 +135,8 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
                 if (fields.length > 2) fields.sublist(0, 2)
               ])
                 (
-                  rows: _Label.rows(values, scaler),
-                  column: _Label(values.join('\n'), scaler)
+                  rows: _Label.rows(values, connection, scaler),
+                  column: _Label([...values, ...connection].join('\n'), scaler)
                 ),
             ],
           );
@@ -144,7 +146,7 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
   }
 }
 
-List<String> _fields(QualityMonitorData data, _Mode mode, bool? direct) {
+List<String> _fields(QualityMonitorData data, _Mode mode) {
   final idle = (data.fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
   final delay = data.delay == null
       ? '-'
@@ -159,8 +161,6 @@ List<String> _fields(QualityMonitorData data, _Mode mode, bool? direct) {
       '${translate('Target Bitrate')} ${data.targetBitrate ?? '-'} kb',
       data.codecFormat ?? '-',
       data.chroma ?? '-',
-      if (direct != null)
-        translate(direct ? 'Direct Connection' : 'Relay Connection'),
     ],
   ];
 }
@@ -189,12 +189,12 @@ class _Label {
     painter.dispose();
   }
 
-  _Label.rows(List<String> fields, TextScaler scaler)
+  _Label.rows(List<String> fields, List<String> connection, TextScaler scaler)
       : this(
             [
               fields.take(3).join(' · '),
-              if (fields.length > 3) fields.skip(3).take(3).join(' · '),
-              if (fields.length > 6) fields.last,
+              if (fields.length > 3) fields.skip(3).join(' · '),
+              if (connection.isNotEmpty) connection.join(' · '),
             ].join('\n'),
             scaler);
 
@@ -294,11 +294,7 @@ class _MonitorLayout extends StatelessWidget {
   }
 
   Widget _place(Rect area, Rect? video, Offset? position) {
-    if (position != null) {
-      final rows = labels.first.rows;
-      return rows.build(rows.place(area, position), options.opacity);
-    }
-    if (video != null && video.overlaps(area)) {
+    if (position == null && video != null && video.overlaps(area)) {
       final visible = video.intersect(area);
       final horizontal = [
         Rect.fromLTRB(area.left, area.top, area.right, visible.top),
@@ -322,16 +318,17 @@ class _MonitorLayout extends StatelessWidget {
         }
       }
     }
-    final compact = labels.last.rows;
-    return compact.build(compact.place(area, _topRight), options.opacity);
+    final (:rows, :column) = position == null ? labels.last : labels.first;
+    final label = !rows.fits(area) && column.fits(area) ? column : rows;
+    return label.build(
+        label.place(area, position ?? _topRight), options.opacity);
   }
 }
 
 class _Editor extends StatefulWidget {
-  const _Editor(this.options, this.data, this.direct);
+  const _Editor(this.options, this.model);
   final _Options options;
-  final QualityMonitorData data;
-  final bool? direct;
+  final QualityMonitorModel model;
 
   @override
   State<_Editor> createState() => _EditorState();
@@ -345,7 +342,9 @@ class _EditorState extends State<_Editor> {
     final position = options.positions[orientation];
     void move(Offset? point) =>
         setState(() => options.positions[orientation] = point);
-    final label = _Label.rows(_fields(widget.data, options.mode, widget.direct),
+    final label = _Label.rows(
+        _fields(widget.model.data, options.mode),
+        widget.model.connectionLabels ?? const [],
         MediaQuery.textScalerOf(context));
     final theme = Theme.of(context);
     return Column(

@@ -574,6 +574,8 @@ var qualityMonitorData = [];
 
 class QualityMonitor: Reactor.Component
 {
+    this var route = "";
+
     function this() {
         qualityMonitor = this;
         if (handler.get_toggle_option("show-quality-monitor")) {
@@ -583,6 +585,7 @@ class QualityMonitor: Reactor.Component
 
     function render() {
         return <div >
+            {this.route ? <div>{this.route}</div> : ""}
             <div>
                 Speed: {qualityMonitorData[0]}
             </div>

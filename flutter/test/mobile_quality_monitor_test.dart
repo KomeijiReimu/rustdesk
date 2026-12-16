@@ -68,9 +68,13 @@ class _Peer extends Fake implements FfiModel {
   final pi = PeerInfo()..displays.add(_Display());
   @override
   bool direct = true;
+  @override
+  final cachedPeerData = CachedPeerData()..streamType = 'TCP';
 }
 
-class _Quality extends Fake with ChangeNotifier implements QualityMonitorModel {
+class _Quality extends QualityMonitorModel {
+  _Quality(super.parent);
+
   void refresh() => notifyListeners();
 
   @override
@@ -87,7 +91,7 @@ class _Quality extends Fake with ChangeNotifier implements QualityMonitorModel {
 
 class _Session extends Fake implements FFI {
   @override
-  final _Quality qualityMonitorModel = _Quality();
+  late final _Quality qualityMonitorModel = _Quality(WeakReference(this));
   @override
   final _Peer ffiModel = _Peer();
   @override
@@ -102,7 +106,7 @@ class _Session extends Fake implements FFI {
 
 void main() {
   late _Session session;
-  const compact = '60 FPS · 18 ms';
+  const compact = '60 FPS · 18 ms\nDirect Connection · TCP';
   final badge = find.descendant(
       of: find.byType(MobileQualityMonitor),
       matching: find.byType(DecoratedBox));
@@ -167,7 +171,7 @@ void main() {
       ..y = -120;
     session.imageModel.frame(400, 800);
     await tester.pump();
-    expect(find.text('60 FPS\n18 ms'), findsOneWidget);
+    expect(find.text('60 FPS\n18 ms\nDirect Connection\nTCP'), findsOneWidget);
     expect(tester.getRect(badge).right, lessThanOrEqualTo(16 + 400));
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 64));
 
@@ -184,6 +188,19 @@ void main() {
     session.imageModel.frame(400, 300);
     await tester.pump();
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 104));
+  });
+
+  testWidgets('compact route stacks on a narrow screen without hiding UDP',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(240, 640);
+    addTearDown(tester.view.reset);
+    session.ffiModel.cachedPeerData.streamType = 'LAN/WebRTC';
+    await mount(tester);
+    expect(find.text('60 FPS\n18 ms\nDirect Connection\nLAN/WebRTC (UDP)'),
+        findsOneWidget);
+    expect(tester.getRect(badge).left, greaterThanOrEqualTo(0));
+    expect(tester.getRect(badge).right, lessThanOrEqualTo(240));
   });
 
   testWidgets(
@@ -222,11 +239,12 @@ void main() {
     await tap(button);
     expect(find.text('Background opacity: 35%'), findsOneWidget);
     await tap(find.text('Standard'));
-    expect(find.text('$compact · 42kB/s'), findsOneWidget);
+    expect(find.text('60 FPS · 18 ms · 42kB/s\nDirect Connection · TCP'),
+        findsOneWidget);
     await tap(find.text('Detailed'));
     await tap(find.byTooltip('Bottom left'));
     await tester.drag(
-        find.textContaining('Direct Connection'), const Offset(42, -54));
+        find.textContaining('Target Bitrate'), const Offset(42, -54));
     await tester.pumpAndSettle();
     await tester.drag(find.byType(Slider), const Offset(-500, 0));
     await tester.pumpAndSettle();
@@ -242,10 +260,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(compact), findsOneWidget);
     session.ffiModel.direct = false;
+    session.ffiModel.cachedPeerData.streamType = 'Relay';
     session.qualityMonitorModel.refresh();
     session.imageModel.frame(880, 300);
     await tester.pump();
-    expect(find.textContaining('Relay Connection'), findsOneWidget);
+    expect(find.textContaining('Relay Connection · TCP'), findsOneWidget);
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
 
     // A short landscape screen has a scrollable settings dialog. A vertical
@@ -276,7 +295,7 @@ void main() {
     await tap(find.text('Restore default'));
     await tap(find.text('Apply'));
     await mount(tester);
-    expect(find.text(compact), findsOneWidget);
+    expect(find.text('60 FPS · 18 ms\nRelay Connection · TCP'), findsOneWidget);
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
   });
 }

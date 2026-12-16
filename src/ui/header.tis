@@ -714,6 +714,12 @@ handler.setConnectionType = function(secured, direct, stream_type) {
        direct_connection: direct, 
        stream_type: stream_type,
     });
+    if (stream_type == "Relay") stream_type = "TCP";
+    else if (stream_type == "UDP") stream_type = "UDP/KCP";
+    else if (stream_type == "IPv6") stream_type = "UDP/KCP (IPv6)";
+    else if (stream_type == "LAN/WebRTC") stream_type = "LAN/WebRTC (UDP)";
+    var route = translate(direct ? "Direct Connection" : "Relay Connection");
+    qualityMonitor.update({route: stream_type ? route + " · " + stream_type : route});
 }
 
 handler.updateRecordStatus = function(status) {

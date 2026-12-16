@@ -66,7 +66,7 @@ class CachedPeerData {
   Map<String, bool> permissions = {};
 
   bool secure = false;
-  bool direct = false;
+  bool? direct;
   String streamType = '';
 
   CachedPeerData();
@@ -117,7 +117,6 @@ class FfiModel with ChangeNotifier {
   var _inputBlocked = false;
   final _permissions = <String, bool>{};
   bool? _secure;
-  bool? _direct;
   bool _touchMode = false;
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
@@ -154,7 +153,7 @@ class FfiModel with ChangeNotifier {
 
   bool? get secure => _secure;
 
-  bool? get direct => _direct;
+  bool? get direct => cachedPeerData.direct;
 
   PeerInfo get pi => _pi;
 
@@ -261,8 +260,7 @@ class FfiModel with ChangeNotifier {
     _pi = PeerInfo();
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
-    _secure = null;
-    _direct = null;
+    _clearConnectionType();
     _inputBlocked = false;
     _timer?.cancel();
     _timer = null;
@@ -274,13 +272,21 @@ class FfiModel with ChangeNotifier {
     timerScreenshot?.cancel();
   }
 
+  void _clearConnectionType() {
+    if (direct == null) return;
+    _secure = null;
+    cachedPeerData.direct = null;
+    cachedPeerData.streamType = '';
+    parent.target?.qualityMonitorModel._onConnectionChanged();
+  }
+
   setConnectionType(
       String peerId, bool secure, bool direct, String streamType) {
     cachedPeerData.secure = secure;
     cachedPeerData.direct = direct;
     cachedPeerData.streamType = streamType;
     _secure = secure;
-    _direct = direct;
+    parent.target?.qualityMonitorModel._onConnectionChanged();
     try {
       var connectionType = ConnectionTypeState.find(peerId);
       connectionType.setSecure(secure);
@@ -329,7 +335,11 @@ class FfiModel with ChangeNotifier {
       'link': '',
     }, sessionId, peerId);
     updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
-    setConnectionType(peerId, data.secure, data.direct, data.streamType);
+    // A live connection_ready can arrive before the other window's snapshot.
+    final cachedDirect = data.direct;
+    if (direct == null && cachedDirect != null) {
+      setConnectionType(peerId, data.secure, cachedDirect, data.streamType);
+    }
     await handlePeerInfo(data.peerInfo, peerId, true);
     if (data.lastCursorId.isNotEmpty) {
       updateLastCursorId(data.lastCursorId);
@@ -960,6 +970,7 @@ class FfiModel with ChangeNotifier {
       if (_restartReconnectDelayTimer == null) {
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
+        _clearConnectionType();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
@@ -1145,6 +1156,7 @@ class FfiModel with ChangeNotifier {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
+    _clearConnectionType();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
@@ -3987,9 +3999,29 @@ class QualityMonitorModel with ChangeNotifier {
   bool get show => _show;
   QualityMonitorData get data => _data;
 
-  // Only a WebRTC session on the web names its transport here: web has no
-  // session tab to show it on (the desktop tab's tooltip already does), and
-  // WebRTC is the one path that can be direct or TURN.
+  void _onConnectionChanged() => notifyListeners();
+
+  List<String>? get connectionLabels {
+    if (isWeb) return null;
+    final model = parent.target?.ffiModel;
+    if (model == null) return null;
+    final direct = model.direct;
+    if (direct == null) return null;
+    // Native UDP and IPv6 punches use KCP. Only the dedicated LAN WebRTC
+    // path restricts ICE to UDP; ordinary WebRTC reports no such guarantee.
+    final transport = switch (model.cachedPeerData.streamType) {
+      'Relay' => 'TCP',
+      'UDP' => 'UDP/KCP',
+      'IPv6' => 'UDP/KCP (IPv6)',
+      'LAN/WebRTC' => 'LAN/WebRTC (UDP)',
+      final type => type,
+    };
+    return [
+      translate(direct ? 'Direct Connection' : 'Relay Connection'),
+      if (transport.isNotEmpty) transport,
+    ];
+  }
+
   String? get webrtcTransport {
     if (!isWeb) return null;
     final ffiModel = parent.target?.ffiModel;
