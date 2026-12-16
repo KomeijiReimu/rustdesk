@@ -1,0 +1,5 @@
+{
+  "product": "27498f9868bbe59b9ce46c1533969a1ebadda0b3",
+  "name": "wan-stock-windows-x64",
+  "workflow": ".github/workflows/qa-wan-stock.yml"
+}
