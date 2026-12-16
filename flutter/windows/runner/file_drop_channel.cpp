@@ -83,7 +83,7 @@ class RemoteFileDrop final : public flutter::Plugin, public FileDropEvents {
   }
 
   ~RemoteFileDrop() override {
-    channel_.SetMethodCallHandler(nullptr);
+    // The registrar destroys this plugin after the messenger has lost its engine.
     Detach();
   }
 
