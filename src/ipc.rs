@@ -2172,6 +2172,12 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
 }
 
 fn cache_ipc_options(options: HashMap<String, String>) {
+    // A scoped root CLI reads the active user's server, not its own profile.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if USE_USER_MAIN_IPC.with(Cell::get) {
+        Config::set_options_preserving_keys(options, &[wan_route::APPROVALS]);
+        return;
+    }
     if crate::trusted_devices::config::uses_windows_host_profile() {
         Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
     } else {
