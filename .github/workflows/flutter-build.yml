@@ -976,6 +976,27 @@ jobs:
         shell: bash
         run: |
           pushd flutter
+          flutter build ios --release --no-codesign --config-only
+          # LAN needs SystemConfiguration, but iOS lacks the unused IrDA symbol.
+          # Dead-strip that code while retaining every iOS symbol looked up by Dart.
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          dart = Path('lib/generated_bridge.dart').read_text()
+          lookups = set(re.findall(r"_lookup<[^;]*?>\(\s*'(\w+)'\)", dart))
+          if not lookups or len(lookups) != dart.count('_lookup<'):
+              raise SystemExit('Could not identify all Dart FFI symbols')
+          desktop = {'XFixesCreateRegion', 'XFixesDestroyRegion', 'XFixesSetWindowShapeRegion',
+                     'MacSetPrivacyMode', 'handle_applicationShouldOpenUntitledFile',
+                     'rustdesk_core_main_args', 'rustdesk_is_disable_installation', 'get_rustdesk_app_name'}
+          flags = ' -framework SystemConfiguration -Wl,-dead_strip'
+          flags += ''.join(' -Wl,-u,_' + name for name in sorted(lookups - desktop))
+          config = Path('ios/Pods/Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig')
+          original = config.read_text()
+          [line] = re.findall(r'^OTHER_LDFLAGS = \$\(inherited\).*$', original, re.M)
+          config.write_text(original.replace(line, line + flags))
+          PY
           # flutter build ipa --release --obfuscate --split-debug-info=./split-debug-info --no-codesign
           # for easy debugging
           flutter build ipa --release --no-codesign
