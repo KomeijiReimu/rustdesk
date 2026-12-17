@@ -36,11 +36,10 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout: Duration) -> io::Result<Frame<'a>> {
-        if get_video_raw(&mut self.rgba, &mut self.saved_raw_data).is_some() {
+        let size = (self.width(), self.height());
+        if get_video_raw(&mut self.rgba, &mut self.saved_raw_data, size).is_some() {
             Ok(Frame::PixelBuffer(PixelBuffer::new(
-                &self.rgba,
-                self.width(),
-                self.height(),
+                &self.rgba, size.0, size.1,
             )))
         } else {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -52,19 +51,14 @@ pub struct PixelBuffer<'a> {
     data: &'a [u8],
     width: usize,
     height: usize,
-    stride: Vec<usize>,
 }
 
 impl<'a> PixelBuffer<'a> {
     pub fn new(data: &'a [u8], width: usize, height: usize) -> Self {
-        let stride0 = data.len() / height;
-        let mut stride = Vec::new();
-        stride.push(stride0);
         PixelBuffer {
             data,
             width,
             height,
-            stride,
         }
     }
 }
@@ -83,7 +77,7 @@ impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     }
 
     fn stride(&self) -> Vec<usize> {
-        self.stride.clone()
+        vec![self.width * 4]
     }
 
     fn pixfmt(&self) -> Pixfmt {

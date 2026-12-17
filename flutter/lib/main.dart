@@ -302,6 +302,8 @@ void runConnectionManagerScreen() async {
 }
 
 bool _isCmReadyToShow = false;
+bool get _canRefreshCmWindow =>
+    _isCmReadyToShow && !gFFI.serverModel.isCmClosing;
 
 showCmWindow({bool isStartup = false}) async {
   if (isStartup) {
@@ -318,14 +320,14 @@ showCmWindow({bool isStartup = false}) async {
     await windowManager.setSizeAlignment(
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
+  } else if (_canRefreshCmWindow) {
     if (await windowManager.getOpacity() != 1) {
       await windowManager.setOpacity(1);
       await windowManager.focus();
       await windowManager.minimize(); //needed
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-      windowOnTop(null);
+      if (_canRefreshCmWindow) windowOnTop(null);
     }
   }
 }
@@ -340,9 +342,11 @@ hideCmWindow({bool isStartup = false}) async {
     await windowManager.minimize();
     await windowManager.hide();
     _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
+  } else if (_canRefreshCmWindow) {
     if (await windowManager.getOpacity() != 0) {
       await windowManager.setOpacity(0);
+      // The Linux CM can start closing while the opacity calls are pending.
+      if (!_canRefreshCmWindow) return;
       bind.mainHideDock();
       await windowManager.minimize();
       await windowManager.hide();

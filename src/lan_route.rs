@@ -265,8 +265,15 @@ async fn read_stage(
     }
 }
 
-// False means the peer explicitly closed, not a failed probe. The host must
-// revoke the reconnect session before sending any LoginResponse in that case.
+#[cfg(not(target_os = "ios"))]
+pub(crate) enum Upgrade {
+    Existing,
+    Committed,
+    Closed,
+}
+
+// A declined probe can keep an existing WebRTC connection. Only COMMIT
+// enables the LAN receipt window; stream type alone cannot distinguish it.
 #[cfg(not(target_os = "ios"))]
 pub(crate) async fn upgrade(
     peer: &mut Stream,
@@ -275,7 +282,7 @@ pub(crate) async fn upgrade(
     last_delay: &mut Option<Instant>,
     deferred: &mut Option<Message>,
     send_timeout: u64,
-) -> ResultType<bool> {
+) -> ResultType<Upgrade> {
     let client = &login.lan_challenge;
     if client.len() != 32
         || !eligible(peer)
@@ -284,10 +291,10 @@ pub(crate) async fn upgrade(
             .split(',')
             .any(|entry| !entry.trim().is_empty())
     {
-        return Ok(true);
+        return Ok(Upgrade::Existing);
     }
     let Some(root) = policy::root().await else {
-        return Ok(true);
+        return Ok(Upgrade::Existing);
     };
     let nonce = rand::random::<[u8; 32]>();
     let Ok(Ok(grant)) = timeout(
@@ -297,14 +304,14 @@ pub(crate) async fn upgrade(
     .await
     else {
         log::trace!("LAN policy unavailable or denied; keeping current route");
-        return Ok(true);
+        return Ok(Upgrade::Existing);
     };
     let deadline = Instant::now() + PROBE;
     let Ok(Ok((mut lan, endpoint))) = timeout_at(deadline, Candidate::open("")).await else {
-        return Ok(true);
+        return Ok(Upgrade::Existing);
     };
     if !scope.allowed() || !policy::permitted() {
-        return Ok(true);
+        return Ok(Upgrade::Existing);
     }
     send(
         peer,
@@ -341,16 +348,16 @@ pub(crate) async fn upgrade(
             }
             lan.commit(peer, send_timeout);
             *last_delay = None;
-            return Ok(true);
+            return Ok(Upgrade::Committed);
         }
     }
     if deferred
         .as_ref()
         .is_some_and(|m| m.misc().has_close_reason())
     {
-        return Ok(false);
+        return Ok(Upgrade::Closed);
     }
     log::trace!("LAN probe declined or unreachable; keeping current route");
     send(peer, stage(Stage::ABORT)).await?;
-    Ok(true)
+    Ok(Upgrade::Existing)
 }

@@ -17,8 +17,11 @@ class WindowsFileDrop {
   final Point? Function(Offset) mapPoint;
   final void Function(int, String, int, int, List<String>) send;
   final void Function(String) showError;
+  final bool Function()? sessionDropEnabled;
+  final ValueChanged<List<String>>? sendSessionDrop;
 
   int _gesture = 0, _pointId = 0, _offer = 0;
+  bool _sessionOnly = false;
   final _remoteRejected = ValueNotifier(false);
   List<String> _paths = const [];
   final _committed = <int>{};
@@ -27,7 +30,13 @@ class WindowsFileDrop {
       {required this.enabled,
       required this.mapPoint,
       required this.send,
-      required this.showError});
+      required this.showError,
+      this.sessionDropEnabled,
+      this.sendSessionDrop})
+      : assert(sessionDropEnabled == null || sendSessionDrop != null);
+
+  bool get _stillEnabled =>
+      _sessionOnly ? sessionDropEnabled?.call() == true : enabled();
 
   void attach() {
     if (_surfaces.isEmpty) {
@@ -49,7 +58,7 @@ class WindowsFileDrop {
   }
 
   void checkEnabled() {
-    if (_owner == this && !enabled()) {
+    if (_owner == this && !_stillEnabled) {
       _effect(false);
       _end();
     }
@@ -124,8 +133,10 @@ class WindowsFileDrop {
     if (call.method == 'enter') {
       _owner?._end();
       for (final surface in _surfaces) {
-        if (surface.enabled()) {
+        final sessionOnly = surface.sessionDropEnabled?.call() == true;
+        if (sessionOnly || surface.enabled()) {
           _owner = surface;
+          surface._sessionOnly = sessionOnly;
           surface._gesture = gesture;
           surface._paths = (a[4] as List).cast<String>();
           break;
@@ -134,13 +145,19 @@ class WindowsFileDrop {
     }
     final owner = _owner;
     if (owner == null || owner._gesture != gesture) return false;
-    if (call.method == 'leave' || !owner.enabled()) {
+    if (call.method == 'leave' || !owner._stillEnabled) {
       owner._end();
       return false;
     }
     final point = owner._hit(a[2], a[3]);
     if (call.method == 'commit') {
-      if (point != null && owner._offer != 0 && owner._pointId == pointId) {
+      if (owner._sessionOnly) {
+        if (point != null && pointId > 0 && owner._pointId == pointId) {
+          owner.sendSessionDrop!(owner._paths);
+        }
+      } else if (point != null &&
+          owner._offer != 0 &&
+          owner._pointId == pointId) {
         owner.send(
             owner._offer, 'commit', point.x.toInt(), point.y.toInt(), const []);
         owner._committed.add(owner._offer);
@@ -151,6 +168,12 @@ class WindowsFileDrop {
     }
     if (!const ['enter', 'over', 'probe'].contains(call.method)) return false;
     if (pointId <= owner._pointId) return false;
+    // A session transfer has no Explorer hover protocol. Keep the paths local
+    // until OLE commits the same successful release probe on the same tab.
+    if (owner._sessionOnly) {
+      owner._pointId = call.method == 'probe' && point != null ? pointId : 0;
+      return point != null;
+    }
     owner._pointId = pointId;
     if (point == null) {
       owner._cancelOffer();

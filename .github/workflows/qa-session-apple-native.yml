@@ -1,0 +1,176 @@
+name: Apple native session QA
+
+'on':
+  push:
+    branches: [qa/session-fixes-1559-apple-native01]
+
+permissions:
+  contents: read
+
+jobs:
+  apple-native:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/session-fixes-1559-apple-native01' && !github.event.deleted
+    name: QA ${{ matrix.target }}
+    runs-on: macos-26
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            sdk: macosx
+            triplet: arm64-osx
+            rust: '1.81.0'
+          - target: aarch64-apple-ios
+            sdk: iphoneos
+            triplet: arm64-ios
+            rust: '1.75.0'
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+      VCPKG_BINARY_SOURCES: clear
+      SDK: ${{ matrix.sdk }}
+      TRIPLET: ${{ matrix.triplet }}
+    steps:
+      - name: Require hosted Apple Silicon
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify the flattened candidate tree and supplied inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          common=903efcea31b1568cb81c4cd5531f2d70a3e453f0
+          test "$(git rev-parse HEAD:libs/hbb_common)" = "$common"
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$common"
+          additions=(
+            .github/workflows/qa-session-apple-native.yml
+            src/bridge_generated.rs
+            src/bridge_generated.io.rs
+          )
+          for file in "${additions[@]}"; do test -s "$file" && test ! -L "$file" || exit 1; done
+          tree=$(
+            set -e
+            export GIT_INDEX_FILE="$RUNNER_TEMP/candidate.index"
+            git read-tree HEAD
+            git update-index --force-remove -- "${additions[@]}"
+            git write-tree
+          )
+          test "$tree" = ce0fc0995cfa96112541f58e12cfc9a99484ebb9
+          echo "QA: $GITHUB_SHA; candidate: e456e36164936d431244944536e7d83babfac6f7; tree: $tree; common: $common"
+          shasum -a 256 "${additions[@]}" libs/base/protos/message.proto
+          shasum -a 256 -c <<'SHA256'
+          85ca848736f460a818daeea572a3c9f11c72bba06252c36776c3a6d3ac6fe7f0  Cargo.lock
+          7cc8954805c2d98afea0f46285b6b21c6fd3b19e8b7780bf6b70baaade928f7a  flutter/pubspec.lock
+          8d5ff63c3955550ac1581bf6432d4c53359b7941d987d71b5d72f06e009b6ba8  src/bridge_generated.rs
+          b705b2fad47d1b908c92949a83943464a009ff511783d5a931fbd1a27d916c88  src/bridge_generated.io.rs
+          SHA256
+          git diff --exit-code --name-only --ignore-submodules=untracked HEAD --
+
+      - name: Select Apple SDK and native build dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sdk=$(xcrun --sdk "$SDK" --show-sdk-path)
+          test -r "$sdk/usr/lib/libSystem.tbd"
+          echo "SDK: $sdk"
+          if ! command -v pkg-config; then brew install pkg-config; fi
+          if [[ "$SDK" = macosx ]]; then
+            brew install llvm
+            lib="$(brew --prefix llvm)/lib"
+            cd "$RUNNER_TEMP"
+            curl -fLSs --retry 3 -O https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+            echo '0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip' | shasum -a 256 -c -
+            unzip -q nasm-2.16.03-macosx.zip
+            ./nasm-2.16.03/nasm --version
+            echo "$RUNNER_TEMP/nasm-2.16.03" >> "$GITHUB_PATH"
+          else
+            # Leave SDKROOT unset for macOS build scripts during cross-compilation.
+            lib=$(dirname "$(xcrun --sdk "$SDK" --find clang)")/../lib
+            brew install nasm yasm
+          fi
+          test -r "$lib/libclang.dylib"
+          echo "LIBCLANG_PATH=$lib" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
+          components: rustfmt
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install native libraries without binary caching
+        env:
+          VCPKG_BINARY_SOURCES: clear
+        run: |
+          set -euo pipefail
+          nasm --version
+          clang --version
+          rustc -vV
+          cargo -V
+          test "$(git -C "$VCPKG_ROOT" rev-parse HEAD)" = "$VCPKG_COMMIT_ID"
+          "$VCPKG_ROOT/vcpkg" install --triplet "$TRIPLET" --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Verify seven macOS session tests
+        if: matrix.sdk == 'macosx'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '12.3'
+        run: |
+          set -euo pipefail
+          test "$MACOSX_DEPLOYMENT_TARGET" = 12.3
+          log="$RUNNER_TEMP/mac-tests.log"
+          cargo test --locked --release -p rustdesk --lib --features hwcodec,flutter,unix-file-copy-paste,screencapturekit -- \
+            flutter::rgba::tests:: server::connection::session_control::tests:: server::input_service::handoff::tests:: \
+            --color never --format pretty | tee "$log"
+          test "$(grep -c '^running ' "$log")" = 1
+          grep -Fxq 'running 7 tests' "$log"
+          test "$(grep -c '^test result:' "$log")" = 1
+          grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+[.][0-9]+s$' "$log"
+          grep '^test ' "$log" | grep -v '^test result:' | LC_ALL=C sort > "$RUNNER_TEMP/results"
+          diff -u - "$RUNNER_TEMP/results" <<'EXPECTED'
+          test flutter::rgba::tests::checked_acquisition_holds_back_decoder_then_recycles_pixels ... ok
+          test flutter::rgba::tests::switch_and_close_do_not_revoke_frames_or_acknowledge_newer_lease ... ok
+          test server::connection::session_control::tests::handoff_observes_queued_web_disconnect_for_the_requester_only ... ok
+          test server::connection::session_control::tests::handoff_preserves_cm_messages_but_honors_local_denial ... ok
+          test server::connection::session_control::tests::takeover_requires_the_same_grant_owner_and_connections ... ok
+          test server::input_service::handoff::tests::a_shared_button_is_released_only_by_the_last_controller ... ok
+          test server::input_service::handoff::tests::draining_releases_only_the_departing_controllers_inputs_once ... ok
+          EXPECTED
+          printf 'QA_APPLE_NATIVE01_%s\n' MACOS_ARM64_7_TESTS_OK
+
+      - name: Verify iOS archive and five session exports
+        if: matrix.sdk == 'iphoneos'
+        run: |
+          set -euo pipefail
+          cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+          archive=target/aarch64-apple-ios/release/liblibrustdesk.a
+          test -s "$archive"
+          shasum -a 256 "$archive"
+          arch=$(xcrun lipo -archs "$archive")
+          echo "iOS archive architecture: $arch"
+          test "$arch" = arm64
+          # RGBA leases are Android-only outside tests. Drop wrappers exist but are inert on iOS.
+          xcrun nm -arch arm64 -gU "$archive" > "$RUNNER_TEMP/defined.txt"
+          for symbol in wire_session_control_action wire_session_drop wire_cm_drop_input_time wire_cm_drop session_get_rgba; do
+            awk -v name="_$symbol" '
+              NF == 3 && $1 ~ /^[[:xdigit:]]+$/ && $2 == "T" && $3 == name {print; count++}
+              END {exit (count != 1)}
+            ' "$RUNNER_TEMP/defined.txt"
+          done
+          printf 'QA_APPLE_NATIVE01_%s\n' IOS_ARM64_5_EXPORTS_OK

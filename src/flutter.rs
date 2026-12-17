@@ -274,6 +274,12 @@ impl Default for FlutterHandler {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+mod rgba;
+#[cfg(target_os = "android")]
+use rgba::RgbaData;
+
+#[cfg(not(target_os = "android"))]
 #[derive(Default, Clone)]
 struct RgbaData {
     // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
@@ -1245,6 +1251,16 @@ impl FlutterHandler {
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+        #[cfg(target_os = "android")]
+        if !rgba_write_lock.entry(display).or_default().publish(
+            &mut rgba.raw,
+            rgba.w,
+            rgba.h,
+            round,
+        ) {
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
             if rgba_data.valid {
                 return;
@@ -1795,6 +1811,21 @@ pub fn session_get_rgba_size(session_id: SessionID, display: usize, round: u32) 
             .map_or(0, |rgba| rgba.data.len());
     }
     0
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn session_acquire_rgba(
+    session_uuid_str: *const char,
+    display: usize,
+    round: u32,
+) -> *mut rgba::RgbaFrame {
+    if let Ok(session_id) = char_to_session_id(session_uuid_str) {
+        if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+            return rgba::acquire(&s.display_rgbas, display, round);
+        }
+    }
+    std::ptr::null_mut()
 }
 
 #[no_mangle]
