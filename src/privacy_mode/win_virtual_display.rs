@@ -667,6 +667,10 @@ impl PrivacyMode for PrivacyModeImpl {
         self.conn_id
     }
 
+    fn transfer_owner(&mut self, conn_id: i32) {
+        self.conn_id = conn_id;
+    }
+
     #[inline]
     fn get_impl_key(&self) -> &str {
         &self.impl_key

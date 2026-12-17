@@ -81,6 +81,10 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
 #[cfg(target_os = "linux")]
 mod linux_terminal;
+mod lan_video;
+mod session_control;
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+mod session_drop;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -273,6 +277,7 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    lan_backlog: Option<Arc<lan_video::Backlog>>,
 }
 
 struct InputMouse {
@@ -303,6 +308,8 @@ enum MessageInput {
     Event(QueuedInput),
     #[cfg(windows)]
     ReleaseOwned,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Drained { committed: bool, done: tokio::sync::oneshot::Sender<()> },
     BlockOn,
     BlockOff,
 }
@@ -403,6 +410,11 @@ pub struct Connection<'a> {
     wan_kcp: &'a mut Option<Arc<crate::kcp_stream::KcpStream>>,
     lan_rendezvous: Option<crate::lan_route::Scope>,
     lan_deferred: Option<Message>,
+    lan_video: Option<lan_video::Window>,
+    control: Option<session_control::Offer>,
+    inherited_privacy: Option<session_control::Inherited>,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    session_drop: session_drop::State,
     diagnostics: crate::session_diagnostics::Host,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -416,6 +428,7 @@ pub struct Connection<'a> {
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
+    rx_from_cm: session_control::CmInbox,
     authorized: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
@@ -486,7 +499,7 @@ pub struct Connection<'a> {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios", target_os = "windows")))]
+    #[cfg(target_os = "android")]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
     sent_final_message: bool,
@@ -529,7 +542,7 @@ pub struct Connection<'a> {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self { id, tx, tx_video, lan_backlog: None }
     }
 }
 
@@ -551,6 +564,9 @@ impl Subscriber for ConnInner {
             _ => false,
         };
         let tx = if tx_by_video {
+            if self.lan_backlog.as_ref().is_some_and(|q| !q.reserve()) {
+                return;
+            }
             self.tx_video.as_mut()
         } else {
             self.tx.as_mut()
@@ -635,7 +651,7 @@ impl Connection<'_> {
             challenge: Config::get_auto_password(6),
             ..Default::default()
         };
-        let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
+        let (tx_from_cm_holder, rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
         // holding tx_from_cm_holder to avoid cpu burning of rx_from_cm.recv when all sender closed
         let tx_from_cm = tx_from_cm_holder.clone();
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -643,7 +659,7 @@ impl Connection<'_> {
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
-        let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+        let hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
@@ -652,11 +668,7 @@ impl Connection<'_> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Connection {
-            inner: ConnInner {
-                id,
-                tx: Some(tx),
-                tx_video: Some(tx_video),
-            },
+            inner: ConnInner::new(id, Some(tx), Some(tx_video)),
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
@@ -667,6 +679,12 @@ impl Connection<'_> {
             wan_kcp,
             lan_rendezvous,
             lan_deferred: None,
+            lan_video: None,
+            control: None,
+            inherited_privacy: None,
+            rx_from_cm: session_control::CmInbox::new(rx_from_cm),
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            session_drop: Default::default(),
             diagnostics: Default::default(),
             server,
             hash,
@@ -735,7 +753,7 @@ impl Connection<'_> {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios", target_os = "windows")))]
+            #[cfg(target_os = "android")]
             pressed_modifiers: Default::default(),
             closed: false,
             sent_final_message: false,
@@ -805,7 +823,11 @@ impl Connection<'_> {
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
-        let started = Instant::now();
+        let mut close = session_control::CloseSignals {
+            started: Instant::now(),
+            hbbs_rx,
+            manual: false,
+        };
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
@@ -819,7 +841,7 @@ impl Connection<'_> {
             });
         }
         #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -844,10 +866,9 @@ impl Connection<'_> {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
-        let mut manual_disconnect = false;
         loop {
             if let Some(message) = conn.lan_deferred.take() {
-                if !conn.on_message(message).await {
+                if !conn.on_message(message, &mut close).await {
                     break;
                 }
             }
@@ -861,19 +882,22 @@ impl Connection<'_> {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
-                _ = login_deadline(conn.authorized, started) => {
+                _ = login_deadline(conn.authorized, close.started) => {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
-                Some(data) = rx_from_cm.recv() => {
+                Some(data) = conn.rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            if conn.awaiting_control() { continue; }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
                             }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            conn.enable_cm_drop();
                             if conn.port_forward_socket.is_some() {
                                 break;
                             }
@@ -881,7 +905,7 @@ impl Connection<'_> {
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
-                            manual_disconnect = true;
+                            close.manual = true;
                             conn.send_close_reason_no_retry("").await;
                             conn.on_close("connection manager", true).await;
                             break;
@@ -920,6 +944,10 @@ impl Connection<'_> {
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            if !enabled && (name == "file" || name == "keyboard") && !conn.cancel_session_drop().await {
+                                break;
+                            }
                             #[cfg(windows)]
                             if !enabled && matches!(name.as_str(), "file" | "keyboard" | "privacy_mode") {
                                 conn.privacy_image = Default::default();
@@ -1050,6 +1078,14 @@ impl Connection<'_> {
                                 conn.privacy_mode = enabled;
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            if enabled && matches!(name.as_str(), "keyboard" | "file") {
+                                conn.enable_cm_drop();
+                            }
+                        }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        ipc::Data::SessionDropFrame { frame } => {
+                            if !conn.route_session_drop(frame, false).await { break; }
                         }
                         #[cfg(windows)]
                         ipc::Data::FileDragFrame { frame } => conn.handle_file_drag(frame, false).await,
@@ -1180,7 +1216,7 @@ impl Connection<'_> {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
-                                    if !conn.on_message(msg_in).await {
+                                    if !conn.on_message(msg_in, &mut close).await {
                                         break;
                                     }
                                     if conn.port_forward_socket.is_some() && conn.authorized {
@@ -1216,17 +1252,19 @@ impl Connection<'_> {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
-                Ok(conns) = hbbs_rx.recv() => {
+                Ok(conns) = close.hbbs_rx.recv() => {
                     if conns.contains(&id) {
-                        manual_disconnect = true;
-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
-                        conn.on_close("web console", true).await;
+                        conn.close_by_web_console(&mut close).await;
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
+                Some((instant, value)) = rx_video.recv(), if conn.lan_video.as_ref().map_or(true, lan_video::Window::writable) => {
+                    if conn.inner.lan_backlog.as_ref().is_some_and(|q| !q.take()) {
+                        conn.on_close("LAN video queue overflow", false).await;
+                        break;
+                    }
                     let queued = instant.elapsed();
-                    if !conn.video_ack_required {
+                    if !conn.video_ack_required && conn.lan_video.is_none() {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
@@ -1238,6 +1276,9 @@ impl Connection<'_> {
                     }
                     if let Some(message::Union::VideoFrame(vf)) = &value.union {
                         conn.diagnostics.sent(vf.encode_us, queued, writing.elapsed());
+                        if let Some(display) = conn.lan_video.as_mut().and_then(|w| w.sent(vf.display as usize)) {
+                            video_service::notify_video_frame_fetched(display, id, Some(instant.into()));
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -1314,6 +1355,45 @@ impl Connection<'_> {
                 },
                 Some(data) = rx_from_authed.recv() => {
                     match data {
+                        ipc::Data::EndRemoteControl(ready) => {
+                            if ready.is_closed() { continue; }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                let (done, drained) = tokio::sync::oneshot::channel();
+                                if conn.tx_input.send(MessageInput::Drained { committed: false, done }).is_err() {
+                                    conn.on_close("Input worker unavailable", true).await;
+                                    break;
+                                }
+                                tokio::select! {
+                                    _ = ready.closed() => continue,
+                                    result = drained => if result.is_err() {
+                                        conn.on_close("Input worker unavailable", true).await;
+                                        break;
+                                    },
+                                }
+                            }
+                            // A dropped acknowledgement aborts the handoff, not this session.
+                            let (release, wait) = tokio::sync::oneshot::channel();
+                            if ready.send((release, conn.lock_after_session_end && conn.keyboard)).is_err()
+                                || wait.await.is_err() {
+                                continue;
+                            }
+                            conn.on_close("Session taken over", false).await;
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                // on_close queues the Windows release. A cancelled handoff
+                                // must leave the original controller's held input intact.
+                                let (done, released) = tokio::sync::oneshot::channel();
+                                if conn.tx_input.send(MessageInput::Drained { committed: true, done }).is_err()
+                                    || released.await.is_err()
+                                {
+                                    log::trace!("Input worker stopped during controller handoff");
+                                }
+                            }
+                            conn.send_close_reason_no_retry("").await;
+                            close.manual = true;
+                            break;
+                        }
                         ipc::Data::Close => {
                             conn.send_before_close(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
@@ -1345,6 +1425,17 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                    if conn.drop_expired() && !conn.cancel_session_drop().await { break; }
+                    if conn.control.is_some() && !conn.send_control_status(false).await {
+                        break;
+                    }
+                    // A peer can still answer TestDelay while never returning video credits.
+                    // Capture resumes on its own after 3s, so do not wait indefinitely here.
+                    if conn.lan_video.as_ref().is_some_and(|w| w.stalled(Duration::from_millis(SEND_TIMEOUT_VIDEO))) {
+                        conn.on_close("Video receipt timeout", false).await;
+                        break;
+                    }
                     #[cfg(windows)]
                     if conn.file_drag.active().is_some() && !conn.can_file_drag() {
                         conn.revoke_file_drag("File drop no longer available").await;
@@ -1421,13 +1512,19 @@ impl Connection<'_> {
             conn.try_empty_file_clipboard();
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if conn.inherited_privacy.take().is_some_and(|p| p.lock_on_failure) {
+            #[cfg(target_os = "macos")]
+            privacy_mode::macos::turn_off_before_lock(id);
+            lock_screen().await;
+        }
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
-        if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
+        if let Err(err) = conn.try_port_forward_loop().await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
         }
@@ -1444,7 +1541,7 @@ impl Connection<'_> {
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+            peer_close_timeout(conn.stream, is_kcp, close.manual, conn.authorized)
         } else {
             None
         };
@@ -1455,7 +1552,7 @@ impl Connection<'_> {
     fn handle_input(
         receiver: std_mpsc::Receiver<MessageInput>,
         tx: Sender,
-        #[cfg(windows)] conn_id: i32,
+        conn_id: i32,
         #[cfg(windows)] generation: Arc<AtomicU64>,
     ) {
         let mut block_input_mode = false;
@@ -1468,7 +1565,9 @@ impl Connection<'_> {
         reset_input_ondisconn();
         #[cfg(windows)]
         let inject_key = |msg: &KeyEvent| handle_key(msg, conn_id);
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let inject_key = |msg: &KeyEvent| handle_owned_key(msg, conn_id);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let inject_key = handle_key;
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -1507,6 +1606,13 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     MessageInput::ReleaseOwned => portable_client::release_owned_input(conn_id),
+                    MessageInput::Drained { committed, done } => {
+                        if committed {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            release_owned_input(conn_id);
+                        }
+                        let _ = done.send(());
+                    }
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
@@ -1542,6 +1648,8 @@ impl Connection<'_> {
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        release_owned_input(conn_id);
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -1554,10 +1662,7 @@ impl Connection<'_> {
         log::debug!("post_seq_loop exited");
     }
 
-    async fn try_port_forward_loop(
-        &mut self,
-        rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
-    ) -> ResultType<()> {
+    async fn try_port_forward_loop(&mut self) -> ResultType<()> {
         let mut last_recv_time = Instant::now();
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
@@ -1565,7 +1670,7 @@ impl Connection<'_> {
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
-                    Some(data) = rx_from_cm.recv() => {
+                    Some(data) = self.rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
                                 bail!("Close requested from connection manager");
@@ -2125,16 +2230,20 @@ impl Connection<'_> {
         if !self.check_trusted_device().await {
             return false;
         }
+        if self.lr.union.is_none() && privacy_mode::is_in_privacy_mode()
+            && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id)
+        {
+            if !self.supports_control() {
+                return self.check_privacy_mode_on().await;
+            }
+            self.stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
+            return self.send_control_status(true).await;
+        }
+        self.finish_authorization().await
+    }
+
+    async fn finish_authorization(&mut self) -> bool {
         self.lr.trusted_device_v2_token.clear();
-        self.authorized = true;
-        self.unauthorized_id = None;
-        // One-time means gone once it has let a peer in, not once that peer
-        // leaves. This session's later logins come in on the password the
-        // session remembers, so they are not affected.
-        password::update_temporary_password();
-        // Releases the budget `check_id_whitelist` charges against this address: only a peer
-        // that got this far proved more than a self-reported id.
-        self.clear_id_whitelist_failures();
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
         } else if self.is_port_forward() {
@@ -2146,13 +2255,31 @@ impl Connection<'_> {
         } else {
             (0, AuthConnType::Remote)
         };
-        self.authed_conn_id = Some(self::raii::AuthedConnID::new(
-            self.inner.id(),
+        let register = |conn: &Self| self::raii::AuthedConnID::new(
+            conn.inner.id(),
             auth_conn_type,
-            self.session_key(),
-            self.tx_from_authed.clone(),
-            self.lr.clone(),
-        ));
+            conn.session_key(),
+            conn.tx_from_authed.clone(),
+            conn.lr.clone(),
+        );
+        self.authed_conn_id = if auth_conn_type == AuthConnType::Remote {
+            self.admit_remote(register)
+        } else {
+            Some(register(self))
+        };
+        if self.authed_conn_id.is_none() {
+            self.send_login_error_before_close("Connection not allowed").await;
+            return false;
+        }
+        self.authorized = true;
+        self.unauthorized_id = None;
+        // One-time means gone once it has let a peer in, not once that peer
+        // leaves. This session's later logins come in on the password the
+        // session remembers, so they are not affected.
+        password::update_temporary_password();
+        // Releases the budget `check_id_whitelist` charges against this address: only a peer
+        // that got this far proved more than a self-reported id.
+        self.clear_id_whitelist_failures();
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -2256,6 +2383,14 @@ impl Connection<'_> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.is_authed_remote_conn() && self.supports_control() {
+            platform_additions.insert("session_control".into(), json!(true));
+        }
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        if self.supports_session_drop() {
+            platform_additions.insert("session_drop".into(), json!(true));
         }
         #[cfg(target_os = "macos")]
         if camera::is_camera_supported() {
@@ -2467,15 +2602,22 @@ impl Connection<'_> {
                 ))
                 .await
                 {
-                    Ok(true) => {
-                        if self.stream.is_webrtc() {
-                            self.wan_kcp.take();
-                        }
-                    }
-                    Ok(false) => {
+                    Ok(crate::lan_route::Upgrade::Closed) => {
                         self.on_close("Peer close", true).await;
                         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
                         return false;
+                    }
+                    Ok(route) => {
+                        if self.stream.is_webrtc() {
+                            self.wan_kcp.take();
+                        }
+                        if matches!(route, crate::lan_route::Upgrade::Committed)
+                            && self.lr.lan_video_receipts && !self.video_ack_required
+                        {
+                            self.lan_video = Some(Default::default());
+                            self.inner.lan_backlog = Some(Default::default());
+                            res.lan_video_receipts = true;
+                        }
                     }
                     Err(error) => {
                         self.on_close(&error.to_string(), true).await;
@@ -2484,10 +2626,36 @@ impl Connection<'_> {
                 }
             }
         }
+        if self.is_authed_remote_conn() && self.admit_remote(|_| ()).is_none() {
+            self.send_login_error_before_close("Connection not allowed").await;
+            return false;
+        }
+        let control = res.has_peer_info() && self.is_authed_remote_conn() && self.supports_control();
+        if control {
+            let info = res.mut_peer_info();
+            info.other_remote_sessions = AUTHED_CONNS.lock().unwrap().iter()
+                .any(|c| c.conn_type == AuthConnType::Remote && c.conn_id != self.inner.id);
+            if let Some(inherited) = &self.inherited_privacy {
+                info.inherited_privacy_impl = inherited.implementation.clone();
+            }
+        }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
-        self.send(msg_out).await;
+        if self.inherited_privacy.is_some() {
+            if !control {
+                self.send_before_close(msg_out).await;
+                return false;
+            }
+            if self.stream.send(&msg_out).await.is_err() {
+                return false;
+            }
+        } else {
+            self.send(msg_out).await;
+        }
         self.update_scoped_login_options().await;
+        if control && !self.send_control_status(true).await {
+            return false;
+        }
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
             let is_existing_dir = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
@@ -2524,7 +2692,7 @@ impl Connection<'_> {
             self.send_permission(Permission::Keyboard, false).await;
         } else if sub_service {
             if !wait_session_id_confirm {
-                self.try_sub_monitor_services();
+                return self.try_sub_monitor_services();
             }
         }
         true
@@ -2552,10 +2720,9 @@ impl Connection<'_> {
         self.port_forward_socket.is_some() || self.port_forward_mux.is_some()
     }
 
-    fn try_sub_monitor_services(&mut self) {
+    fn try_sub_monitor_services(&mut self) -> bool {
         let is_remote = self.is_remote();
         if is_remote && !self.services_subed {
-            self.services_subed = true;
             if let Some(s) = self.server.upgrade() {
                 let mut noperms = Vec::new();
                 if !self.peer_keyboard_enabled() && !self.show_remote_cursor {
@@ -2590,9 +2757,16 @@ impl Connection<'_> {
                 if self.host_pointer_feedback && !s.contains(NAME_HOST_POINTER_FEEDBACK) {
                     s.add_service(new_host_pointer_feedback());
                 }
-                s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
+                if self.admit_remote(|conn| s.add_monitor_connection(conn.inner.clone(), &noperms, conn.display_idx)).is_none() {
+                    return false;
+                }
+                self.inherited_privacy = None;
+            } else if self.inherited_privacy.is_some() {
+                return false;
             }
+            self.services_subed = true;
         }
+        true
     }
 
     #[cfg(windows)]
@@ -2791,6 +2965,8 @@ impl Connection<'_> {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        if authorized { self.enable_cm_drop(); }
     }
 
     #[inline]
@@ -3316,7 +3492,7 @@ impl Connection<'_> {
         }
     }
 
-    async fn on_message(&mut self, msg: Message) -> bool {
+    async fn on_message(&mut self, msg: Message, close: &mut session_control::CloseSignals) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
@@ -3333,6 +3509,12 @@ impl Connection<'_> {
             if let Some(message) = self.authorized_scope_violation(&msg) {
                 return self.handle_authorized_scope_violation(message).await;
             }
+        }
+        if let Some(misc::Union::SessionControl(control)) = msg.misc().union.as_ref() {
+            return self.handle_control(control, close).await;
+        }
+        if self.awaiting_control() && !matches!(msg.union, Some(message::Union::TestDelay(_))) {
+            return true;
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
@@ -3405,7 +3587,7 @@ impl Connection<'_> {
                     self.port_forward_address = addr;
                 }
                 _ => {
-                    if !self.check_privacy_mode_on().await {
+                    if !self.supports_control() && !self.check_privacy_mode_on().await {
                         return false;
                     }
                 }
@@ -3629,6 +3811,8 @@ impl Connection<'_> {
                 Some(message::Union::PrivacyScreenImage(chunk)) => {
                     self.handle_privacy_screen_image(chunk).await;
                 }
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                Some(message::Union::SessionDrop(frame)) => return self.route_session_drop(frame, true).await,
                 #[cfg(windows)]
                 Some(message::Union::FileDrag(f)) => self.handle_file_drag(f, true).await,
                 #[allow(unused_mut)]
@@ -3817,15 +4001,6 @@ impl Connection<'_> {
                         };
                         #[cfg(windows)]
                         let is_press = me.press;
-
-                        #[cfg(not(windows))]
-                        if let Some(key) = key {
-                            if is_press {
-                                self.pressed_modifiers.insert(key);
-                            } else {
-                                self.pressed_modifiers.remove(&key);
-                            }
-                        }
 
                         if is_press {
                             match me.union {
@@ -4399,6 +4574,13 @@ impl Connection<'_> {
                             self.update_auto_disconnect_timer();
                         }
                     }
+                    Some(misc::Union::VideoReceived(received)) if self.lan_video.is_some() => {
+                        if received {
+                            if let Some(display) = self.lan_video.as_mut().and_then(lan_video::Window::received) {
+                                video_service::notify_video_frame_fetched(display, self.inner.id, None);
+                            }
+                        }
+                    }
                     Some(misc::Union::VideoReceived(_)) => {
                         video_service::notify_video_frame_fetched_by_conn_id(
                             self.inner.id,
@@ -4509,8 +4691,8 @@ impl Connection<'_> {
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
-                            } else if !self.terminal {
-                                self.try_sub_monitor_services();
+                            } else if !self.terminal && !self.try_sub_monitor_services() {
+                                return false;
                             }
                         }
                     }
@@ -5517,6 +5699,10 @@ impl Connection<'_> {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                if q == BoolOption::Yes && !self.cancel_session_drop().await {
+                    self.on_close("File transfer cancellation failed", true).await;
+                }
                 #[cfg(windows)]
                 if q == BoolOption::Yes && self.peer_keyboard_enabled() {
                     self.privacy_image = Default::default();
@@ -6341,14 +6527,6 @@ impl Connection<'_> {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn release_pressed_modifiers(&mut self) {
-        for modifier in self.pressed_modifiers.iter() {
-            rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
-        }
-        self.pressed_modifiers.clear();
-    }
-
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
         if Config::get_option("allow-auto-disconnect") == "Y" {
             let mut minute: u64 = Config::get_option("auto-disconnect-timeout")
@@ -7095,6 +7273,8 @@ async fn start_ipc(
     }
 
     let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+    let mut file_cm = false;
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -7104,10 +7284,23 @@ async fn start_ipc(
                     }
                     Ok(Some(data)) => {
                         match data {
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            ipc::Data::SessionDropFrame { .. } => {
+                                if !file_cm { bail!("Unverified session drop CM"); }
+                                let frame = stream.next_session_drop().await?;
+                                tx_from_cm.send(ipc::Data::SessionDropFrame { frame })?;
+                            }
                             #[cfg(windows)]
                             ipc::Data::FileDragFrame { .. } => {
+                                if !file_cm { bail!("Unverified file drag CM"); }
                                 let frame = stream.next_file_drag().await?;
                                 tx_from_cm.send(ipc::Data::FileDragFrame { frame })?;
+                            }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            ipc::Data::SessionDropInput { request, .. } => {
+                                if !file_cm { bail!("Unverified session drop CM"); }
+                                let time = CLICK_TIME.load(Ordering::SeqCst).max(MOUSE_MOVE_TIME.load(Ordering::SeqCst));
+                                stream.send(&Data::SessionDropInput { request, time }).await?;
                             }
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
@@ -7142,8 +7335,31 @@ async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if !file_cm && matches!(data, Data::SessionDropReady { .. }) {
+                            file_cm = ipc::verified_file_cm(&stream);
+                            if !file_cm { continue; }
+                        }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if let Data::SessionDropFrame { frame } = data {
+                            if file_cm {
+                                stream.send_session_drop(frame).await?;
+                            } else {
+                                tx_from_cm.send(Data::SessionDropFrame { frame: crate::session_drop::cancel(frame.offer_id) })?;
+                            }
+                            continue;
+                        }
                         #[cfg(windows)]
                         if let Data::FileDragFrame { frame } = data {
+                            if !file_cm && frame.has_begin() {
+                                file_cm = ipc::verified_file_cm(&stream);
+                            }
+                            if !file_cm {
+                                if frame.has_begin() {
+                                    tx_from_cm.send(Data::FileDragFrame { frame: drag::end(frame.offer_id, "File drop unavailable") })?;
+                                }
+                                continue;
+                            }
                             stream.send_file_drag(frame).await?;
                             continue;
                         }
@@ -7399,8 +7615,6 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.release_pressed_modifiers();
         #[cfg(windows)]
         if !self.closed {
             self.cancel_file_drag();
@@ -7733,7 +7947,9 @@ mod raii {
                 .iter()
                 .filter(|c| c.conn_type == AuthConnType::Remote)
                 .count();
-            if remote_count == 0 {
+            // During handoff the new owner has not subscribed yet.
+            // reset_all() would unconditionally remove its private virtual display.
+            if remote_count == 0 && !privacy_mode::is_in_privacy_mode() {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;

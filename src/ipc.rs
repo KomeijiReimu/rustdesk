@@ -386,6 +386,8 @@ pub enum Data {
     MouseMoveTime(i64),
     Authorize,
     Close,
+    #[serde(skip)]
+    EndRemoteControl(tokio::sync::mpsc::UnboundedSender<(tokio::sync::oneshot::Sender<()>, bool)>),
     #[cfg(windows)]
     SAS,
     UserSid(Option<u32>),
@@ -400,6 +402,25 @@ pub enum Data {
         #[serde(skip)]
         frame: base::message_proto::FileDrag,
     },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropReady { reverse: bool },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropInput { request: u64, time: i64 },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropQuery(std::sync::mpsc::SyncSender<i64>),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropDrain(std::sync::mpsc::SyncSender<()>),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropFrame {
+        #[serde(skip)]
+        frame: base::message_proto::FileDrag,
+    },
+    // Local picker selections must never be accepted from an IPC peer.
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropLocal(crate::session_drop::Action),
     Socks(Option<config::Socks5Server>),
     FS(FS),
     Test,
@@ -1759,6 +1780,40 @@ pub struct ConnectionTmpl<T> {
 
 pub type Connection = ConnectionTmpl<Conn>;
 
+#[cfg(any(windows, all(feature = "flutter", target_os = "linux")))]
+pub(crate) fn verified_file_cm(stream: &ConnectionTmpl<ConnClient>) -> bool {
+    #[cfg(windows)]
+    {
+        if let Err(err) = ipc_windows::check_file_drop_cm(stream.inner.get_ref()) {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(30), warn, "Cannot verify file drop CM: {err}");
+            return false;
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        let expected = if uid == 0 { active_uid() } else { Some(uid) };
+        expected.is_some_and(|id| id != 0 && stream.peer_uid() == Some(id))
+            && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "_cm").is_ok()
+    }
+}
+
+#[cfg(any(windows, all(feature = "flutter", target_os = "linux")))]
+pub(crate) fn verified_drop_server(stream: &Connection) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(crate::platform::is_elevated(None), Ok(false))
+            && authorize_file_drag_pipe(stream, "_cm")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        uid != 0 && stream.peer_uid().is_some_and(|id| id == 0 || id == uid)
+            && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "_cm").is_ok()
+    }
+}
+
 impl<T> ConnectionTmpl<T>
 where
     T: AsyncRead + AsyncWrite + std::marker::Unpin,
@@ -1874,6 +1929,26 @@ where
         self.inner
             .codec_mut()
             .set_max_packet_length(crate::platform::windows_file_drag::MAX_FRAME);
+        let bytes = self.next_raw().await;
+        self.inner.codec_mut().set_max_packet_length(usize::MAX);
+        Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub(crate) async fn send_session_drop(&mut self, frame: base::message_proto::FileDrag) -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+        let bytes = frame.write_to_bytes()?;
+        if bytes.len() > crate::session_drop::route::MAX_FRAME {
+            bail!("Session file frame too large");
+        }
+        self.send(&Data::SessionDropFrame { frame: Default::default() }).await?;
+        self.send_raw(bytes.into()).await
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub(crate) async fn next_session_drop(&mut self) -> ResultType<base::message_proto::FileDrag> {
+        use hbb_common::protobuf::Message as _;
+        self.inner.codec_mut().set_max_packet_length(crate::session_drop::route::MAX_FRAME);
         let bytes = self.next_raw().await;
         self.inner.codec_mut().set_max_packet_length(usize::MAX);
         Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)

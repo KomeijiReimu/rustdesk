@@ -32,6 +32,11 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::Serialize;
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+#[path = "session_drop/cm.rs"]
+mod drop_cm;
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+pub(crate) use drop_cm::{drop_input_time, session_drop};
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 use std::iter::FromIterator;
 #[cfg(not(any(target_os = "ios")))]
@@ -149,6 +154,10 @@ pub struct Client {
     pub from_switch: bool,
     pub in_voice_call: bool,
     pub incoming_voice_call: bool,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub session_drop: bool,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub session_drop_send: bool,
     #[serde(skip)]
     #[cfg(not(any(target_os = "ios")))]
     tx: UnboundedSender<Data>,
@@ -173,6 +182,8 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     file_drag_remote: bool,
     #[cfg(windows)]
     file_drag_offer: Option<u64>,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    drop_transfer: crate::session_drop::Transfer,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
 }
@@ -267,6 +278,10 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             tx,
             in_voice_call: false,
             incoming_voice_call: false,
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            session_drop: false,
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            session_drop_send: false,
         };
         CLIENTS
             .write()
@@ -380,18 +395,27 @@ pub fn authorize(id: i32) {
 #[inline]
 #[cfg(not(any(target_os = "ios")))]
 pub fn close(id: i32) {
-    if let Some(client) = CLIENTS.read().unwrap().get(&id) {
-        allow_err!(client.tx.send(Data::Close));
-    };
+    send_close(id, Data::Close);
 }
 
 /// Like `close`, but says the CM's WINDOW closed rather than a person disconnecting this peer.
 /// See `ipc::Data::CmWindowClosed`.
 #[cfg(target_os = "linux")]
 pub fn close_window(id: i32) {
-    if let Some(client) = CLIENTS.read().unwrap().get(&id) {
-        allow_err!(client.tx.send(Data::CmWindowClosed));
-    };
+    send_close(id, Data::CmWindowClosed);
+}
+
+#[cfg(not(target_os = "ios"))]
+fn send_close(id: i32, reason: Data) {
+    let clients = CLIENTS.read().unwrap();
+    let Some(client) = clients.get(&id) else { return };
+    allow_err!(client.tx.send(reason));
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    if client.session_drop && !client.disconnected {
+        let tx = client.tx.clone();
+        drop(clients);
+        drop_cm::drain_before_exit(&tx);
+    }
 }
 
 #[inline]
@@ -548,6 +572,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             }
         }
         let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        let mut drop_query = drop_cm::InputQuery::default();
 
         self.running = false;
         loop {
@@ -561,6 +587,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         Ok(Some(data)) => {
                             match data {
                                 Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
+                                    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                                    if self.conn_id != 0 && id != self.conn_id { break; }
                                     log::debug!("conn_id: {}", id);
                                     #[cfg(windows)]
                                     let is_remote_desktop = port_forward.is_empty();
@@ -614,6 +642,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         }
                                     }
                                 }
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                                Data::SessionDropReady { reverse } => self.enable_session_drop(reverse),
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                                Data::SessionDropInput { request, time } => drop_query.complete(request, time),
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                                Data::SessionDropFrame { .. } => {
+                                    let Ok(frame) = self.stream.next_session_drop().await else { break; };
+                                    if let Err(err) = self.drop_action(crate::session_drop::Action::Incoming(frame)).await {
+                                        log::trace!("Session drop CM stopped: {err}");
+                                        break;
+                                    }
+                                }
                                 #[cfg(windows)]
                                 Data::FileDragFrame { .. } => {
                                     use crate::platform::windows_file_drag as drag;
@@ -625,7 +665,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     if !begin && self.file_drag_offer != Some(id) { continue; }
                                     let allowed = is_authorized && self.conn_id > 0 && self.file_drag_remote
                                         && self.file_drag_keyboard && self.file_transfer_enabled && drag::interactive();
-                                    let result = if begin && (self.file_drag_offer.is_some() || !ipc::authorize_file_drag_pipe(&self.stream, "_cm")) {
+                                    let result = if begin && (self.file_drag_offer.is_some() || !ipc::verified_drop_server(&self.stream)) {
                                         Err("File drop unavailable")
                                     } else if !cancel && !allowed {
                                         Err("File drop permission denied")
@@ -762,6 +802,28 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                 }
                 Some(data) = self.rx.recv() => {
+                    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                    if let Data::SessionDropDrain(done) = data {
+                        self.close_session_drop();
+                        if done.try_send(()).is_err() {
+                            log::trace!("CM stopped waiting for file cleanup");
+                        }
+                        // The server still owns the Close/Disconnected decision.
+                        continue;
+                    }
+                    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                    if let Data::SessionDropQuery(reply) = data {
+                        if self.stream.send(&drop_query.begin(reply)).await.is_err() { break; }
+                        continue;
+                    }
+                    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                    if let Data::SessionDropLocal(action) = data {
+                        if let Err(err) = self.drop_action(action).await {
+                            log::trace!("Session drop CM stopped: {err}");
+                            break;
+                        }
+                        continue;
+                    }
                     #[cfg(windows)]
                     if let Data::SwitchPermission { name, enabled } = &data {
                         if name == "keyboard" { self.file_drag_keyboard = *enabled; }
@@ -809,6 +871,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                     match &data {
                         Data::SwitchPermission{name: _name, enabled: _enabled} => {
+                            // Forward revocation before cleaning up a partially received tree.
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            self.drop_permission(_name, *_enabled);
                             #[cfg(target_os = "windows")]
                             if _name == "file" {
                                 self.file_transfer_enabled = *_enabled;
@@ -890,6 +955,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             file_drag_remote: false,
             #[cfg(windows)]
             file_drag_offer: None,
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            drop_transfer: Default::default(),
             read_jobs: Vec::new(),
         };
 
@@ -897,6 +964,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             task_runner.run().await;
         }
         if task_runner.conn_id > 0 {
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            task_runner.close_session_drop();
             #[cfg(windows)]
             if task_runner.file_drag_offer.is_some() {
                 crate::platform::windows_file_drag::close(task_runner.conn_id);
@@ -1977,5 +2046,105 @@ mod tests {
                 _ => panic!("unexpected data"),
             }
         });
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) mod qa_reverse_cm {
+    pub(crate) const LINE_BASE: u32 = line!() - 3;
+    pub(crate) const FILE: &str = file!();
+    pub(crate) const ID: i32 = 173;
+
+    use super::{
+        send_chat, session_drop, switch_permission, Client, Connection, ConnectionManager,
+        ContextSend, InvokeUiCM, IpcTaskRunner, CLIENTS,
+    };
+    use crate::session_drop::Action;
+    use std::{
+        path::Path,
+        process,
+        sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc,
+        },
+    };
+
+    #[derive(Clone)]
+    struct Recorder {
+        events: Arc<AtomicU8>,
+        source: String,
+        destination: String,
+    }
+
+    impl InvokeUiCM for Recorder {
+        fn add_connection(&self, client: &Client) {
+            assert!(client.id == ID && client.authorized && client.keyboard && client.file);
+            assert!(!client.disconnected && !client.is_file_transfer && !client.is_view_camera);
+            assert!(!client.is_terminal && client.port_forward.is_empty());
+            assert!(CLIENTS.read().unwrap()[&ID].tx.same_channel(&client.tx));
+            match self.events.fetch_add(1, Ordering::SeqCst) {
+                0 => assert!(!client.session_drop && !client.session_drop_send),
+                1 => {
+                    assert!(client.session_drop && client.session_drop_send);
+                    session_drop(ID, Action::Send(vec![self.source.clone()]));
+                    // Same FIFO as Send: the parent must see Begin, then this, before Accept.
+                    send_chat(ID, format!("offered:{}", process::id()));
+                }
+                _ => panic!("extra connection callback"),
+            }
+        }
+
+        fn new_message(&self, id: i32, text: String) {
+            assert_eq!(id, ID);
+            // Test synchronization on the same ordered pipe as the second Begin and Chunk.
+            match self.events.fetch_add(1, Ordering::SeqCst) {
+                2 => {
+                    let offer = text
+                        .strip_prefix("accept:")
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    assert_ne!(offer, 0);
+                    session_drop(ID, Action::Accept(offer, self.destination.clone()));
+                }
+                3 => {
+                    assert_eq!(text, "revoke");
+                    assert!(CLIENTS.read().unwrap()[&ID].keyboard);
+                    switch_permission(ID, "keyboard".into(), false);
+                    // The permission frame alone precedes cleanup. Wait for this FIFO fence.
+                    send_chat(ID, "revoked".into());
+                }
+                4 => {
+                    assert_eq!(text, "confirm");
+                    assert!(!CLIENTS.read().unwrap()[&ID].keyboard);
+                    send_chat(ID, "confirmed".into());
+                }
+                _ => panic!("unexpected synchronization message"),
+            }
+        }
+
+        fn remove_connection(&self, id: i32, close: bool) {
+            assert!(id == ID && close && CLIENTS.read().unwrap().is_empty());
+            assert_eq!(self.events.swap(6, Ordering::SeqCst), 5);
+        }
+
+        fn change_theme(&self, _: String) {}
+        fn change_language(&self) {}
+        fn show_elevation(&self, _: bool) {}
+        fn update_voice_call_state(&self, _: &Client) {}
+        fn file_transfer_log(&self, _: &str, _: &str) {}
+    }
+
+    pub(crate) async fn run(stream: Connection, source: &Path, destination: &Path) {
+        assert!(CLIENTS.read().unwrap().is_empty());
+        assert!(!ContextSend::is_enabled());
+        let events = Arc::new(AtomicU8::new(0));
+        let ui_handler = Recorder {
+            events: events.clone(),
+            source: source.to_str().unwrap().into(),
+            destination: destination.to_str().unwrap().into(),
+        };
+        IpcTaskRunner::ipc_task(stream, ConnectionManager { ui_handler }).await;
+        assert_eq!(events.load(Ordering::SeqCst), 6);
     }
 }

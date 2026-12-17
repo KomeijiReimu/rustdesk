@@ -88,6 +88,9 @@ message LoginRequest {
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
   bytes lan_challenge = 20;
+  bool session_control_supported = 21;
+  bool lan_video_receipts = 22;
+  bool session_drop_supported = 23;
 }
 
 // Only inside the authenticated session, before its successful LoginResponse.
@@ -155,6 +158,8 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  string inherited_privacy_impl = 14;
+  bool other_remote_sessions = 15;
 }
 
 message WindowsSession {  
@@ -170,6 +175,7 @@ message LoginResponse {
   bool enable_trusted_devices = 3;
   bool trusted_device_v2_supported = 4;
   bytes trusted_device_v2_token = 5;
+  bool lan_video_receipts = 6;
 }
 
 message TouchScaleUpdate {
@@ -859,6 +865,24 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+// Status is host-issued after authentication. A takeover confirms exactly that
+// connection's current set of other remote sessions, never arbitrary peer IDs.
+message SessionControl {
+  enum Action {
+    UNKNOWN = 0;
+    QUERY = 1;
+    STATUS = 2;
+    TAKE_OVER = 3;
+    DECLINE = 4;
+  }
+  Action action = 1;
+  uint64 ticket = 2;
+  uint32 others = 3;
+  bool privacy = 4;
+  bool pending = 5;
+  bool allowed = 6;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -902,6 +926,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    SessionControl session_control = 40;
   }
 }
 
@@ -1123,5 +1148,7 @@ message Message {
     FileDrag file_drag = 35;
     PrivacyScreenImage privacy_screen_image = 36;
     LanRoute lan_route = 37;
+    // Explicitly dropped selection, not the live Windows Explorer hover protocol.
+    FileDrag session_drop = 38;
   }
 }

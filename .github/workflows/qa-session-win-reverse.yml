@@ -1,0 +1,202 @@
+name: Windows two-process reverse session drop and revocation
+
+'on':
+  push:
+    branches: [qa/session-fixes-1559-win-reverse01]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-session-reverse:
+    if: github.ref == 'refs/heads/qa/session-fixes-1559-win-reverse01' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      VCPKG_CMAKE_VERSION: '4.3.0'
+      VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify pinned source and supplied native Rust bridges
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          for file in Cargo.lock vcpkg.json libs/hbb_common/Cargo.toml src/bridge_generated.rs src/bridge_generated.io.rs; do
+            test -s "$file" || { echo "Missing QA input: $file" >&2; exit 1; }
+          done
+          sha256sum Cargo.lock vcpkg.json src/bridge_generated.rs src/bridge_generated.io.rs
+
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        with:
+          version: '15.0.6'
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.75.0'
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: 'C:\vcpkg'
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+
+      - name: Install static Windows dependencies from the project manifest
+        run: |
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg.exe" install --triplet "$VCPKG_DEFAULT_HOST_TRIPLET" \
+            --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build the Rust library test executable without running tests
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo -V
+          mkdir .qa-tmp
+          temp=$(cygpath -aw .qa-tmp)
+          export TMPDIR="$temp" TMP="$temp" TEMP="$temp"
+          export CARGO_TARGET_DIR="$temp/target"
+          cargo test --locked -p rustdesk --lib --features flutter --no-run
+
+      - name: Run only the reverse and revocation test as a disposable standard user
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $launcher = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($launcher)
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:ImageOS -ne 'win22' -or
+              $launcher.IsSystem -or !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+              [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+            throw 'Requires a hosted Windows 2022 administrator in a nonzero session.'
+          }
+          $exe = @(Get-ChildItem -LiteralPath '.qa-tmp\target\debug\deps' -File -Filter 'librustdesk-*.exe')
+          if ($exe.Count -ne 1) { throw 'Expected one freshly built root library test executable.' }
+          $test = 'client::windows_file_drag::qa_reverse::cm_reverse_and_revoke'
+          $marker = 'CM_REVERSE_OK standard_user=1 distinct_pids=1 verified_peers=1 cm_dispatch=1 reverse=1 preaccept_writes=0 unicode=1 chunks=3 bytes=708172 equal=1 end=1 revoke=1 partial_removed=1 sentinel=1 cm_exit=0'
+          $root = Join-Path $env:ProgramFiles ('cm-unit-' + [Guid]::NewGuid().ToString('N'))
+          $scratch = Join-Path $root 'tmp'
+          # Pin the two regular files before logon; never reopen untrusted diagnostic paths as admin.
+          function Read-QaRecord([IO.FileStream]$file, [bool]$cm) {
+            try {
+              if (!$file -or $file.Length -ne 12) { return 'unavailable' }
+              $data = [byte[]]::new(12)
+              $file.Position = 0
+              if ($file.Read($data, 0, 12) -ne 12) { return 'unavailable' }
+              $phase = [BitConverter]::ToInt32($data, 0)
+              $line = [BitConverter]::ToInt32($data, 4)
+              $detail = [BitConverter]::ToInt32($data, 8)
+              if ($phase -notin (1..25) -or $line -notin (0..512)) { return 'unavailable' }
+              if ($cm) {
+                if ($detail -notin @(0, 3)) { return 'unavailable' }
+              } elseif ($detail -notin @(0, 1, 101, -1073741819, -1073741515, -1073740791)) {
+                $detail = -1
+              }
+              return "$phase/$line/$detail"
+            } catch { return 'unavailable' }
+          }
+          $parentRecord = $cmRecord = $sidGuard = $null
+          $failed = $false
+          $exit = 'unknown'
+          $user = $process = $secret = $null
+          $created = $cleanupFailed = $false
+          $stage = 'account'
+          try {
+            $name = 'cm' + [Guid]::NewGuid().ToString('N').Substring(0, 14)
+            $secret = ConvertTo-SecureString ('Qa7!' + [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))) -AsPlainText -Force
+            $user = New-LocalUser -Name $name -Password $secret
+            $sid = $user.SID.Value
+            if ($sid -notin (Get-LocalGroupMember -SID 'S-1-5-32-545').SID.Value) {
+              Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+            }
+            $cred = [PSCredential]::new("$env:COMPUTERNAME\$name", $secret)
+            $stage = 'private directory'
+            $null = New-Item -ItemType Directory -Path $root
+            $created = $true
+            & icacls.exe $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX" *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL' }
+            $stage = 'expected identity'
+            if ($sid -cnotmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[1-9][0-9]{0,9}\z' -or
+                [Security.Principal.SecurityIdentifier]::new($sid).Value -cne $sid) { throw 'Invalid SID' }
+            # The account has no delete-child right on the executable directory. Keep the file pinned too.
+            $sidPath = Join-Path $root 'expected.sid'
+            [IO.File]::WriteAllBytes($sidPath, [Text.Encoding]::ASCII.GetBytes($sid))
+            & icacls.exe $sidPath /inheritance:r /grant:r '*S-1-5-32-544:F' "*${sid}:R" *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL' }
+            $sidGuard = [IO.File]::Open($sidPath, 'Open', 'Read', 'Read')
+            $stage = 'private scratch'
+            $null = New-Item -ItemType Directory -Path $scratch
+            & icacls.exe $scratch /grant:r "*${sid}:(OI)(CI)M" *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL' }
+            $stage = 'diagnostic records'
+            $parentRecord = [IO.File]::Open((Join-Path $scratch 'parent.bin'), 'CreateNew', 'ReadWrite', 'ReadWrite')
+            $cmRecord = [IO.File]::Open((Join-Path $scratch 'cm.bin'), 'CreateNew', 'ReadWrite', 'ReadWrite')
+            $parentRecord.SetLength(12)
+            $cmRecord.SetLength(12)
+            $stage = 'binary identity'
+            $child = Join-Path $root $exe[0].Name
+            Copy-Item -LiteralPath $exe[0].FullName -Destination $child
+            $hash = (Get-FileHash -LiteralPath $exe[0].FullName -Algorithm SHA256).Hash
+            if ((Get-FileHash -LiteralPath $child -Algorithm SHA256).Hash -ne $hash) { throw 'Copy mismatch' }
+            $stage = 'standard logon'
+            $stdout = Join-Path $scratch 'stdout.log'
+            $stderr = Join-Path $scratch 'stderr.log'
+            $process = Start-Process -FilePath $child -Credential $cred -WorkingDirectory $root `
+              -ArgumentList @('--exact', $test, '--nocapture', '--format', 'terse', '--color', 'never', '--test-threads=1') `
+              -UseNewEnvironment `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            $stage = 'wait call'
+            if (!$process.WaitForExitAsync().Wait(60000)) { $stage = 'timeout'; throw 'Timeout' }
+            $stage = 'child exit'
+            if ($process.ExitCode -in @(0, 1, 101, -1073741819, -1073741515, -1073740791)) { $exit = [int]$process.ExitCode }
+            if ($process.ExitCode -ne 0) { throw 'Child failed' }
+            $stage = 'positive exchange evidence'
+            if ((Read-QaRecord $parentRecord $false) -cne '25/0/0' -or
+                (Read-QaRecord $cmRecord $true) -cne '25/0/3') { throw 'Incomplete records' }
+            $lines = @(Get-Content -LiteralPath $stdout)
+            if (@($lines -ceq 'running 1 test').Count -ne 1 -or
+                @($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1 -or
+                @($lines -ceq $marker).Count -ne 1) { throw 'Incomplete evidence' }
+          } catch {
+            $failed = $true
+            $p = Read-QaRecord $parentRecord $false
+            $c = Read-QaRecord $cmRecord $true
+            Write-Output "Standard-user CM check failed: stage=$stage exit=$exit parent=$p cm=$c"
+          } finally {
+            if ($process) {
+              try {
+                if (!$process.HasExited) {
+                  $process.Kill($true)
+                  if (!$process.WaitForExit(5000)) { $cleanupFailed = $true }
+                }
+                $process.Dispose()
+              } catch { $cleanupFailed = $true }
+            }
+            foreach ($record in @($parentRecord, $cmRecord, $sidGuard)) {
+              if ($record) { try { $record.Dispose() } catch { $cleanupFailed = $true } }
+            }
+            if ($secret) { $secret.Dispose() }
+            if ($user) {
+              try { Remove-LocalUser -SID $user.SID } catch { $cleanupFailed = $true }
+            }
+            if ($created) {
+              try { Remove-Item -LiteralPath $root -Recurse -Force } catch { $cleanupFailed = $true }
+            }
+            if ($cleanupFailed) { Write-Output 'Disposable CM fixture cleanup failed.'; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+          Write-Output "standard-user test: 1 passed; exit=0; SHA256=$hash"
+          Write-Output $marker
