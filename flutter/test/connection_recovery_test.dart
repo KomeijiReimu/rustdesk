@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   final actions = <String>[];
+  final translations = <String, String>{};
   bool lockOnDisconnect = false;
 
   @override
@@ -27,8 +28,14 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String translate(
-          {required String name, required String locale, dynamic hint}) =>
-      name;
+      {required String name, required String locale, dynamic hint}) {
+    // Native translation consumes even an empty {} before returning to Dart.
+    final match = RegExp(r'\{(.*?)\}').firstMatch(name);
+    if (match == null) return translations[name] ?? name;
+    final key = name.replaceRange(match.start, match.end, '{}');
+    return (translations[key] ?? key).replaceAll('{}', match[1]!);
+  }
+
   @override
   String mainGetLocalOption({required String key, dynamic hint}) => '';
   @override
@@ -53,11 +60,15 @@ void main() {
   tearDown(() {
     gFFI.dialogManager.dismissAll();
     gFFI.ffiModel.recovery.reset();
+    gFFI.ffiModel.cachedPeerData
+      ..direct = null
+      ..streamType = '';
     gFFI.ffiModel.waitForFirstImage.value = true;
     gFFI.qualityMonitorModel.resetForRecovery();
     gFFI.ffiModel.pi.features.privacyMode = false;
     binding.lockOnDisconnect = false;
     binding.actions.clear();
+    binding.translations.clear();
   });
 
   void phase(String value,
@@ -191,6 +202,48 @@ void main() {
     expect(taps, 1);
   });
 
+  testWidgets('narrow recovery shows the active route and next retry in Chinese',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    binding.translations.addAll({
+      'Choose automatically': '自动选路',
+      'Direct Connection': '直接连接',
+      'Use server relay once': '本次使用服务器中继',
+      'Round {}': '第 {} 轮',
+      'Attempt {}': '第 {} 次尝试',
+      'Elapsed: {} s': '已用时 {} 秒',
+      'Retrying in {} s': '{} 秒后重试',
+    });
+    await mount(tester, const SizedBox.expand());
+    phase('connecting', attempt: 1);
+    await tester.pump();
+    expect(find.text('第 3 轮 · 第 1 次尝试'), findsOneWidget);
+    expect(find.text('已用时 0 秒'), findsOneWidget);
+    expect(find.text('自动选路'), findsOneWidget);
+    gFFI.ffiModel.setConnectionType('peer', true, true, 'UDP');
+    await tester.pump();
+    expect(find.text('直接连接 · UDP/KCP'), findsOneWidget);
+    phase('image', attempt: 1);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('已用时 1 秒'), findsOneWidget);
+    expect(find.text('直接连接 · UDP/KCP'), findsOneWidget);
+
+    phase('waiting', relay: true);
+    await tester.pump();
+    expect(find.text('直接连接 · UDP/KCP'), findsNothing);
+    expect(find.text('本次使用服务器中继'), findsOneWidget);
+    expect(find.text('第 3 轮 · 第 2 次尝试'), findsOneWidget);
+    expect(find.text('5 秒后重试'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('4 秒后重试'), findsOneWidget);
+    phase('paused', relay: true);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('秒后重试'), findsNothing);
+    expect(find.text('已用时 2 秒'), findsOneWidget);
+  });
+
   testWidgets('landscape progress stays actionable without duplicate retries',
       (tester) async {
     tester.view.physicalSize = const Size(568, 280);
@@ -201,7 +254,8 @@ void main() {
     phase('waiting');
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Round 3 · Attempt 2 · Retrying in 4 s'), findsOneWidget);
+    expect(find.text('Round 3 · Attempt 2'), findsOneWidget);
+    expect(find.text('Retrying in 4 s'), findsOneWidget);
     await tester.tap(find.text('Retry now'));
     await tester.tap(find.text('Retry now'));
     expect(binding.actions, ['retry']);
@@ -220,6 +274,7 @@ void main() {
     phase('failed', canRelay: false);
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Reconnection failed'), findsOneWidget);
+    expect(find.text('Direct IP Access'), findsOneWidget);
     expect(find.text('Use server relay once'), findsNothing);
     await tester.tap(find.text('End session'));
     expect(binding.actions,

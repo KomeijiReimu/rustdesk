@@ -1,0 +1,225 @@
+name: Windows x64 release link evidence
+
+'on':
+  push:
+    branches: [qa/session-fixes-1559-win-link01]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-link:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/session-fixes-1559-win-link01' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+      VCPKG_CMAKE_VERSION: '4.3.0'
+      VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - name: Require GitHub-hosted Windows x64 and check out LF bytes
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" = github-hosted/Windows/X64
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify flattened tree, lockfiles and supplied bridge blobs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          common=903efcea31b1568cb81c4cd5531f2d70a3e453f0
+          test "$(git rev-parse HEAD:libs/hbb_common)" = "$common"
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$common"
+          additions=(
+            .github/workflows/qa-session-win-link.yml
+            src/bridge_generated{,.io}.rs
+            flutter/lib/generated_bridge{,.freezed}.dart
+          )
+          for file in "${additions[@]}" Cargo.lock flutter/pubspec.lock; do
+            test -s "$file" && test ! -L "$file" || exit 1
+            git cat-file blob "HEAD:$file" | cmp - "$file"
+          done
+          tree=$(
+            set -e
+            export GIT_INDEX_FILE="$RUNNER_TEMP/candidate.index"
+            git read-tree HEAD
+            git update-index --force-remove -- "${additions[@]}"
+            git write-tree
+          )
+          test "$tree" = ce0fc0995cfa96112541f58e12cfc9a99484ebb9
+          echo "QA: $GITHUB_SHA; candidate: e456e36164936d431244944536e7d83babfac6f7; tree: $tree; common: $common"
+          sha256sum "${additions[@]}" Cargo.lock flutter/pubspec.lock vcpkg.json
+          sha256sum -c <<'SHA256'
+          85ca848736f460a818daeea572a3c9f11c72bba06252c36776c3a6d3ac6fe7f0  Cargo.lock
+          7cc8954805c2d98afea0f46285b6b21c6fd3b19e8b7780bf6b70baaade928f7a  flutter/pubspec.lock
+          8d5ff63c3955550ac1581bf6432d4c53359b7941d987d71b5d72f06e009b6ba8  src/bridge_generated.rs
+          b705b2fad47d1b908c92949a83943464a009ff511783d5a931fbd1a27d916c88  src/bridge_generated.io.rs
+          05b360d1fec7fdaf7c22398bf934ec067f8e53efa748316ee4599374626cb185  flutter/lib/generated_bridge.dart
+          5aaa6473c480e2b304004e39fc4be011b111d1fc39658b820bf99d1b27ccef38  flutter/lib/generated_bridge.freezed.dart
+          SHA256
+          python -I - <<'PY'
+          import re
+          from pathlib import Path
+          dart = Path('flutter/lib/generated_bridge.dart').read_text(encoding='utf-8')
+          assert 'Local test stub' not in dart, 'stubbed Windows drag binding'
+          assert re.search(r'\b_platform\s*\.\s*inner\s*\.\s*wire_session_windows_file_drag\s*\(', dart), 'missing drag call'
+          assert re.search(r"\b_lookup\s*<[^;{}]*>\s*\(\s*'wire_session_windows_file_drag'\s*,?\s*\)", dart), 'missing drag lookup'
+          print('Dart Windows drag call and native lookup present')
+          PY
+          git diff --exit-code --name-only --ignore-submodules=untracked HEAD --
+
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        with:
+          version: '15.0.6'
+
+      - name: Ensure unzip for Flutter setup
+        run: |
+          if ! unzip -v >/dev/null 2>&1; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+            unzip -v
+          fi
+
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        id: flutter
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+          architecture: x64
+          cache: false
+
+      - name: Pin custom release engine and apply SDK dropdown patch
+        env:
+          SDK: ${{ steps.flutter.outputs['CACHE-PATH'] }}
+        run: |
+          set -euo pipefail
+          sdk=$(cygpath -u "$SDK")
+          test "$sdk/bin" -ef "$(dirname "$(command -v flutter)")"
+          flutter doctor -v
+          flutter precache --windows
+          engine="$sdk/bin/cache/artifacts/engine/windows-x64-release"
+          test -s "$engine/flutter_windows.dll"
+          (
+            cd "$(cygpath -u "$RUNNER_TEMP")"
+            curl -fsSL https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -o windows-x64-release.zip
+            echo 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e  windows-x64-release.zip' | sha256sum -c -
+            unzip -q windows-x64-release.zip -d windows-x64-release
+            test -s windows-x64-release/flutter_windows.dll
+            cp -Rf windows-x64-release/. "$engine/"
+          )
+          git -C "$sdk" apply - < .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.75.0'
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: 'C:\vcpkg'
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Resolve static Windows dependencies at the manifest baseline
+        run: |
+          set -euo pipefail
+          test "$(git -C "$VCPKG_ROOT" rev-parse HEAD)" = "$VCPKG_COMMIT_ID"
+          "$VCPKG_ROOT/vcpkg.exe" install --triplet "$VCPKG_DEFAULT_HOST_TRIPLET" --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Link locked virtual display, Rust library and Flutter runner
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          features=$(python build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features | tr -d '\r')
+          test "$features" = hwcodec,vram,flutter
+          git diff --exit-code --name-only --ignore-submodules=untracked HEAD --
+          (cd libs/virtual_display/dylib && cargo build --locked --release)
+          cargo build --locked --features "$features" --lib --release
+          test -s target/release/librustdesk.dll
+          (cd flutter && flutter build windows --release --no-pub)
+          cp target/release/deps/dylib_virtual_display.dll flutter/build/windows/x64/runner/Release/
+          git diff --exit-code --name-only --ignore-submodules=untracked HEAD --
+
+      - name: Inspect release files and link tables without loading the application
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib, os, re, subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          build = Path('flutter/build/windows/x64')
+          release = build / 'runner/Release'
+          cargo = Path('target/release')
+          sources = {
+              'rustdesk.exe': None,
+              'librustdesk.dll': cargo / 'librustdesk.dll',
+              'dylib_virtual_display.dll': cargo / 'deps/dylib_virtual_display.dll',
+              'flutter_windows.dll': Path(os.environ['RUNNER_TEMP']) / 'windows-x64-release/flutter_windows.dll',
+              'desktop_drop_plugin.dll': build / 'plugins/desktop_drop/Release/desktop_drop_plugin.dll',
+              'data/app.so': build.parent / 'app.so',
+          }
+
+          for name, source in sources.items():
+              data = (release / name).read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              if source:
+                  assert digest == hashlib.sha256(source.read_bytes()).hexdigest(), source
+              if name == 'data/app.so':  # Flutter's Windows AOT snapshot is ELF, not PE.
+                  assert len(data) >= 64 and data[:6] == b'\x7fELF\x02\x01' and data[18:20] == b'\x3e\0', name
+                  machine = 'ELF64-x86_64'
+              else:
+                  pe = int.from_bytes(data[60:64], 'little')
+                  assert data.startswith(b'MZ') and data[pe:pe+6] == b'PE\0\0\x64\x86', name
+                  assert data[pe+24:pe+26] == b'\x0b\x02', name  # PE32+
+                  machine = 'PE-AMD64'
+              print(f'{name} {machine} bytes={len(data)} sha256={digest} source={source}')
+
+          def inspect(name, option):
+              return subprocess.check_output(['llvm-readobj', option, release / name], text=True)
+
+          def exports(name, expected):
+              names = re.findall(r'^\s*Name: (\S+)$', inspect(name, '--coff-exports'), re.M)
+              for symbol in expected:
+                  assert names.count(symbol) == 1, (name, symbol, names.count(symbol))
+                  print(f'{name} export={symbol} count=1')
+
+          register = 'DesktopDropPluginRegisterWithRegistrar'
+          exports('librustdesk.dll', ['wire_session_control_action', 'wire_session_drop', 'wire_cm_drop_input_time',
+                                     'wire_cm_drop', 'session_get_rgba', 'wire_session_windows_file_drag'])
+          exports('desktop_drop_plugin.dll', [register])
+
+          project = ET.parse(build / 'runner/rustdesk.vcxproj')
+          compiled = [Path(node.get('Include')).name for node in project.iterfind('.//{*}ClCompile[@Include]')]
+          for unit in ('file_drop_channel.cpp', 'file_drop_target.cpp', 'generated_plugin_registrant.cc'):
+              assert compiled.count(unit) == 1, unit
+              print(f'rustdesk.vcxproj ClCompile={unit}')
+          registrant = Path('flutter/windows/flutter/generated_plugin_registrant.cc').read_text(encoding='utf-8')
+          assert registrant.count(register + '(') == 1, register
+          print(f'generated_plugin_registrant.cc call={register} count=1')
+
+          def imports(name, required):
+              table = inspect(name, '--coff-imports')
+              blocks = re.findall(r'^Import \{\s+Name: (\S+)(.*?)^\}', table, re.M | re.S)
+              for library, symbol in required:
+                  assert any(dll.lower() == library and symbol in re.findall(r'Symbol: (\S+)', body)
+                             for dll, body in blocks), (name, library, symbol)
+                  print(f'{name} import={library}!{symbol}')
+
+          imports('rustdesk.exe', [('desktop_drop_plugin.dll', register), ('ole32.dll', 'RegisterDragDrop'),
+                                   ('ole32.dll', 'RevokeDragDrop'), ('shell32.dll', 'DragQueryFileW')])
+          imports('librustdesk.dll', [('ole32.dll', 'DoDragDrop')])
+          print('QA_WINDOWS_LINK01_' + 'X64_RELEASE_OK')
+          PY

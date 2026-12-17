@@ -86,7 +86,11 @@ class ConnectionRecoveryLayer extends OverlayKeyState {
             Material(
               color: MyTheme.canvasColor,
               child: recovery.active
-                  ? _RecoveryPanel(model: ffi.ffiModel, onClose: onClose)
+                  ? _RecoveryPanel(
+                      model: ffi.ffiModel,
+                      quality: ffi.qualityMonitorModel,
+                      onClose: onClose,
+                    )
                   : null,
             ),
           Overlay(key: key),
@@ -97,9 +101,14 @@ class ConnectionRecoveryLayer extends OverlayKeyState {
 }
 
 class _RecoveryPanel extends StatefulWidget {
-  const _RecoveryPanel({required this.model, required this.onClose});
+  const _RecoveryPanel({
+    required this.model,
+    required this.quality,
+    required this.onClose,
+  });
 
   final FfiModel model;
+  final QualityMonitorModel quality;
   final VoidCallback onClose;
 
   @override
@@ -147,15 +156,22 @@ class _RecoveryPanelState extends State<_RecoveryPanel> {
       _ => null,
     };
     final progress = [
-      if (recovery.round > 0)
-        translate('Round {}').replaceFirst('{}', '${recovery.round}'),
-      if (recovery.attempt > 0)
-        translate('Attempt {}').replaceFirst('{}', '${recovery.attempt}'),
-      if (recovery.phase == 'waiting' && recovery.delay > 0)
-        translate('Retrying in {} s').replaceFirst('{}', '${recovery.delay}')
-      else
-        translate('Elapsed: {} s').replaceFirst('{}', '${recovery.elapsed}'),
+      if (recovery.round > 0) translate('Round {${recovery.round}}'),
+      if (recovery.attempt > 0) translate('Attempt {${recovery.attempt}}'),
     ];
+    final countdown = recovery.phase == 'waiting' && recovery.delay > 0;
+    // Backoff can still have the previous attempt's route.
+    final showRoute = recovery.phase == 'connecting' || recovery.phase == 'image';
+    final String strategy;
+    if (!recovery.canRelay) {
+      strategy = 'Direct IP Access';
+    } else if (recovery.forcedRelay) {
+      strategy = 'Always connect via relay';
+    } else if (recovery.relay) {
+      strategy = 'Use server relay once';
+    } else {
+      strategy = 'Choose automatically';
+    }
 
     final content = Column(mainAxisSize: MainAxisSize.min, children: [
       Semantics(
@@ -168,12 +184,37 @@ class _RecoveryPanelState extends State<_RecoveryPanel> {
       if (reason != null && (recovery.phase == 'waiting' || stopped))
         Text(translate(reason), textAlign: TextAlign.center),
       const SizedBox(height: 6),
-      Text(progress.join(' · '),
-          textAlign: TextAlign.center, style: theme.textTheme.bodySmall),
-      if (recovery.forcedRelay)
-        Text(translate('Always connect via relay'))
-      else if (recovery.relay)
-        Text(translate('Relay Connection')),
+      Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          Text(translate('Connection method'), style: theme.textTheme.bodySmall),
+          ListenableBuilder(
+            listenable: widget.quality,
+            builder: (_, __) {
+              final route = showRoute ? widget.quality.connectionLabels : null;
+              return Text(route?.join(' · ') ?? translate(strategy),
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.labelMedium);
+            },
+          ),
+        ],
+      ),
+      const SizedBox(height: 4),
+      Wrap(alignment: WrapAlignment.center, spacing: 12, children: [
+        Text(progress.join(' · '), textAlign: TextAlign.center),
+        Text(
+          countdown
+              ? translate('Retrying in {${recovery.delay}} s')
+              : translate('Elapsed: {${recovery.elapsed}} s'),
+          textAlign: TextAlign.center,
+          style: countdown
+              ? TextStyle(
+                  color: theme.colorScheme.primary, fontWeight: FontWeight.w600)
+              : null,
+        ),
+      ]),
       const SizedBox(height: 12),
       if (!brief) ...[
         Wrap(alignment: WrapAlignment.center, spacing: 12, children: [
@@ -253,10 +294,9 @@ Future<void> showConnectionMethodDialog(FFI ffi) async {
               final delay = ffi.qualityMonitorModel.recentDelay;
               return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 if (labels != null)
-                  Text(translate('Current connection: {}')
-                      .replaceFirst('{}', labels.join(' · '))),
+                  Text(translate('Current connection: {${labels.join(' · ')}}')),
                 if (delay != null && delay.isNotEmpty)
-                  Text(translate('Recent delay: {} ms').replaceFirst('{}', delay)),
+                  Text(translate('Recent delay: {$delay} ms')),
               ]);
             },
           ),
