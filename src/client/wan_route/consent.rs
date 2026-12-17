@@ -179,15 +179,15 @@ impl Consent {
     }
 
     pub(crate) fn option(&self, name: &str) -> Option<String> {
+        let map = approvals(&self.prior);
+        let approval = map.as_ref().ok().and_then(|m| m.get(&self.scope));
         if name == SCOPE {
-            return Some(if self.key.is_empty() {
+            return Some(if self.key.is_empty() && approval.is_none() {
                 String::new()
             } else {
                 self.scope.clone()
             });
         }
-        let map = approvals(&self.prior);
-        let approval = map.as_ref().ok().and_then(|m| m.get(&self.scope));
         let enrolled = !self.scope.is_empty() && (map.is_err() || approval.is_some());
         if name == ENROLLED {
             return Some(if enrolled { "Y" } else { "N" }.into());
@@ -284,5 +284,24 @@ impl Consent {
             "Could not save server approval"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_key_keeps_revocation_scope() {
+        let scope = "private.example:21116";
+        let consent = Consent {
+            scope: scope.into(),
+            key: String::new(),
+            prior: serde_json::json!({(scope): {
+                "pin": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "methods": 0
+            }})
+            .to_string(),
+        };
+        assert_eq!(consent.option(SCOPE).as_deref(), Some(scope));
     }
 }
