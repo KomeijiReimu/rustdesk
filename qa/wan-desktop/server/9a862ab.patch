@@ -1,0 +1,2262 @@
+diff --git a/.gitmodules b/.gitmodules
+index d80e69aa84a4c7f764eea191622a386878cf852d..c9ab3d20cdeb0288e428e57a2374f165c61b0d85 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -3 +3 @@
+-	url = https://github.com/rustdesk/hbb_common
++	url = https://github.com/KomeijiReimu/hbb_common.git
+diff --git a/libs/hbb_common b/libs/hbb_common
+index fae47e024dd83cef6aaecde0aa7d11731df11649..91e2ef68d891bed5d8d96119162aebb7debb4084 160000
+--- a/libs/hbb_common
++++ b/libs/hbb_common
+@@ -1 +1 @@
+-Subproject commit fae47e024dd83cef6aaecde0aa7d11731df11649
++Subproject commit 91e2ef68d891bed5d8d96119162aebb7debb4084
+diff --git a/src/key_exchange.rs b/src/key_exchange.rs
+index 8f53673fa6eb33b4524faad20fcc41152b6a626e..fc72a32883354e4f81b206f29affd7450309aacb 100644
+--- a/src/key_exchange.rs
++++ b/src/key_exchange.rs
+@@ -24 +24 @@ pub(crate) struct Offer {
+-    pk: [u8; box_::PUBLICKEYBYTES],
++    pub(crate) pk: [u8; box_::PUBLICKEYBYTES],
+@@ -28,0 +29,8 @@ pub(crate) fn offer(server_sk: &sign::SecretKey) -> ResultType<(KeyExchange, Off
++    signed_offer(server_sk, 0)
++}
++
++pub(crate) fn signal_offer(server_sk: &sign::SecretKey) -> ResultType<(KeyExchange, Offer)> {
++    signed_offer(server_sk, hbb_common::secure_signal::VERSION)
++}
++
++fn signed_offer(server_sk: &sign::SecretKey, signal_version: u32) -> ResultType<(KeyExchange, Offer)> {
+@@ -34,0 +43 @@ pub(crate) fn offer(server_sk: &sign::SecretKey) -> ResultType<(KeyExchange, Off
++        signal_version,
+diff --git a/src/main.rs b/src/main.rs
+index a75363e665cf8570246122ee4cec71fa0f95f2b3..58cd83c1f6e1c65b1f2dca25958b5162bcbae86c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -28,3 +28,4 @@ fn main() -> ResultType<()> {
+-        , --ipv6-punch=[Y|N] 'Passes IPv6 addresses between peers for IPv6 P2P (default: Y)'
+-        , --webrtc=[Y|N] 'Forwards WebRTC offers, answers and ICE candidates (default: Y)'
+-        , --udp-punch=[Y|N] 'Answers the UDP NAT test and mediates UDP hole punching (default: Y)'",
++        , --secure-signal=[Y|N] 'Enables authenticated WebRTC and KCP signaling (default: N). Requires SIGNAL_DEVICES and SIGNAL_BUILDS environment variables. Cannot be combined with --udp-punch=Y or --ipv6-punch=Y'
++        , --ipv6-punch=[Y|N] 'Passes IPv6 addresses between peers for IPv6 P2P (default: N)'
++        , --webrtc=[Y|N] '[DEPRECATED] Ignored. Legacy WebRTC signaling is disabled'
++        , --udp-punch=[Y|N] 'Answers the UDP NAT test and mediates UDP hole punching (default: N)'",
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index ac169530986e72dd802deadee6dcc854665c0444..c1c3dc264766dc69727bd87980c580a494f0801d 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -4 +4 @@ use crate::peer::*;
+-use crate::punch::{self, Ice, PunchRoutes, RateLimiter, TcpHosts};
++use crate::punch::{self, PunchRoutes, RateLimiter, TcpHosts};
+@@ -44,0 +45,2 @@ use std::{
++mod secure_signal;
++
+@@ -76,3 +78,2 @@ static SECURE_TCP: AtomicBool = AtomicBool::new(true);
+-static IPV6_PUNCH: AtomicBool = AtomicBool::new(true);
+-static WEBRTC: AtomicBool = AtomicBool::new(true);
+-static UDP_PUNCH: AtomicBool = AtomicBool::new(true);
++static IPV6_PUNCH: AtomicBool = AtomicBool::new(false);
++static UDP_PUNCH: AtomicBool = AtomicBool::new(false);
+@@ -141,7 +141,0 @@ struct Inner {
+-// IceCandidate frames a TCP connection carried
+-#[derive(Default)]
+-struct IceCount {
+-    frames: u32,
+-    misses: u32,
+-}
+-
+@@ -149,0 +144 @@ pub struct RendezvousServer {
++    signal: Option<Arc<secure_signal::Service>>,
+@@ -208,0 +204 @@ impl RendezvousServer {
++            signal: secure_signal::Service::load(&key, sk.as_ref())?,
+@@ -266,3 +262,2 @@ impl RendezvousServer {
+-        load_switch("IPV6_PUNCH", &IPV6_PUNCH);
+-        load_switch("WEBRTC", &WEBRTC);
+-        load_switch("UDP_PUNCH", &UDP_PUNCH);
++        IPV6_PUNCH.store(get_arg("IPV6_PUNCH") == "Y", Ordering::SeqCst);
++        UDP_PUNCH.store(get_arg("UDP_PUNCH") == "Y", Ordering::SeqCst);
+@@ -620 +614,0 @@ impl RendezvousServer {
+-        ice: &mut IceCount,
+@@ -651,0 +646,14 @@ impl RendezvousServer {
++                        let (peer_addr, mismatch) = {
++                            let r = peer.read().await;
++                            let mismatch =
++                                secure_signal::key_mismatch(self.signal.as_deref(), &rf.id, &r.pk);
++                            (r.socket_addr, mismatch)
++                        };
++                        if mismatch {
++                            msg_out.set_relay_response(RelayResponse {
++                                refuse_reason: "Key mismatch".into(),
++                                ..Default::default()
++                            });
++                            allow_err!(self.send_to_tcp_sync(msg_out, addr).await);
++                            return false;
++                        }
+@@ -654 +661,0 @@ impl RendezvousServer {
+-                        let peer_addr = peer.read().await.socket_addr;
+@@ -675,3 +682 @@ impl RendezvousServer {
+-                    if !self.answer_allowed(&rr.webrtc_sdp_answer, &grant) {
+-                        rr.webrtc_sdp_answer.clear();
+-                    }
++                    rr.webrtc_sdp_answer.clear();
+@@ -724,5 +728,0 @@ impl RendezvousServer {
+-                Some(rendezvous_message::Union::IceCandidate(ice_candidate))
+-                    if !ws && WEBRTC.load(Ordering::SeqCst) =>
+-                {
+-                    return self.handle_ice_candidate(ice_candidate, addr, ice).await;
+-                }
+@@ -806,5 +805,0 @@ impl RendezvousServer {
+-        let webrtc_sdp_answer = if self.answer_allowed(&phs.webrtc_sdp_answer, &grant) {
+-            phs.webrtc_sdp_answer
+-        } else {
+-            Default::default()
+-        };
+@@ -816 +810,0 @@ impl RendezvousServer {
+-            webrtc_sdp_answer,
+@@ -856,5 +849,0 @@ impl RendezvousServer {
+-        let webrtc_sdp_answer = if self.answer_allowed(&phs.webrtc_sdp_answer, &grant) {
+-            phs.webrtc_sdp_answer
+-        } else {
+-            Default::default()
+-        };
+@@ -867 +855,0 @@ impl RendezvousServer {
+-            webrtc_sdp_answer,
+@@ -938,0 +927,8 @@ impl RendezvousServer {
++                if secure_signal::key_mismatch(self.signal.as_deref(), &id, &r.pk) {
++                    let mut msg_out = RendezvousMessage::new();
++                    msg_out.set_punch_hole_response(PunchHoleResponse {
++                        other_failure: "Key mismatch".into(),
++                        ..Default::default()
++                    });
++                    return Ok((msg_out, None));
++                }
+@@ -966 +962 @@ impl RendezvousServer {
+-            let relay_forced = ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan);
++            let relay_forced = ph.force_relay || self.relay_forced(addr, peer_addr);
+@@ -983,4 +978,0 @@ impl RendezvousServer {
+-            // IPv6 and WebRTC would bypass a forced relay; WebSocket clients keep the old behavior
+-            let p2p = !ws && !relay_forced;
+-            // UDP and IPv6 would also bypass a relay the controller asked for itself;
+-            // WebRTC then stays relayed by its own ICE policy
+@@ -993,2 +985,2 @@ impl RendezvousServer {
+-            let direct = p2p
+-                && !ph.force_relay
++            let direct = !ws
++                && !relay_forced
+@@ -1010,11 +1001,0 @@ impl RendezvousServer {
+-            let mut session_key = None;
+-            if p2p && WEBRTC.load(Ordering::SeqCst) && !ph.webrtc_sdp_offer.is_empty() {
+-                session_key = punch::offer_session_key(&ph.webrtc_sdp_offer);
+-                if session_key.is_none() {
+-                    log::debug!(
+-                        "Dropped unreadable WebRTC offer ({} bytes) from {:?}",
+-                        ph.webrtc_sdp_offer.len(),
+-                        addr
+-                    );
+-                }
+-            }
+@@ -1025 +1006 @@ impl RendezvousServer {
+-                && (!same_intranet || session_key.is_some());
++                && !same_intranet;
+@@ -1028 +1009 @@ impl RendezvousServer {
+-            let grant = if udp || v6 || session_key.is_some() {
++            let grant = if udp || v6 {
+@@ -1031 +1012 @@ impl RendezvousServer {
+-                self.routes.open(addr, &id, peer_ip, want, session_key)
++                self.routes.open(addr, &id, peer_ip, want, None)
+@@ -1038,2 +1019 @@ impl RendezvousServer {
+-            // FetchLocalAddr cannot carry an offer; WebRTC works in a LAN anyway
+-            if same_intranet && !grant.webrtc {
++            if same_intranet && !relay_forced {
+@@ -1061,0 +1042 @@ impl RendezvousServer {
++                    force_relay: relay_forced,
+@@ -1069,10 +1049,0 @@ impl RendezvousServer {
+-                if grant.webrtc {
+-                    log::debug!(
+-                        "WebRTC offer ({} bytes) from {:?} to {:?}",
+-                        ph.webrtc_sdp_offer.len(),
+-                        addr,
+-                        id
+-                    );
+-                    punch_hole.webrtc_sdp_offer = ph.webrtc_sdp_offer;
+-                    punch_hole.force_relay = ph.force_relay;
+-                }
+@@ -1245,8 +1215,0 @@ impl RendezvousServer {
+-    // A WebRTC answer is passed on only for the controller's own route.
+-    fn answer_allowed(&self, answer: &str, grant: &punch::Grant) -> bool {
+-        !answer.is_empty()
+-            && answer.len() <= punch::MAX_SDP_LEN
+-            && WEBRTC.load(Ordering::SeqCst)
+-            && grant.webrtc
+-    }
+-
+@@ -1267,67 +1229,0 @@ impl RendezvousServer {
+-    // Trickle ICE. The controller sends its candidates on its punch connection, with
+-    // the target id; the controlled side sends them on a connection of its own, with
+-    // the controller's address from PunchHole. Both must match the route's session.
+-    async fn handle_ice_candidate(
+-        &mut self,
+-        ice: IceCandidate,
+-        addr: SocketAddr,
+-        count: &mut IceCount,
+-    ) -> bool {
+-        count.frames += 1;
+-        if count.frames > punch::MAX_ICE_FRAMES {
+-            log::debug!("Too many IceCandidate from {:?}", addr);
+-            return false;
+-        }
+-        let len = ice.candidate.len();
+-        let valid = len > 0
+-            && len <= punch::MAX_ICE_CANDIDATE_LEN
+-            && !ice.session_key.is_empty()
+-            && ice.session_key.len() <= punch::MAX_SESSION_KEY_LEN;
+-        let forward = |ice: IceCandidate| {
+-            let mut msg_out = RendezvousMessage::new();
+-            msg_out.set_ice_candidate(IceCandidate {
+-                session_key: ice.session_key,
+-                candidate: ice.candidate,
+-                ..Default::default()
+-            });
+-            msg_out
+-        };
+-        // over the route's budget: dropped quietly; only candidates without a
+-        // matching route count as misses, which close the connection
+-        let mut over_budget = false;
+-        if valid && ice.socket_addr.is_empty() {
+-            match self.routes.ice_to_peer(addr, &ice.id, &ice.session_key) {
+-                Ice::Forward => {
+-                    if let Some(peer) = self.pm.get_in_memory(&ice.id).await {
+-                        let peer_addr = peer.read().await.socket_addr;
+-                        self.tx.send(Data::Msg(forward(ice).into(), peer_addr)).ok();
+-                        return true;
+-                    }
+-                }
+-                Ice::OverBudget => over_budget = true,
+-                Ice::NoMatch => {}
+-            }
+-        } else if valid {
+-            if let Some(ctl) = punch::decode_addr(&ice.socket_addr) {
+-                match self.routes.ice_to_controller(ctl, &ice.session_key) {
+-                    Ice::Forward => {
+-                        let sink = self.tcp_punch.lock().await.get(&try_into_v4(ctl)).cloned();
+-                        if sink.is_some() {
+-                            Self::send_to_shared_sink(sink, forward(ice)).await;
+-                            return true;
+-                        }
+-                    }
+-                    Ice::OverBudget => over_budget = true,
+-                    Ice::NoMatch => {}
+-                }
+-            }
+-        }
+-        if over_budget {
+-            log::debug!("IceCandidate over the route's budget from {:?}", addr);
+-            return true;
+-        }
+-        count.misses += 1;
+-        log::debug!("Dropped IceCandidate ({} bytes) from {:?}", len, addr);
+-        count.misses <= punch::MAX_ICE_MISSES
+-    }
+-
+@@ -1672 +1567,0 @@ impl RendezvousServer {
+-            let mut ice = IceCount::default();
+@@ -1675,4 +1570 @@ impl RendezvousServer {
+-                    if !self
+-                        .handle_tcp(&bytes, &mut sink, addr, key, ws, &mut ice)
+-                        .await
+-                    {
++                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+@@ -1712 +1604 @@ impl RendezvousServer {
+-            let mut ice = IceCount::default();
++            let mut before_kx = offer.is_none();
+@@ -1720,0 +1613,11 @@ impl RendezvousServer {
++                if before_kx {
++                    before_kx = false;
++                    if let Some(service) = self.signal.as_ref().filter(|s| s.is_hello(&bytes)) {
++                        if let Some(Sink::TcpStream(tx, None)) = sink {
++                            if service.serve(self, addr, tx, b).await.is_err() {
++                                log::trace!("Secure signaling connection closed");
++                            }
++                        }
++                        return Ok(());
++                    }
++                }
+@@ -1753,4 +1656 @@ impl RendezvousServer {
+-                if !self
+-                    .handle_tcp(&bytes, &mut sink, addr, key, ws, &mut ice)
+-                    .await
+-                {
++                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+@@ -1776,0 +1677 @@ impl RendezvousServer {
++                    let pk = secure_signal::fallback_pk(self.signal.as_deref(), &id, pk);
+diff --git a/src/rendezvous_server/secure_signal.rs b/src/rendezvous_server/secure_signal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..71bd02e5fb6bdf1ab48e1481eb56fa314ffa6857
+--- /dev/null
++++ b/src/rendezvous_server/secure_signal.rs
+@@ -0,0 +1,501 @@
++use super::*;
++use hbb_common::{
++    anyhow::Context,
++    futures_util::stream::SplitStream,
++    rendezvous_proto::{rendezvous_message::Union, secure_signal::Kind},
++    secure_signal::{binding, public_ip, ALL, KCP4, KCP6, WEBRTC},
++    tokio::sync::{oneshot, Semaphore},
++};
++use std::collections::HashSet;
++
++const TICKET_MS: u64 = 10_000;
++const SESSION_MS: u64 = 60_000;
++type Reader = SplitStream<Framed<TcpStream, BytesCodec>>;
++
++pub(super) struct Service {
++    hello: Vec<u8>,
++    licence: String,
++    devices: HashMap<String, sign::PublicKey>,
++    builds: HashSet<String>,
++    slots: Semaphore,
++    admissions: RateLimiter,
++    pending: Mutex<HashMap<Bytes, Pending>>,
++}
++
++// Falling back to another transport must not replace an enrolled device's identity.
++pub(super) fn fallback_pk(service: Option<&Service>, id: &str, registered: Bytes) -> Bytes {
++    service
++        .and_then(|s| s.devices.get(id))
++        .map(|pk| Bytes::copy_from_slice(&pk.0))
++        .unwrap_or(registered)
++}
++
++pub(super) fn key_mismatch(service: Option<&Service>, id: &str, registered: &[u8]) -> bool {
++    service
++        .and_then(|s| s.devices.get(id))
++        .is_some_and(|pk| pk.0 != registered)
++}
++
++struct Pending {
++    target: String,
++    registered: SocketAddr,
++    created: Instant,
++    pull: oneshot::Sender<(Channel, u32)>,
++}
++
++// Neither half is ever stashed in tcp_punch. A failed write drops the pair,
++// including both cipher states, even if some bytes were already queued.
++struct Channel {
++    addr: SocketAddr,
++    tx: TcpStreamSink,
++    rx: Reader,
++    cipher: Encrypt,
++}
++
++fn frame(body: Union) -> RendezvousMessage {
++    RendezvousMessage {
++        union: Some(body),
++        ..Default::default()
++    }
++}
++
++fn parse(bytes: &[u8]) -> ResultType<Union> {
++    let msg = RendezvousMessage::parse_from_bytes(bytes)?;
++    // Reject additional oneof arms or duplicate fields hidden by protobuf merging.
++    if msg.special_fields != Default::default() || msg.compute_size() != bytes.len() as u64 {
++        bail!("unexpected signal fields");
++    }
++    msg.union.context("missing signal frame")
++}
++
++impl Channel {
++    async fn recv(&mut self) -> ResultType<Union> {
++        let mut bytes = self.rx.next().await.context("signal closed")??;
++        self.cipher.dec(&mut bytes)?;
++        parse(&bytes)
++    }
++
++    async fn send(&mut self, msg: Union) -> ResultType<()> {
++        if ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
++            bail!("relay required");
++        }
++        let bytes = self.cipher.enc(&frame(msg).write_to_bytes()?);
++        timeout(SINK_SEND_TIMEOUT, self.tx.send(bytes.into())).await??;
++        Ok(())
++    }
++}
++
++impl Service {
++    pub(super) fn load(key: &str, sk: Option<&sign::SecretKey>) -> ResultType<Option<Arc<Self>>> {
++        match get_arg_opt("SECURE_SIGNAL").as_deref() {
++            None | Some("N") => return Ok(None),
++            Some("Y") => {}
++            _ => bail!("SECURE_SIGNAL must be Y or N"),
++        }
++        if get_arg("UDP_PUNCH") == "Y" || get_arg("IPV6_PUNCH") == "Y" {
++            bail!("SECURE_SIGNAL requires UDP_PUNCH and IPV6_PUNCH to be disabled");
++        }
++        let service = Self::new(
++            key,
++            sk,
++            &get_arg("SIGNAL_DEVICES"),
++            &get_arg("SIGNAL_BUILDS"),
++        )
++        .map_err(|_| hbb_common::anyhow::anyhow!("SECURE_SIGNAL: invalid signing key or allowlist"))?;
++        Ok(Some(Arc::new(service)))
++    }
++
++    fn new(
++        key: &str,
++        sk: Option<&sign::SecretKey>,
++        device_list: &str,
++        build_list: &str,
++    ) -> ResultType<Self> {
++        let sk = sk.context("missing signing key")?;
++        let root = sk.public_key();
++        if base64::encode(root) != key || sign::verify(&sign::sign(b"", sk), &root).is_err() {
++            bail!("invalid licence");
++        }
++        let mut devices = HashMap::new();
++        let mut keys = HashSet::new();
++        for entry in device_list.split(',') {
++            let (id, encoded) = entry.split_once(':').context("missing device key")?;
++            let pk = sign::PublicKey::from_slice(&base64::decode(encoded)?)
++                .context("invalid device key")?;
++            if id.is_empty()
++                || id.len() > MAX_PEER_ID_LEN
++                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
++                || base64::encode(pk) != encoded
++                // from_slice only checks the length, not the Ed25519 point.
++                || sign::to_curve25519_pk(&pk).is_err()
++                || !keys.insert(pk)
++                || devices.insert(id.to_owned(), pk).is_some()
++            {
++                bail!("invalid device list");
++            }
++        }
++        let mut builds = HashSet::new();
++        for build in build_list.split(',') {
++            if build.is_empty()
++                || build.chars().any(|c| c.is_control() || c.is_whitespace())
++                || !builds.insert(build.to_owned())
++            {
++                bail!("invalid build list");
++            }
++        }
++        Ok(Self {
++            hello: frame(Union::SecureSignal(SecureSignal {
++                kind: Kind::HELLO.into(),
++                ..Default::default()
++            }))
++            .write_to_bytes()?,
++            licence: key.to_owned(),
++            devices,
++            builds,
++            slots: Semaphore::new(256),
++            admissions: RateLimiter::test_nat(128),
++            pending: Default::default(),
++        })
++    }
++
++    pub(super) fn is_hello(&self, bytes: &[u8]) -> bool {
++        bytes == self.hello
++    }
++
++    pub(super) async fn serve(
++        &self,
++        server: &RendezvousServer,
++        addr: SocketAddr,
++        mut tx: TcpStreamSink,
++        mut rx: Reader,
++    ) -> ResultType<()> {
++        let addr = try_into_v4(addr);
++        if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || !self.admissions.allow(addr.ip(), false) {
++            bail!("signaling unavailable");
++        }
++        let _slot = self.slots.try_acquire()?;
++        let sk = server.inner.sk.as_ref().context("missing signing key")?;
++        let (kx, offer) = key_exchange::signal_offer(sk)?;
++        let msg = frame(Union::KeyExchange(kx));
++        timeout(SINK_SEND_TIMEOUT, tx.send(msg.write_to_bytes()?.into())).await??;
++        let bytes = timeout(5_000, rx.next()).await?.context("no KX reply")??;
++        let Union::KeyExchange(reply) = parse(&bytes)? else {
++            bail!("expected KX reply");
++        };
++        if reply.version != 1
++            || !reply.signed_params.is_empty()
++            || reply.special_fields != Default::default()
++        {
++            bail!("expected split KX v1");
++        }
++        let cipher = key_exchange::complete(&offer, &reply)?;
++        let mut channel = Channel {
++            addr,
++            tx,
++            rx,
++            cipher,
++        };
++        let Union::SecureSignal(bind) = timeout(5_000, channel.recv()).await?? else {
++            bail!("expected signed binding");
++        };
++        let pk = self.devices.get(&bind.id).context("unknown device")?;
++        let expected = binding(
++            &sk.public_key().0,
++            reply.keys[0].as_ref().try_into()?,
++            &offer.pk,
++            &bind,
++        );
++        if bind.licence_key != self.licence
++            || !self.builds.contains(&bind.build)
++            || bind.transports == 0
++            || bind.transports & !ALL != 0
++            || !bind.pair_secret.is_empty()
++            || !bind.signed_id.is_empty()
++            || !bind.peer_addr.is_empty()
++            || !bind.endpoint.is_empty()
++            || bind.special_fields != Default::default()
++            || bind.proof.len() != 96
++            || sign::verify(&bind.proof, pk).ok().as_deref() != Some(&expected[..])
++        {
++            bail!("invalid device binding");
++        }
++        match bind.kind.enum_value() {
++            Ok(Kind::OPEN) if bind.ticket.is_empty() && bind.id != bind.target => {
++                let (registered, target_pk) = self.registration(server, &bind.target).await?;
++                if addr.ip() == try_into_v4(registered).ip()
++                    || server.is_lan(addr) && server.is_lan(registered)
++                    || server.relay_forced(addr, registered)
++                {
++                    bail!("direct signaling not allowed");
++                }
++                let (peer, peer_transports) = self
++                    .wait_for_pull(server, &mut channel, &bind.target, registered)
++                    .await?;
++                let transports = bind.transports & peer_transports;
++                if transports == 0 {
++                    bail!("no common transport");
++                }
++                if self.registration(server, &bind.target).await?.0 != registered {
++                    bail!("registration changed");
++                }
++                let identity = IdPk {
++                    id: bind.target.clone(),
++                    pk: target_pk.0.to_vec().into(),
++                    ..Default::default()
++                };
++                let signed = sign::sign(&identity.write_to_bytes()?, sk);
++                let session = exchange(channel, peer, bind.target, signed.into(), transports);
++                timeout(SESSION_MS, session).await?
++            }
++            Ok(Kind::PULL) if bind.ticket.len() == 32 && bind.target.is_empty() => {
++                let (registered, _) = self.registration(server, &bind.id).await?;
++                let mut pending = self.pending.lock().await;
++                let entry = pending.get(&bind.ticket).context("unknown ticket")?;
++                if entry.target != bind.id
++                    || entry.registered != registered
++                    || try_into_v4(registered).ip() != addr.ip()
++                    || entry.created.elapsed() >= Duration::from_millis(TICKET_MS)
++                    || ALWAYS_USE_RELAY.load(Ordering::SeqCst)
++                {
++                    bail!("invalid ticket");
++                }
++                let entry = pending.remove(&bind.ticket).context("ticket consumed")?;
++                if entry.pull.send((channel, bind.transports)).is_err() {
++                    bail!("controller disconnected");
++                }
++                Ok(())
++            }
++            _ => bail!("invalid bind action"),
++        }
++    }
++
++    async fn registration(
++        &self,
++        server: &RendezvousServer,
++        id: &str,
++    ) -> ResultType<(SocketAddr, sign::PublicKey)> {
++        let pk = self.devices.get(id).context("unknown target")?;
++        let peer = server.pm.get_in_memory(id).await.context("offline target")?;
++        let peer = peer.read().await;
++        if peer.pk.as_ref() != pk.0
++            || peer.last_reg_time.elapsed() >= Duration::from_millis(REG_TIMEOUT as u64)
++            || !punch::replyable(peer.socket_addr)
++            || peer.info.ip != peer.socket_addr.ip().to_string()
++        {
++            bail!("invalid registration");
++        }
++        Ok((peer.socket_addr, *pk))
++    }
++
++    async fn wait_for_pull(
++        &self,
++        server: &RendezvousServer,
++        controller: &mut Channel,
++        target: &str,
++        registered: SocketAddr,
++    ) -> ResultType<(Channel, u32)> {
++        let ticket = Bytes::from(sodiumoxide::randombytes::randombytes(32));
++        let wake = frame(Union::SecureSignal(SecureSignal {
++            kind: Kind::WAKE.into(),
++            ticket: ticket.clone(),
++            ..Default::default()
++        }));
++        let (pull, rx) = oneshot::channel();
++        {
++            let mut pending = self.pending.lock().await;
++            if pending.contains_key(&ticket) || ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
++                bail!("ticket unavailable");
++            }
++            server.tx.send(Data::Msg(wake.into(), registered))?;
++            pending.insert(
++                ticket.clone(),
++                Pending {
++                    target: target.to_owned(),
++                    registered,
++                    created: Instant::now(),
++                    pull,
++                },
++            );
++        }
++        let result = tokio::select! {
++            biased;
++            _ = controller.rx.next() => None,
++            result = timeout(TICKET_MS, rx) => Some(result),
++        };
++        self.pending.lock().await.remove(&ticket);
++        let pull = result.context("unexpected controller input")?;
++        Ok(pull??)
++    }
++}
++
++fn forward_endpoint(endpoint: &str, sender: IpAddr, remaining: &mut u32) -> ResultType<bool> {
++    let addr: SocketAddr = endpoint.parse()?;
++    let family = if addr.is_ipv4() { KCP4 } else { KCP6 };
++    if *remaining & family == 0
++        || addr.to_string() != endpoint
++        || addr.port() < 1024
++        || !public_ip(addr.ip())
++        || matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0)
++    {
++        bail!("invalid KCP endpoint");
++    }
++    *remaining &= !family;
++    // A different UDP egress must not redirect a peer or abort its WebRTC attempt.
++    Ok(addr.is_ipv6() || addr.ip() == sender)
++}
++
++enum Rtc {
++    Disabled,
++    Offer,
++    Answer(String),
++    Ice(String),
++}
++
++async fn exchange(
++    mut a: Channel,
++    mut b: Channel,
++    target: String,
++    signed: Bytes,
++    transports: u32,
++) -> ResultType<()> {
++    let kcp = transports & (KCP4 | KCP6);
++    let mut paired = SecureSignal {
++        kind: Kind::PAIRED.into(),
++        transports,
++        peer_addr: a.addr.to_string(),
++        ..Default::default()
++    };
++    if kcp != 0 {
++        paired.pair_secret = sodiumoxide::randombytes::randombytes(32).into();
++    }
++    b.send(Union::SecureSignal(paired.clone())).await?;
++    paired.peer_addr = b.addr.to_string();
++    paired.signed_id = signed.clone();
++    a.send(Union::SecureSignal(paired)).await?;
++
++    let mut rtc = if transports & WEBRTC != 0 {
++        Rtc::Offer
++    } else {
++        Rtc::Disabled
++    };
++    let (mut endpoints_a, mut endpoints_b) = (kcp, kcp);
++    let (mut ice_a, mut ice_b) = (0, 0);
++    loop {
++        // Check the side not due to send SDP first, so already queued early
++        // answers/ICE cannot become valid while accepting the preceding frame.
++        let first_b = matches!(rtc, Rtc::Offer);
++        let (first, second) = if first_b {
++            (&mut b, &mut a)
++        } else {
++            (&mut a, &mut b)
++        };
++        let (msg, from_a) = tokio::select! {
++            biased;
++            msg = first.recv() => (msg?, !first_b),
++            msg = second.recv() => (msg?, first_b),
++        };
++        let (src, dst, remaining, count) = if from_a {
++            (a.addr, &mut b, &mut endpoints_a, &mut ice_a)
++        } else {
++            (b.addr, &mut a, &mut endpoints_b, &mut ice_b)
++        };
++        let out = match (msg, &rtc) {
++            (Union::SecureSignal(signal), _) => {
++                let expected = SecureSignal {
++                    kind: Kind::KCP_ENDPOINT.into(),
++                    endpoint: signal.endpoint.clone(),
++                    ..Default::default()
++                };
++                if signal != expected {
++                    bail!("invalid endpoint fields");
++                }
++                if !forward_endpoint(&signal.endpoint, src.ip(), remaining)? {
++                    continue;
++                }
++                Union::SecureSignal(signal)
++            }
++            (Union::PunchHoleRequest(mut request), Rtc::Offer) if from_a => {
++                let offer = std::mem::take(&mut request.webrtc_sdp_offer);
++                if std::mem::take(&mut request.id) != target || request != PunchHoleRequest::default()
++                {
++                    bail!("invalid offer fields");
++                }
++                rtc = Rtc::Answer(punch::offer_session_key(&offer).context("invalid offer")?);
++                Union::PunchHole(PunchHole {
++                    socket_addr: AddrMangle::encode(src).into(),
++                    webrtc_sdp_offer: offer,
++                    ..Default::default()
++                })
++            }
++            (Union::PunchHoleSent(mut sent), Rtc::Answer(fingerprint)) if !from_a => {
++                let answer = std::mem::take(&mut sent.webrtc_sdp_answer);
++                if std::mem::take(&mut sent.id) != target
++                    || sent != PunchHoleSent::default()
++                    || answer.is_empty()
++                    || answer.len() > punch::MAX_SDP_LEN
++                {
++                    bail!("invalid answer");
++                }
++                rtc = Rtc::Ice(fingerprint.clone());
++                Union::PunchHoleResponse(PunchHoleResponse {
++                    socket_addr: AddrMangle::encode(src).into(),
++                    pk: signed.clone(),
++                    webrtc_sdp_answer: answer,
++                    ..Default::default()
++                })
++            }
++            (Union::IceCandidate(ice), Rtc::Ice(fingerprint)) => {
++                *count += 1;
++                if *count > punch::MAX_ICE_PER_DIRECTION
++                    || !ice.id.is_empty()
++                    || !ice.socket_addr.is_empty()
++                    || ice.special_fields != Default::default()
++                    || ice.session_key != *fingerprint
++                    || ice.candidate.is_empty()
++                    || ice.candidate.len() > punch::MAX_ICE_CANDIDATE_LEN
++                {
++                    bail!("invalid ICE");
++                }
++                Union::IceCandidate(ice)
++            }
++            _ => bail!("unexpected signaling frame"),
++        };
++        dst.send(out).await?;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn kcp4_requires_the_observed_ip_and_consumes_one_slot() -> ResultType<()> {
++        let ip = "8.8.8.8".parse()?;
++        let mut remaining = KCP4;
++        assert!(forward_endpoint("8.8.8.8:1024", ip, &mut remaining)?);
++        assert!(forward_endpoint("8.8.8.8:1025", ip, &mut remaining).is_err());
++        let mut remaining = KCP4;
++        assert!(!forward_endpoint("8.8.4.4:1024", ip, &mut remaining)?);
++        assert!(forward_endpoint("8.8.8.8:1024", ip, &mut remaining).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn fallback_pins_only_enrolled_devices_when_enabled() -> ResultType<()> {
++        let (root, sk) = sign::gen_keypair();
++        let (pinned, _) = sign::gen_keypair();
++        let (other, _) = sign::gen_keypair();
++        let registered = Bytes::copy_from_slice(&other.0);
++        let devices = format!("123456:{}", base64::encode(pinned));
++        let service = Service::new(&base64::encode(root), Some(&sk), &devices, "pilot")?;
++        let select = |s, id| fallback_pk(s, id, registered.clone());
++        assert_eq!(select(Some(&service), "123456").as_ref(), pinned.0);
++        assert_eq!(select(Some(&service), "654321"), registered);
++        assert_eq!(select(None, "123456"), registered);
++        assert!(key_mismatch(Some(&service), "123456", &registered));
++        assert!(!key_mismatch(Some(&service), "123456", &pinned.0));
++        assert!(!key_mismatch(Some(&service), "654321", &registered));
++        assert!(!key_mismatch(None, "123456", &registered));
++        Ok(())
++    }
++}
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+index 4e552ee3de63c8e8a36e0007167f26ec357abe1b..2197c6965e1aba6ec5d31dddf3aaa795615e7064 100644
+--- a/tests/common/mod.rs
++++ b/tests/common/mod.rs
+@@ -102,0 +103,4 @@ impl Hbbs {
++        let configured_key = args
++            .windows(2)
++            .find(|w| w[0] == "-k" && w[1] != "_")
++            .map(|w| w[1]);
+@@ -119,0 +124,3 @@ impl Hbbs {
++                "SECURE_SIGNAL",
++                "SIGNAL_DEVICES",
++                "SIGNAL_BUILDS",
+@@ -138 +145 @@ impl Hbbs {
+-                let keyed = args.contains(&"-k") || dir.path().join("id_ed25519.pub").exists();
++                let keyed = configured_key.is_some() || dir.path().join("id_ed25519.pub").exists();
+@@ -150,2 +157,2 @@ impl Hbbs {
+-            let key = match args.iter().position(|a| *a == "-k") {
+-                Some(i) => args[i + 1].to_owned(),
++            let key = match configured_key {
++                Some(key) => key.to_owned(),
+@@ -243,0 +251,9 @@ impl Peer {
++        Self::register_with_keys(hbbs, id, ip, sign::gen_keypair()).await
++    }
++
++    pub async fn register_with_keys(
++        hbbs: &Hbbs,
++        id: &str,
++        ip: IpAddr,
++        (pk, sk): (sign::PublicKey, sign::SecretKey),
++    ) -> Peer {
+@@ -245 +260,0 @@ impl Peer {
+-        let (pk, sk) = sign::gen_keypair();
+@@ -351,0 +367,8 @@ pub struct Tcp {
++#[derive(Debug)]
++pub struct Exchange {
++    pub initiator: [u8; 32],
++    pub responder: [u8; 32],
++    pub picked: u32,
++    pub signal_version: u32,
++}
++
+@@ -371 +394 @@ impl Tcp {
+-            tcp.secured = tcp.secure(server_pk, kx).await.unwrap();
++            tcp.secured = tcp.secure(server_pk, kx).await.unwrap().is_some();
+@@ -381 +404,5 @@ impl Tcp {
+-    pub async fn secure(&mut self, server_pk: &sign::PublicKey, kx: Kx) -> Result<bool, String> {
++    pub async fn secure(
++        &mut self,
++        server_pk: &sign::PublicKey,
++        kx: Kx,
++    ) -> Result<Option<Exchange>, String> {
+@@ -390 +417 @@ impl Tcp {
+-            return Ok(false);
++            return Ok(None);
+@@ -402,0 +430 @@ impl Tcp {
++        let mut signal_version = 0;
+@@ -414,0 +443 @@ impl Tcp {
++                signal_version = params.signal_version;
+@@ -447 +476,6 @@ impl Tcp {
+-        Ok(true)
++        Ok(Some(Exchange {
++            initiator: our_pk.0,
++            responder: pk,
++            picked,
++            signal_version,
++        }))
+@@ -556,5 +590,16 @@ pub fn pick_relay_response(u: rendezvous_message::Union) -> Option<RelayResponse
+-pub fn pick_ice(u: rendezvous_message::Union) -> Option<IceCandidate> {
+-    match u {
+-        rendezvous_message::Union::IceCandidate(p) => Some(p),
+-        _ => None,
+-    }
++pub const FP: &str = "sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88";
++pub const CANDIDATE: &str = r#"{"candidate":"candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"abcd"}"#;
++
++pub fn endpoint(kind: &str) -> String {
++    let fp = if kind == "offer" {
++        FP.to_owned()
++    } else {
++        FP.replace("97:", "98:")
++    };
++    let sdp = format!(
++        "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:{}\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\na=ice-pwd:{}\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n",
++        fp,
++        "p".repeat(24)
++    );
++    let json = serde_json::json!({"type": kind, "sdp": sdp, "ice_policy": "all"});
++    format!("webrtc://{}", base64::encode(json.to_string()))
+diff --git a/tests/compat.rs b/tests/compat.rs
+index 8b34f6c14d9d1ad2b9c6d2f25a846c6df41e3af9..f26aa26b1e833193d2b82396bef874646d616cb7 100644
+--- a/tests/compat.rs
++++ b/tests/compat.rs
+@@ -355 +355,2 @@ async fn old_style_requests_match_the_original() {
+-// off they are dropped like the original does.
++// off they are dropped like the original does. Forced relay is tested separately:
++// it now intentionally bypasses the original LAN lookup.
+@@ -364 +364,0 @@ async fn new_fields_with_switches_off_match_the_original() {
+-        r.force_relay = true;
+diff --git a/tests/ipv6.rs b/tests/ipv6.rs
+index fe7b489577b6521a76d1abde94792896711c10c2..d9f1fee2fc70ec83103b9ddac26e3d0ff9cdda15 100644
+--- a/tests/ipv6.rs
++++ b/tests/ipv6.rs
+@@ -42 +42 @@ async fn punch_hole_carries_v6_both_ways() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -56 +56 @@ async fn same_intranet_carries_v6_both_ways() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -102 +102 @@ async fn relay_response_carries_v6() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[], &["--ipv6-punch", "Y"]).await;
+@@ -116,0 +117,2 @@ async fn switched_off_drops_v6_everywhere() {
++        (vec![], vec![]),
++        (vec![("IPV6_PUNCH", "true")], vec![]),
+@@ -146 +148 @@ async fn forced_relay_drops_v6() {
+-    let hbbs = Hbbs::start(&[("ALWAYS_USE_RELAY", "Y")], &[]).await;
++    let hbbs = Hbbs::start(&[("ALWAYS_USE_RELAY", "Y"), ("IPV6_PUNCH", "Y")], &[]).await;
+@@ -169 +171 @@ async fn v6_reply_needs_the_controllers_v6_forwarded() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -224 +226 @@ async fn v6_reply_only_from_the_peer_host() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -250 +252 @@ async fn v6_replies_are_limited_per_target() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -283 +285 @@ async fn malformed_v6_is_dropped() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -304 +306 @@ async fn websocket_controller_gets_no_v6() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -326 +328 @@ async fn controller_forced_relay_drops_v6_and_udp() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y"), ("UDP_PUNCH", "Y")], &[]).await;
+@@ -333 +334,0 @@ async fn controller_forced_relay_drops_v6_and_udp() {
+-    req.nat_type = NatType::SYMMETRIC.into();
+@@ -338 +339,2 @@ async fn controller_forced_relay_drops_v6_and_udp() {
+-    assert!(!ph.force_relay);
++    assert!(ph.force_relay);
++    assert_eq!(ph.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
+@@ -344 +346 @@ async fn v6_only_from_controllers_since_1_5_0() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -372 +374 @@ async fn only_global_v6_targets_are_forwarded() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -402 +404 @@ async fn v6_forwards_are_limited_per_controller() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+@@ -419 +421 @@ async fn v6_forwards_are_limited_per_target() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("IPV6_PUNCH", "Y")], &[]).await;
+diff --git a/tests/secure_signal.rs b/tests/secure_signal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..20bc2dd24debb4e0a35fe406fb5fcdb9d03d87ab
+--- /dev/null
++++ b/tests/secure_signal.rs
+@@ -0,0 +1,429 @@
++mod common;
++
++use common::*;
++use hbb_common::{
++    protobuf::Message as _,
++    rendezvous_proto::{secure_signal::Kind, *},
++    secure_signal::{binding, ALL, KCP4, KCP6, WEBRTC},
++    tokio::{self, time::timeout},
++};
++use sodiumoxide::crypto::sign;
++use std::{net::IpAddr, time::Duration};
++
++const BUILD: &str = "1.5.0";
++
++struct Pilot {
++    hbbs: Hbbs,
++    peer: Peer,
++    controller: sign::SecretKey,
++}
++
++impl Pilot {
++    async fn start(forced: bool) -> Self {
++        sodiumoxide::init().unwrap();
++        let (pk, controller) = sign::gen_keypair();
++        let keys = sign::gen_keypair();
++        let devices = format!(
++            "ctrl01:{},peer01:{}",
++            base64::encode(pk),
++            base64::encode(keys.0)
++        );
++        let hbbs = Hbbs::start(
++            &[
++                ("SECURE_SIGNAL", "Y"),
++                ("SIGNAL_DEVICES", &devices),
++                ("SIGNAL_BUILDS", BUILD),
++                ("ALWAYS_USE_RELAY", if forced { "Y" } else { "N" }),
++            ],
++            &["-k", "_"],
++        )
++        .await;
++        let peer = Peer::register_with_keys(&hbbs, "peer01", PEER_IP, keys).await;
++        Self {
++            hbbs,
++            peer,
++            controller,
++        }
++    }
++
++    fn open(&self) -> SecureSignal {
++        SecureSignal {
++            kind: Kind::OPEN.into(),
++            transports: WEBRTC,
++            id: "ctrl01".to_owned(),
++            target: self.peer.id.clone(),
++            build: BUILD.to_owned(),
++            licence_key: self.hbbs.key.clone(),
++            ..Default::default()
++        }
++    }
++
++    async fn hello(&self, ip: IpAddr) -> Tcp {
++        let mut tcp = Tcp::connect(&self.hbbs, ip, Kx::None).await;
++        tcp.send(&signal(Kind::HELLO)).await;
++        tcp
++    }
++
++    async fn bind(&self, ip: IpAddr, mut bind: SecureSignal, sk: &sign::SecretKey) -> Tcp {
++        let mut tcp = self.hello(ip).await;
++        let ex = tcp.secure(&self.hbbs.pk, Kx::V1).await.unwrap().unwrap();
++        assert_eq!(ex.picked, 1);
++        assert_eq!(ex.signal_version, 2);
++        assert_ne!(ex.responder[31] & 0x80, 0);
++        let proof = binding(&self.hbbs.pk.0, &ex.initiator, &ex.responder, &bind);
++        bind.proof = sign::sign(&proof, sk).into();
++        tcp.send(&msg(|m| m.set_secure_signal(bind))).await;
++        tcp
++    }
++
++    async fn wake(&self, transports: u32) -> (Tcp, SecureSignal) {
++        let mut open = self.open();
++        open.transports = transports;
++        let ctl = self.bind(CONTROLLER_IP, open, &self.controller).await;
++        let mut buf = vec![0; 65536];
++        let (n, source) = timeout(Duration::from_secs(3), self.peer.sock.recv_from(&mut buf))
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(source, self.hbbs.udp_addr());
++        let ticket = parse(&buf[..n]).unwrap().take_secure_signal().ticket;
++        assert_eq!(ticket.len(), 32);
++        let mut wake = signal(Kind::WAKE);
++        wake.mut_secure_signal().ticket = ticket.clone();
++        assert_eq!(&buf[..n], wake.write_to_bytes().unwrap());
++        let pull = SecureSignal {
++            kind: Kind::PULL.into(),
++            transports,
++            id: self.peer.id.clone(),
++            ticket,
++            build: BUILD.to_owned(),
++            licence_key: self.hbbs.key.clone(),
++            ..Default::default()
++        };
++        (ctl, pull)
++    }
++
++    async fn pair(&self, offered: u32, accepted: u32) -> (Tcp, Tcp, SecureSignal) {
++        let (mut a, mut pull) = self.wake(offered).await;
++        pull.transports = accepted;
++        let mut b = self.bind(PEER_IP, pull.clone(), &self.peer.sk).await;
++        let ctl = a.recv(3000).await.unwrap().take_secure_signal();
++        let peer = b.recv(3000).await.unwrap().take_secure_signal();
++        let transports = offered & accepted;
++        let secret_len = if transports & (KCP4 | KCP6) == 0 { 0 } else { 32 };
++        assert_eq!(ctl.pair_secret.len(), secret_len);
++        assert!(ctl.pair_secret != pull.ticket);
++        let identity = sign::verify(&ctl.signed_id, &self.hbbs.pk).unwrap();
++        let identity = IdPk::parse_from_bytes(&identity).unwrap();
++        assert_eq!(identity.id, self.peer.id);
++        assert_eq!(&identity.pk[..], &self.peer.pk.0);
++        let mut expected = SecureSignal {
++            kind: Kind::PAIRED.into(),
++            transports,
++            peer_addr: a.local_addr().to_string(),
++            pair_secret: ctl.pair_secret.clone(),
++            ..Default::default()
++        };
++        assert!(peer == expected);
++        expected.peer_addr = b.local_addr().to_string();
++        expected.signed_id = ctl.signed_id.clone();
++        assert!(ctl == expected);
++        (a, b, pull)
++    }
++
++    async fn no_udp(&self) {
++        let mut buf = [0; 1];
++        assert!(timeout(
++            Duration::from_millis(300),
++            self.peer.sock.recv_from(&mut buf)
++        )
++        .await
++        .is_err());
++    }
++}
++
++fn signal(kind: Kind) -> RendezvousMessage {
++    msg(|m| {
++        m.set_secure_signal(SecureSignal {
++            kind: kind.into(),
++            ..Default::default()
++        })
++    })
++}
++
++fn kcp(addr: &str) -> RendezvousMessage {
++    let mut m = signal(Kind::KCP_ENDPOINT);
++    m.mut_secure_signal().endpoint = addr.to_owned();
++    m
++}
++
++async fn rejected(mut tcp: Tcp) {
++    let frame = timeout(Duration::from_secs(3), tcp.conn.next())
++        .await
++        .expect("server did not close");
++    assert!(
++        !matches!(frame, Some(Ok(_))),
++        "unexpected response to rejected signaling"
++    );
++}
++
++#[tokio::test]
++async fn paired_tcp_only_carries_sdp_pinned_key_and_bidirectional_ice() {
++    let p = Pilot::start(false).await;
++    let (mut a, mut b, pull) = p.pair(ALL, ALL).await;
++    // Synthetic payloads only. A different public IPv4 egress cannot redirect B.
++    a.send(&kcp("8.8.8.8:3478")).await;
++    let v6 = kcp("[2606:4700:4700::1111]:3478");
++    b.send(&v6).await;
++    assert_eq!(a.recv(3000).await.unwrap(), v6);
++    let offer = endpoint("offer");
++    a.send(&msg(|m| {
++        m.set_punch_hole_request(PunchHoleRequest {
++            id: p.peer.id.clone(),
++            webrtc_sdp_offer: offer.clone(),
++            ..Default::default()
++        })
++    }))
++    .await;
++    let ph = b.recv(3000).await.unwrap().take_punch_hole();
++    assert_eq!(demangle(&ph.socket_addr), a.local_addr());
++    assert_eq!(
++        ph,
++        PunchHole {
++            socket_addr: ph.socket_addr.clone(),
++            webrtc_sdp_offer: offer,
++            ..Default::default()
++        }
++    );
++    let answer = endpoint("answer");
++    a.send(&v6).await;
++    assert_eq!(b.recv(3000).await.unwrap(), v6);
++    b.send(&msg(|m| {
++        m.set_punch_hole_sent(PunchHoleSent {
++            id: p.peer.id.clone(),
++            webrtc_sdp_answer: answer.clone(),
++            ..Default::default()
++        })
++    }))
++    .await;
++    let res = a.recv(3000).await.unwrap().take_punch_hole_response();
++    assert_eq!(demangle(&res.socket_addr), b.local_addr());
++    assert_eq!(res.webrtc_sdp_answer, answer);
++    let id_pk = IdPk::parse_from_bytes(&sign::verify(&res.pk, &p.hbbs.pk).unwrap()).unwrap();
++    assert_eq!(id_pk.id, p.peer.id);
++    assert_eq!(&id_pk.pk[..], &p.peer.pk.0);
++
++    let mut ice = msg(|m| {
++        m.set_ice_candidate(IceCandidate {
++            session_key: FP.to_owned(),
++            candidate: CANDIDATE.to_owned(),
++            ..Default::default()
++        })
++    });
++    a.send(&ice).await;
++    assert_eq!(b.recv(3000).await.unwrap(), ice);
++    b.send(&ice).await;
++    assert_eq!(a.recv(3000).await.unwrap(), ice);
++    // Even a fresh device proof cannot redeem a spent ticket.
++    rejected(p.bind(PEER_IP, pull, &p.peer.sk).await).await;
++    ice.mut_ice_candidate().session_key.push('x');
++    a.send(&ice).await;
++    rejected(b).await;
++    p.no_udp().await;
++    let log = p.hbbs.log();
++    for secret in [FP, "a=ice-pwd", "typ host", "webrtc://"] {
++        assert!(!log.contains(secret), "log contains {secret}");
++    }
++}
++
++#[tokio::test]
++async fn wrong_key_build_licence_or_kx_cannot_wake() {
++    let p = Pilot::start(false).await;
++    let mut old = p.hello(CONTROLLER_IP).await;
++    old.secure(&p.hbbs.pk, Kx::Legacy).await.unwrap().unwrap();
++    rejected(old).await;
++    let mut build = p.open();
++    build.build.push_str("-beta");
++    let mut licence = p.open();
++    licence.licence_key.clear();
++    for (bind, sk) in [
++        (p.open(), &p.peer.sk),
++        (build, &p.controller),
++        (licence, &p.controller),
++    ] {
++        rejected(p.bind(CONTROLLER_IP, bind, sk).await).await;
++    }
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn open_proof_cannot_be_replayed_on_another_connection() {
++    let p = Pilot::start(false).await;
++    let mut first = p.hello(CONTROLLER_IP).await;
++    let ex = first.secure(&p.hbbs.pk, Kx::V1).await.unwrap().unwrap();
++    let mut open = p.open();
++    let proof = binding(&p.hbbs.pk.0, &ex.initiator, &ex.responder, &open);
++    open.proof = sign::sign(&proof, &p.controller).into();
++    let mut second = p.hello(CONTROLLER_IP).await;
++    second.secure(&p.hbbs.pk, Kx::V1).await.unwrap().unwrap();
++    second.send(&msg(|m| m.set_secure_signal(open))).await;
++    rejected(second).await;
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn ticket_requires_target_proof_and_registered_host() {
++    let p = Pilot::start(false).await;
++    for (ip, sk) in [(PEER_IP, &p.controller), (CONTROLLER_IP, &p.peer.sk)] {
++        let (mut a, pull) = p.wake(WEBRTC).await;
++        rejected(p.bind(ip, pull, sk).await).await;
++        assert!(a.recv(300).await.is_none());
++    }
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn forced_relay_never_wakes_a_peer() {
++    let p = Pilot::start(true).await;
++    rejected(p.hello(CONTROLLER_IP).await).await;
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn mixed_force_relay_offer_is_not_forwarded() {
++    let p = Pilot::start(false).await;
++    let (mut a, b, _) = p.pair(WEBRTC, ALL).await;
++    a.send(&msg(|m| {
++        m.set_punch_hole_request(PunchHoleRequest {
++            id: p.peer.id.clone(),
++            force_relay: true,
++            webrtc_sdp_offer: endpoint("offer"),
++            ..Default::default()
++        })
++    }))
++    .await;
++    rejected(b).await;
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn signed_transport_masks_and_bind_fields_are_mandatory() {
++    let p = Pilot::start(false).await;
++    for transports in [0, ALL | 8] {
++        let mut open = p.open();
++        open.transports = transports;
++        rejected(p.bind(CONTROLLER_IP, open, &p.controller).await).await;
++    }
++    let mut open = p.open();
++    open.peer_addr = "127.0.0.1:1234".into();
++    rejected(p.bind(CONTROLLER_IP, open, &p.controller).await).await;
++    let mut tcp = p.hello(CONTROLLER_IP).await;
++    let ex = tcp.secure(&p.hbbs.pk, Kx::V1).await.unwrap().unwrap();
++    let mut open = p.open();
++    let proof = binding(&p.hbbs.pk.0, &ex.initiator, &ex.responder, &open);
++    open.proof = sign::sign(&proof, &p.controller).into();
++    open.transports |= KCP6;
++    tcp.send(&msg(|m| m.set_secure_signal(open))).await;
++    rejected(tcp).await;
++    p.no_udp().await;
++
++    let (a, mut pull) = p.wake(KCP4).await;
++    pull.transports = KCP4 | 8;
++    rejected(p.bind(PEER_IP, pull.clone(), &p.peer.sk).await).await;
++    pull.transports = WEBRTC;
++    rejected(p.bind(PEER_IP, pull, &p.peer.sk).await).await;
++    rejected(a).await;
++}
++
++#[tokio::test]
++async fn kcp_only_allows_one_endpoint_per_negotiated_family_and_no_sdp() {
++    let p = Pilot::start(false).await;
++    let (mut a, mut b, _) = p.pair(ALL, KCP6).await;
++    let endpoint6 = kcp("[2606:4700:4700::1111]:1024");
++    a.send(&endpoint6).await;
++    assert_eq!(b.recv(3000).await.unwrap(), endpoint6);
++    a.send(&endpoint6).await;
++    rejected(b).await;
++
++    let (mut a, b, _) = p.pair(KCP4, ALL).await;
++    a.send(&msg(|m| {
++        m.set_punch_hole_request(PunchHoleRequest {
++            id: p.peer.id.clone(),
++            webrtc_sdp_offer: endpoint("offer"),
++            ..Default::default()
++        })
++    }))
++    .await;
++    rejected(b).await;
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn endpoint_policy_and_pre_answer_ice_are_enforced() {
++    let p = Pilot::start(false).await;
++    let mut extra = kcp("[2606:4700:4700::1111]:1024");
++    extra.mut_secure_signal().transports = KCP6;
++    for (mask, frame) in [
++        (KCP6, kcp("[::1]:1024")),
++        (KCP6, kcp("[2606:4700:4700::1111]:1023")),
++        (KCP6, kcp("[2606:4700:4700::1111%2]:1024")),
++        (KCP6, kcp("[2606:4700:4700:0::1111]:1024")),
++        (WEBRTC, kcp("[2606:4700:4700::1111]:1024")),
++        (KCP6, extra),
++    ] {
++        let (a, mut b, _) = p.pair(ALL, mask).await;
++        b.send(&frame).await;
++        rejected(a).await;
++    }
++    let (mut a, mut b, _) = p.pair(ALL, ALL).await;
++    a.send(&msg(|m| {
++        m.set_punch_hole_request(PunchHoleRequest {
++            id: p.peer.id.clone(),
++            webrtc_sdp_offer: endpoint("offer"),
++            ..Default::default()
++        })
++    }))
++    .await;
++    assert!(b.recv(3000).await.unwrap().has_punch_hole());
++    a.send(&msg(|m| {
++        m.set_ice_candidate(IceCandidate {
++            session_key: FP.to_owned(),
++            candidate: CANDIDATE.to_owned(),
++            ..Default::default()
++        })
++    }))
++    .await;
++    rejected(b).await;
++    p.no_udp().await;
++}
++
++#[tokio::test]
++async fn invalid_pilot_configuration_fails_startup() {
++    sodiumoxide::init().unwrap();
++    let devices = format!("peer01:{}", base64::encode(sign::gen_keypair().0));
++    for (name, value) in [
++        ("SECURE_SIGNAL", ""),
++        ("SECURE_SIGNAL", "yes"),
++        ("SIGNAL_DEVICES", "peer01:invalid"),
++        ("SIGNAL_BUILDS", "1.5.0,1.5.0"),
++        ("UDP_PUNCH", "Y"),
++        ("IPV6_PUNCH", "Y"),
++    ] {
++        let dir = tempfile::tempdir().unwrap();
++        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hbbs"));
++        cmd.current_dir(dir.path())
++            .args(["-b", "127.0.0.1", "-k", "_"])
++            .env("TEST_HBBS", "no")
++            .env("DB_URL", dir.path().join("test.sqlite3"))
++            .env("SECURE_SIGNAL", "Y")
++            .env("SIGNAL_DEVICES", &devices)
++            .env("SIGNAL_BUILDS", BUILD)
++            .env("UDP_PUNCH", "N")
++            .env("IPV6_PUNCH", "N")
++            .env(name, value)
++            .kill_on_drop(true);
++        let output = timeout(Duration::from_secs(5), cmd.output()).await.unwrap().unwrap();
++        assert!(!output.status.success(), "accepted invalid {name}");
++        assert!(String::from_utf8_lossy(&output.stderr).contains("SECURE_SIGNAL"));
++    }
++}
+diff --git a/tests/udp_punch.rs b/tests/udp_punch.rs
+index d3eb811237588d32ebbcd90af32e084d9223d097..1074fbfa26a7c6f0a417f426460514e5af64e5fe 100644
+--- a/tests/udp_punch.rs
++++ b/tests/udp_punch.rs
+@@ -44 +44 @@ async fn udp_test_nat_reports_the_port_only() {
+-    let hbbs = Hbbs::start(&[], &["-s", "5"]).await;
++    let hbbs = Hbbs::start(&[], &["-s", "5", "--udp-punch", "Y"]).await;
+@@ -71 +71 @@ async fn udp_test_nat_is_rate_limited() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -93,0 +94,2 @@ async fn switched_off_ignores_udp() {
++        (vec![], vec![]),
++        (vec![("UDP_PUNCH", "true")], vec![]),
+@@ -148 +150 @@ async fn start_udp_punch(kx: Kx) -> Punch {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -218 +220 @@ async fn forged_hole_sent_without_a_route_sends_nothing() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -287 +289 @@ async fn wrong_licence_key_opens_no_udp_route() {
+-    let hbbs = Hbbs::start(&[], &["-k", &base64::encode(&secret)]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &["-k", &base64::encode(&secret)]).await;
+@@ -340,2 +342 @@ async fn old_controlled_side_answers_over_tcp() {
+-// The usual 1.5.0 round with everything on: UDP, IPv6 and WebRTC together; the
+-// controlled side puts its answer and IPv6 address into the UDP PunchHoleSent.
++// Legacy peers can still send SDP mixed with explicitly enabled UDP and IPv6.
+@@ -343,2 +344,6 @@ async fn old_controlled_side_answers_over_tcp() {
+-async fn udp_ipv6_and_webrtc_in_one_round() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++async fn udp_and_ipv6_do_not_reenable_legacy_signaling() {
++    let hbbs = Hbbs::start(
++        &[("UDP_PUNCH", "Y"), ("IPV6_PUNCH", "Y"), ("WEBRTC", "Y")],
++        &[],
++    )
++    .await;
+@@ -346,6 +350,0 @@ async fn udp_ipv6_and_webrtc_in_one_round() {
+-    let fp = "sha-256 11:22:33";
+-    let endpoint = |kind: &str| {
+-        let sdp = format!("v=0\r\ns=-\r\nt=0 0\r\na=fingerprint:{}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n", fp);
+-        let json = serde_json::json!({"type": kind, "sdp": sdp, "ice_policy": "all"});
+-        format!("webrtc://{}", base64::encode(json.to_string()))
+-    };
+@@ -358,0 +358,6 @@ async fn udp_ipv6_and_webrtc_in_one_round() {
++    let udp = udp_socket(CONTROLLER_IP).await;
++    let bytes = msg(|m| m.set_punch_hole_request(req.clone()))
++        .write_to_bytes()
++        .unwrap();
++    udp.send_to(&bytes, hbbs.udp_addr()).await.unwrap();
++    assert!(peer.recv(300).await.is_none());
+@@ -363 +368 @@ async fn udp_ipv6_and_webrtc_in_one_round() {
+-    assert_eq!(ph.webrtc_sdp_offer, endpoint("offer"));
++    assert!(ph.webrtc_sdp_offer.is_empty());
+@@ -384,3 +389,2 @@ async fn udp_ipv6_and_webrtc_in_one_round() {
+-    assert_eq!(res.webrtc_sdp_answer, endpoint("answer"));
+-    // the controller's connection stays for ICE
+-    let mut c = IceCandidate {
++    assert!(res.webrtc_sdp_answer.is_empty());
++    let c = IceCandidate {
+@@ -388,2 +392,2 @@ async fn udp_ipv6_and_webrtc_in_one_round() {
+-        session_key: fp.to_owned(),
+-        candidate: "c1".to_owned(),
++        session_key: FP.to_owned(),
++        candidate: CANDIDATE.to_owned(),
+@@ -392,8 +396,4 @@ async fn udp_ipv6_and_webrtc_in_one_round() {
+-    ctl.send(&msg(|m| m.set_ice_candidate(c.clone()))).await;
+-    assert_eq!(peer.expect(3000, pick_ice).await.unwrap().candidate, "c1");
+-    let mut ice_conn = Tcp::connect(&hbbs, PEER_IP, Kx::V1).await;
+-    c.id.clear();
+-    c.socket_addr = ph.socket_addr.clone();
+-    c.candidate = "c2".to_owned();
+-    ice_conn.send(&msg(|m| m.set_ice_candidate(c))).await;
+-    assert_eq!(ctl.expect(3000, pick_ice).await.unwrap().candidate, "c2");
++    let bytes = msg(|m| m.set_ice_candidate(c)).write_to_bytes().unwrap();
++    udp.send_to(&bytes, hbbs.udp_addr()).await.unwrap();
++    assert!(peer.recv(300).await.is_none());
++    assert!(drain(&udp, 100).await.is_empty());
+@@ -404 +404 @@ async fn garbage_does_not_crash_the_server() {
+-    let mut hbbs = Hbbs::start(&[], &[]).await;
++    let mut hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -454 +454 @@ async fn invalid_or_forced_udp_port_is_not_forwarded() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -466 +466 @@ async fn invalid_or_forced_udp_port_is_not_forwarded() {
+-    let hbbs = Hbbs::start(&[("ALWAYS_USE_RELAY", "Y")], &[]).await;
++    let hbbs = Hbbs::start(&[("ALWAYS_USE_RELAY", "Y"), ("UDP_PUNCH", "Y")], &[]).await;
+@@ -480 +480 @@ async fn same_intranet_without_offer_keeps_fetch_local_addr() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -496 +496 @@ async fn udp_routes_expire() {
+-    // keeps the connection without touching the route (an unmatched candidate)
++    // An unknown relay target keeps TCP alive without renewing the UDP route.
+@@ -498,4 +498,3 @@ async fn udp_routes_expire() {
+-        m.set_ice_candidate(IceCandidate {
+-            id: "peer01".to_owned(),
+-            session_key: "k".to_owned(),
+-            candidate: "c".to_owned(),
++        m.set_request_relay(RequestRelay {
++            id: "nobody1".to_owned(),
++            uuid: "00000000-0000-4000-8000-000000000001".to_owned(),
+@@ -506 +505 @@ async fn udp_routes_expire() {
+-    tokio::time::sleep(Duration::from_secs(11)).await;
++    assert!(!ctl.closed_within(11_000).await);
+@@ -517 +516 @@ async fn connected_controllers_keep_their_nat_test() {
+-    let hbbs = Hbbs::start(&[("UDP_TEST_NAT_LIMIT", "5")], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y"), ("UDP_TEST_NAT_LIMIT", "5")], &[]).await;
+@@ -548 +547 @@ async fn nat_test_retry_after_the_connect_is_answered() {
+-    let hbbs = Hbbs::start(&[("UDP_TEST_NAT_LIMIT", "5")], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y"), ("UDP_TEST_NAT_LIMIT", "5")], &[]).await;
+@@ -583 +582 @@ async fn udp_only_from_controllers_since_1_5_0() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+@@ -607 +606 @@ async fn legacy_controlled_side_gets_no_udp_port_after_its_reply() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y"), ("IPV6_PUNCH", "Y")], &[]).await;
+@@ -669 +668 @@ async fn forged_replies_do_not_mark_a_peer_legacy() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("UDP_PUNCH", "Y")], &[]).await;
+diff --git a/tests/webrtc.rs b/tests/webrtc.rs
+index 54a303385e45650b129a7ac6575030be18643a1e..29331262f617dc06df61d60fe3197f6109a6ff14 100644
+--- a/tests/webrtc.rs
++++ b/tests/webrtc.rs
+@@ -1,5 +1,3 @@
+-// WebRTC signalling as the 1.5.0 client does it: the offer in PunchHoleRequest
+-// (client.rs _start_inner), the answer in PunchHoleSent or RelayResponse
+-// (rendezvous_mediator.rs handle_punch_hole/create_relay), trickle ICE from the
+-// controller on its punch connection (spawn_webrtc_ice_bridge) and from the
+-// controlled side on a connection of its own (rendezvous_mediator.rs ~930).
++// Legacy signaling cannot protect both hops: even a KX controller reaches the
++// controlled peer over plaintext UDP. Only the dedicated secure exchange may
++// carry SDP and trickle ICE.
+@@ -9 +7,6 @@ use common::*;
+-use hbb_common::{bytes::Bytes, rendezvous_proto::*, tokio};
++use hbb_common::{
++    futures_util::{SinkExt, StreamExt},
++    protobuf::Message as _,
++    rendezvous_proto::*,
++    tokio,
++};
+@@ -12,19 +15,4 @@ use std::time::Duration;
+-const FP: &str = "sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88";
+-const CANDIDATE: &str = r#"{"candidate":"candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"abcd"}"#;
+-
+-fn endpoint(kind: &str, fp: &str, pad: usize) -> String {
+-    let sdp = format!(
+-        "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:{}\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\na=ice-pwd:{}\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n",
+-        fp,
+-        "p".repeat(24 + pad)
+-    );
+-    let json = serde_json::json!({"type": kind, "sdp": sdp, "ice_policy": "all"});
+-    format!("webrtc://{}", base64::encode(json.to_string()))
+-}
+-
+-fn offer() -> String {
+-    endpoint("offer", FP, 0)
+-}
+-
+-fn answer() -> String {
+-    endpoint("answer", "sha-256 AA:BB", 0)
++fn offer(hbbs: &Hbbs) -> PunchHoleRequest {
++    let mut req = punch_hole_request("peer01", &hbbs.key);
++    req.webrtc_sdp_offer = endpoint("offer");
++    req
+@@ -33 +21 @@ fn answer() -> String {
+-fn ice(session_key: &str, candidate: &str) -> IceCandidate {
++fn ice() -> IceCandidate {
+@@ -35,2 +23,3 @@ fn ice(session_key: &str, candidate: &str) -> IceCandidate {
+-        session_key: session_key.to_owned(),
+-        candidate: candidate.to_owned(),
++        id: "peer01".to_owned(),
++        session_key: FP.to_owned(),
++        candidate: CANDIDATE.to_owned(),
+@@ -41,75 +29,0 @@ fn ice(session_key: &str, candidate: &str) -> IceCandidate {
+-async fn offer_request(hbbs: &Hbbs, ctl: &mut Tcp, id: &str, offer: String) {
+-    let mut req = punch_hole_request(id, &hbbs.key);
+-    req.webrtc_sdp_offer = offer;
+-    ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
+-}
+-
+-/// The controlled side's reply without UDP: PunchHoleSent on a new connection
+-/// after `secure_tcp_required`.
+-async fn answer_over_tcp(hbbs: &Hbbs, ph: &PunchHole, answer: String) -> Tcp {
+-    let mut reply = Tcp::connect(hbbs, PEER_IP, Kx::V1).await;
+-    assert!(reply.secured);
+-    reply
+-        .send(&msg(|m| {
+-            m.set_punch_hole_sent(PunchHoleSent {
+-                socket_addr: ph.socket_addr.clone(),
+-                id: "peer01".to_owned(),
+-                nat_type: NatType::ASYMMETRIC.into(),
+-                version: "1.5.0".to_owned(),
+-                webrtc_sdp_answer: answer,
+-                ..Default::default()
+-            })
+-        }))
+-        .await;
+-    reply
+-}
+-
+-/// The controlled side's dedicated, encrypted ICE connection.
+-async fn ice_connection(hbbs: &Hbbs) -> Tcp {
+-    let conn = Tcp::connect(hbbs, PEER_IP, Kx::V1).await;
+-    assert!(conn.secured);
+-    conn
+-}
+-
+-async fn send_ice_from_peer(
+-    conn: &mut Tcp,
+-    ph_socket_addr: &Bytes,
+-    session_key: &str,
+-    candidate: &str,
+-) {
+-    let mut c = ice(session_key, candidate);
+-    c.socket_addr = ph_socket_addr.clone();
+-    conn.send(&msg(|m| m.set_ice_candidate(c))).await;
+-}
+-
+-async fn send_ice_from_controller(ctl: &mut Tcp, id: &str, session_key: &str, candidate: &str) {
+-    let mut c = ice(session_key, candidate);
+-    c.id = id.to_owned();
+-    ctl.send(&msg(|m| m.set_ice_candidate(c))).await;
+-}
+-
+-struct Session {
+-    hbbs: Hbbs,
+-    peer: Peer,
+-    ctl: Tcp,
+-    ph: PunchHole,
+-}
+-
+-async fn start_session(envs: &[(&str, &str)]) -> Session {
+-    let hbbs = Hbbs::start(envs, &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-    assert!(ctl.secured);
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-    let ph = peer
+-        .expect(3000, pick_punch_hole)
+-        .await
+-        .expect("no PunchHole");
+-    Session {
+-        hbbs,
+-        peer,
+-        ctl,
+-        ph,
+-    }
+-}
+-
+@@ -117,51 +31,43 @@ async fn start_session(envs: &[(&str, &str)]) -> Session {
+-async fn offer_answer_and_trickle_ice() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    assert_eq!(ph.webrtc_sdp_offer, offer());
+-    assert!(!ph.force_relay);
+-    assert_eq!(ph.udp_port, 0);
+-
+-    // the controlled side's candidates may arrive before its answer
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+-    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, "c2").await;
+-
+-    let mut got_answer = None;
+-    let mut candidates = vec![];
+-    while got_answer.is_none() || candidates.len() < 2 {
+-        let m = ctl.recv(3000).await.expect("controller got too little");
+-        match m.union {
+-            Some(rendezvous_message::Union::PunchHoleResponse(r)) => got_answer = Some(r),
+-            Some(rendezvous_message::Union::IceCandidate(c)) => candidates.push(c),
+-            other => panic!("unexpected {:?}", other),
+-        }
+-    }
+-    let res = got_answer.unwrap();
+-    assert_eq!(res.webrtc_sdp_answer, answer());
+-    assert!(!res.socket_addr.is_empty());
+-    assert!(!res.pk.is_empty());
+-    assert_eq!(candidates[0].session_key, FP);
+-    assert_eq!(candidates[0].candidate, CANDIDATE);
+-    assert!(candidates[0].id.is_empty() && candidates[0].socket_addr.is_empty());
+-    assert_eq!(candidates[1].candidate, "c2");
+-
+-    // the controller's candidates, each sent twice, reach the peer over UDP
+-    for _ in 0..2 {
+-        send_ice_from_controller(&mut ctl, "peer01", FP, CANDIDATE).await;
+-    }
+-    for _ in 0..2 {
+-        let c = peer
+-            .expect(3000, pick_ice)
+-            .await
+-            .expect("peer got no candidate");
+-        assert_eq!(c.session_key, FP);
+-        assert_eq!(c.candidate, CANDIDATE);
+-    }
+-    // both trickle connections stay open
+-    assert!(!ctl.closed_within(500).await);
+-    assert!(!ice_conn.closed_within(10).await);
++async fn legacy_offer_answer_and_ice_are_never_forwarded() {
++    for (envs, args, kx) in [
++        (vec![], vec![], Kx::V1),
++        (vec![("WEBRTC", "Y")], vec![], Kx::V1),
++        (vec![], vec!["--webrtc", "Y"], Kx::None),
++        (vec![("WEBRTC", "N")], vec![], Kx::V1),
++        (
++            vec![
++                ("WEBRTC", "false"),
++                ("IPV6_PUNCH", "off"),
++                ("UDP_PUNCH", "0"),
++            ],
++            vec![],
++            Kx::None,
++        ),
++    ] {
++        let hbbs = Hbbs::start(&envs, &args).await;
++        let peer = Peer::register(&hbbs, "peer01").await;
++        let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, kx).await;
++        let mut req = offer(&hbbs);
++        req.udp_port = 40000;
++        req.socket_addr_v6 = mangle("[2001:db8::a]:40001".parse().unwrap());
++        ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
++        let ph = peer.recv(3000).await.unwrap().take_punch_hole();
++        assert_eq!(demangle(&ph.socket_addr), ctl.local_addr());
++        assert_eq!(ph.udp_port, 0);
++        assert!(ph.socket_addr_v6.is_empty());
++        assert!(ph.webrtc_sdp_offer.is_empty());
++        let mut reply = Tcp::connect(&hbbs, PEER_IP, kx).await;
++        reply
++            .send(&msg(|m| {
++                m.set_punch_hole_sent(PunchHoleSent {
++                    socket_addr: ph.socket_addr.clone(),
++                    id: peer.id.clone(),
++                    version: "1.5.0".to_owned(),
++                    webrtc_sdp_answer: endpoint("answer"),
++                    ..Default::default()
++                })
++            }))
++            .await;
++        let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
++        assert_eq!(demangle(&res.socket_addr), reply.local_addr());
++        assert!(res.webrtc_sdp_answer.is_empty());
+@@ -169,5 +75,9 @@ async fn offer_answer_and_trickle_ice() {
+-    // nothing sensitive in the debug log
+-    let log = hbbs.log();
+-    assert!(log.contains("WebRTC offer"));
+-    for secret in [FP, "a=ice-pwd", "typ host", "webrtc://"] {
+-        assert!(!log.contains(secret), "log contains {}", secret);
++        let mut from_peer = Tcp::connect(&hbbs, PEER_IP, kx).await;
++        let mut c = ice();
++        c.id.clear();
++        c.socket_addr = ph.socket_addr;
++        from_peer.send(&msg(|m| m.set_ice_candidate(c))).await;
++        ctl.send(&msg(|m| m.set_ice_candidate(ice()))).await;
++        assert!(ctl.recv(500).await.is_none());
++        assert!(ctl.closed_within(3000).await);
++        assert!(peer.recv(300).await.is_none());
+@@ -178,55 +88,3 @@ async fn offer_answer_and_trickle_ice() {
+-async fn answer_in_relay_response() {
+-    let Session {
+-        hbbs, mut ctl, ph, ..
+-    } = start_session(&[]).await;
+-    // create_relay(initiate = true) with the answer, after secure_tcp_required
+-    let mut reply = Tcp::connect(&hbbs, PEER_IP, Kx::V1).await;
+-    let mut rr = RelayResponse {
+-        socket_addr: ph.socket_addr.clone(),
+-        uuid: "uuid-relay-1".to_owned(),
+-        relay_server: "relay.example:21117".to_owned(),
+-        version: "1.5.0".to_owned(),
+-        webrtc_sdp_answer: answer(),
+-        ..Default::default()
+-    };
+-    rr.set_id("peer01".to_owned());
+-    reply.send(&msg(|m| m.set_relay_response(rr))).await;
+-    let rr = ctl.expect(3000, pick_relay_response).await.unwrap();
+-    assert_eq!(rr.webrtc_sdp_answer, answer());
+-    assert_eq!(rr.uuid, "uuid-relay-1");
+-    // the controller keeps its connection for ICE
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+-    assert_eq!(
+-        ctl.expect(3000, pick_ice).await.unwrap().candidate,
+-        CANDIDATE
+-    );
+-}
+-
+-// Anybody who knows the controller's address can send a reply; the answer only
+-// counts from the host the peer registered from.
+-#[tokio::test]
+-async fn answer_only_from_the_peer_host() {
+-    let stranger_ip = "127.0.0.3".parse().unwrap();
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    let mut stranger = Tcp::connect(&hbbs, stranger_ip, Kx::V1).await;
+-    stranger
+-        .send(&msg(|m| {
+-            m.set_punch_hole_sent(PunchHoleSent {
+-                socket_addr: ph.socket_addr.clone(),
+-                id: "peer01".to_owned(),
+-                version: "1.5.0".to_owned(),
+-                webrtc_sdp_answer: answer(),
+-                ..Default::default()
+-            })
+-        }))
+-        .await;
+-    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+-    assert!(res.webrtc_sdp_answer.is_empty());
+-
+-    // the same in a RelayResponse
++async fn relay_response_keeps_uuid_but_not_answer() {
++    let hbbs = Hbbs::start(&[("WEBRTC", "Y")], &[]).await;
++    let peer = Peer::register(&hbbs, "peer01").await;
+@@ -234 +92,2 @@ async fn answer_only_from_the_peer_host() {
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
++    ctl.send(&msg(|m| m.set_punch_hole_request(offer(&hbbs))))
++        .await;
+@@ -236 +95,2 @@ async fn answer_only_from_the_peer_host() {
+-    let mut stranger = Tcp::connect(&hbbs, stranger_ip, Kx::V1).await;
++    assert!(ph.webrtc_sdp_offer.is_empty());
++    let mut reply = Tcp::connect(&hbbs, PEER_IP, Kx::V1).await;
+@@ -239 +99 @@ async fn answer_only_from_the_peer_host() {
+-        uuid: "uuid-1".to_owned(),
++        uuid: "uuid-relay-1".to_owned(),
+@@ -242 +102 @@ async fn answer_only_from_the_peer_host() {
+-        webrtc_sdp_answer: answer(),
++        webrtc_sdp_answer: endpoint("answer"),
+@@ -245,2 +105,2 @@ async fn answer_only_from_the_peer_host() {
+-    rr.set_id("peer01".to_owned());
+-    stranger.send(&msg(|m| m.set_relay_response(rr))).await;
++    rr.set_id(peer.id);
++    reply.send(&msg(|m| m.set_relay_response(rr))).await;
+@@ -249 +109 @@ async fn answer_only_from_the_peer_host() {
+-    assert_eq!(rr.uuid, "uuid-1");
++    assert_eq!(rr.uuid, "uuid-relay-1");
+@@ -253,17 +113,11 @@ async fn answer_only_from_the_peer_host() {
+-async fn same_intranet_offer_gets_a_punch_hole() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    // the preferred round carries the offer: PunchHole, so WebRTC can use LAN candidates
+-    let mut ctl = Tcp::connect(&hbbs, PEER_IP, Kx::V1).await;
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-    let ph = peer
+-        .expect(3000, pick_punch_hole)
+-        .await
+-        .expect("no PunchHole");
+-    assert_eq!(ph.webrtc_sdp_offer, offer());
+-    // the offer-less fallback round still gets FetchLocalAddr
+-    let mut fallback = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
+-    fallback
+-        .send(&msg(|m| {
+-            m.set_punch_hole_request(punch_hole_request("peer01", &hbbs.key))
+-        }))
++async fn force_relay_never_requests_lan_addresses() {
++    for server_forced in [true, false] {
++        let hbbs = Hbbs::start(
++            &[
++                ("ALWAYS_USE_RELAY", if server_forced { "Y" } else { "N" }),
++                ("WEBRTC", "Y"),
++                ("UDP_PUNCH", "Y"),
++                ("IPV6_PUNCH", "Y"),
++            ],
++            &[],
++        )
+@@ -271,111 +124,0 @@ async fn same_intranet_offer_gets_a_punch_hole() {
+-    assert!(peer.expect(3000, pick_fetch_local_addr).await.is_some());
+-}
+-
+-#[tokio::test]
+-async fn foreign_candidates_are_dropped() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    // wrong session key, unknown controller address, garbage address
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, "sha-256 00:11", CANDIDATE).await;
+-    let stranger = mangle("127.0.0.9:4000".parse().unwrap());
+-    send_ice_from_peer(&mut ice_conn, &stranger, FP, CANDIDATE).await;
+-    send_ice_from_peer(&mut ice_conn, &Bytes::from(vec![9u8; 17]), FP, CANDIDATE).await;
+-    assert!(ctl.expect(700, pick_ice).await.is_none());
+-    // the controller cannot address another peer or session
+-    let _other = Peer::register(&hbbs, "peer02").await;
+-    send_ice_from_controller(&mut ctl, "peer02", FP, CANDIDATE).await;
+-    send_ice_from_controller(&mut ctl, "peer01", "sha-256 00:11", CANDIDATE).await;
+-    assert!(peer.expect(700, pick_ice).await.is_none());
+-    // a connection without a WebRTC route cannot send candidates to anyone
+-    let mut plain = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
+-    send_ice_from_controller(&mut plain, "peer01", FP, CANDIDATE).await;
+-    assert!(peer.expect(700, pick_ice).await.is_none());
+-}
+-
+-#[tokio::test]
+-async fn too_many_misses_close_the_connection() {
+-    let Session { hbbs, ph, .. } = start_session(&[]).await;
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    for _ in 0..17 {
+-        send_ice_from_peer(&mut ice_conn, &ph.socket_addr, "sha-256 00", CANDIDATE).await;
+-    }
+-    assert!(ice_conn.closed_within(3000).await);
+-}
+-
+-#[tokio::test]
+-async fn ice_is_bounded_per_route() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    for i in 0..140 {
+-        send_ice_from_controller(&mut ctl, "peer01", FP, &format!("c{}", i)).await;
+-    }
+-    let mut to_peer = 0;
+-    while peer.expect(500, pick_ice).await.is_some() {
+-        to_peer += 1;
+-    }
+-    assert_eq!(to_peer, 128);
+-    for i in 0..140 {
+-        send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, &format!("c{}", i)).await;
+-    }
+-    let mut to_controller = 0;
+-    while ctl.expect(500, pick_ice).await.is_some() {
+-        to_controller += 1;
+-    }
+-    assert_eq!(to_controller, 128);
+-}
+-
+-#[tokio::test]
+-async fn oversized_sdp_and_ice_are_dropped() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-    offer_request(&hbbs, &mut ctl, "peer01", endpoint("offer", FP, 4000)).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert!(ph.webrtc_sdp_offer.is_empty());
+-
+-    let Session {
+-        hbbs,
+-        mut ctl,
+-        ph,
+-        peer,
+-    } = start_session(&[]).await;
+-    let _reply = answer_over_tcp(&hbbs, &ph, endpoint("answer", FP, 4000)).await;
+-    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+-    assert!(res.webrtc_sdp_answer.is_empty());
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, &"x".repeat(2049)).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, &"k".repeat(257), CANDIDATE).await;
+-    assert!(ctl.expect(700, pick_ice).await.is_none());
+-    send_ice_from_controller(&mut ctl, "peer01", FP, &"x".repeat(2049)).await;
+-    assert!(peer.expect(700, pick_ice).await.is_none());
+-}
+-
+-#[tokio::test]
+-async fn unreadable_offer_is_dropped() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    for bad in ["webrtc://%%%", "rtc://abc", "webrtc://e30="] {
+-        let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-        offer_request(&hbbs, &mut ctl, "peer01", bad.to_owned()).await;
+-        let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-        assert!(ph.webrtc_sdp_offer.is_empty());
+-    }
+-}
+-
+-#[tokio::test]
+-async fn switched_off_behaves_like_before() {
+-    for (envs, args) in [
+-        (vec![("WEBRTC", "N")], vec![]),
+-        (vec![], vec!["--webrtc", "N"]),
+-    ] {
+-        let hbbs = Hbbs::start(&envs, &args).await;
+@@ -383,3 +126,9 @@ async fn switched_off_behaves_like_before() {
+-        let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-        offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-        let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
++        let mut ctl = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
++        let mut req = offer(&hbbs);
++        req.force_relay = !server_forced;
++        req.udp_port = 40000;
++        req.socket_addr_v6 = mangle("[2001:db8::a]:40001".parse().unwrap());
++        ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
++        let ph = peer.recv(3000).await.unwrap().take_punch_hole();
++        assert!(ph.force_relay);
++        assert_eq!(ph.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
+@@ -387,6 +136,2 @@ async fn switched_off_behaves_like_before() {
+-        let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+-        let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+-        assert!(res.webrtc_sdp_answer.is_empty());
+-        // an IceCandidate is an unknown message, which closes the connection as before
+-        send_ice_from_controller(&mut ctl, "peer01", FP, CANDIDATE).await;
+-        assert!(ctl.closed_within(3000).await);
++        assert!(ph.socket_addr_v6.is_empty());
++        assert_eq!(ph.udp_port, 0);
+@@ -396,38 +140,0 @@ async fn switched_off_behaves_like_before() {
+-#[tokio::test]
+-async fn forced_relay_drops_the_offer() {
+-    let hbbs = Hbbs::start(&[("ALWAYS_USE_RELAY", "Y")], &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert!(ph.webrtc_sdp_offer.is_empty());
+-    assert_eq!(ph.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
+-}
+-
+-#[tokio::test]
+-async fn force_relay_travels_with_the_offer() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-    let mut req = punch_hole_request("peer01", &hbbs.key);
+-    req.webrtc_sdp_offer = offer();
+-    req.force_relay = true;
+-    req.nat_type = NatType::SYMMETRIC.into();
+-    ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert!(ph.force_relay);
+-    assert_eq!(ph.webrtc_sdp_offer, offer());
+-    // without an offer force_relay is not forwarded, like the original server
+-    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
+-    let mut req = punch_hole_request("peer01", &hbbs.key);
+-    req.force_relay = true;
+-    ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
+-    assert!(
+-        !peer
+-            .expect(3000, pick_punch_hole)
+-            .await
+-            .unwrap()
+-            .force_relay
+-    );
+-}
+-
+@@ -436,2 +143 @@ async fn websocket_offer_is_dropped() {
+-    use hbb_common::{futures_util::SinkExt, protobuf::Message as _};
+-    let hbbs = Hbbs::start(&[], &[]).await;
++    let hbbs = Hbbs::start(&[("WEBRTC", "Y")], &[]).await;
+@@ -442,2 +147,0 @@ async fn websocket_offer_is_dropped() {
+-    let mut req = punch_hole_request("peer01", &hbbs.key);
+-    req.webrtc_sdp_offer = offer();
+@@ -445 +149 @@ async fn websocket_offer_is_dropped() {
+-        msg(|m| m.set_punch_hole_request(req))
++        msg(|m| m.set_punch_hole_request(offer(&hbbs)))
+@@ -455,116 +158,0 @@ async fn websocket_offer_is_dropped() {
+-#[tokio::test]
+-async fn routes_end_with_the_controller_connection() {
+-    let Session { hbbs, ctl, ph, .. } = start_session(&[]).await;
+-    drop(ctl);
+-    tokio::time::sleep(Duration::from_millis(300)).await;
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    for _ in 0..17 {
+-        send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+-    }
+-    // every candidate misses now
+-    assert!(ice_conn.closed_within(3000).await);
+-}
+-
+-// Waits out the 60 s WebRTC route TTL while the controller keeps its connection.
+-#[tokio::test]
+-async fn routes_expire() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    for _ in 0..3 {
+-        tokio::time::sleep(Duration::from_secs(18)).await;
+-        // keeps the connection busy without refreshing the route
+-        send_ice_from_controller(&mut ctl, "peer01", FP, CANDIDATE).await;
+-        assert!(peer.expect(2000, pick_ice).await.is_some());
+-    }
+-    tokio::time::sleep(Duration::from_secs(8)).await;
+-    send_ice_from_controller(&mut ctl, "peer01", FP, CANDIDATE).await;
+-    assert!(peer.expect(1000, pick_ice).await.is_none());
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+-    assert!(ctl.expect(1000, pick_ice).await.is_none());
+-    // a late answer is not forwarded either
+-    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+-    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+-    assert!(res.webrtc_sdp_answer.is_empty());
+-}
+-
+-// A controlled side without the server's key cannot send its encrypted answer
+-// and replies nothing; the controller's re-sent request then goes without the
+-// offer, so the peer answers with a plain punch and the controller can relay.
+-#[tokio::test]
+-async fn unanswered_retries_lose_the_offer() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    assert!(!ph.webrtc_sdp_offer.is_empty());
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert!(!ph.webrtc_sdp_offer.is_empty());
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert!(ph.webrtc_sdp_offer.is_empty());
+-}
+-
+-#[tokio::test]
+-async fn answered_retries_keep_the_offer() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+-    assert!(ctl.expect(3000, pick_punch_hole_response).await.is_some());
+-    for _ in 0..3 {
+-        offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-        let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-        assert_eq!(ph.webrtc_sdp_offer, offer());
+-    }
+-}
+-
+-#[tokio::test]
+-async fn ipv6_controller_gets_answer_and_ice() {
+-    let hbbs = Hbbs::start(&[], &[]).await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    let loopback6: std::net::IpAddr = "::1".parse().unwrap();
+-    let addr = std::net::SocketAddr::new(loopback6, hbbs.port);
+-    let mut ctl = Tcp::connect_to(addr, &hbbs.pk, loopback6, Kx::V1).await;
+-    assert!(ctl.secured);
+-    offer_request(&hbbs, &mut ctl, "peer01", offer()).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert_eq!(ph.socket_addr.len(), 18);
+-    assert_eq!(ph.webrtc_sdp_offer, offer());
+-    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+-    let mut got_answer = false;
+-    let mut got_ice = false;
+-    while !(got_answer && got_ice) {
+-        match ctl
+-            .recv(3000)
+-            .await
+-            .expect("controller got too little")
+-            .union
+-        {
+-            Some(rendezvous_message::Union::PunchHoleResponse(r)) => {
+-                assert_eq!(r.webrtc_sdp_answer, answer());
+-                got_answer = true;
+-            }
+-            Some(rendezvous_message::Union::IceCandidate(c)) => {
+-                assert_eq!(c.candidate, CANDIDATE);
+-                got_ice = true;
+-            }
+-            other => panic!("unexpected {:?}", other),
+-        }
+-    }
+-    send_ice_from_controller(&mut ctl, "peer01", FP, CANDIDATE).await;
+-    assert!(peer.expect(3000, pick_ice).await.is_some());
+-}
+-
+@@ -573,4 +160,0 @@ async fn websocket_ice_candidate_closes_as_before() {
+-    use hbb_common::{
+-        futures_util::{SinkExt, StreamExt},
+-        protobuf::Message as _,
+-    };
+@@ -581,2 +164,0 @@ async fn websocket_ice_candidate_closes_as_before() {
+-    let mut c = ice(FP, CANDIDATE);
+-    c.id = "peer01".to_owned();
+@@ -584 +166,3 @@ async fn websocket_ice_candidate_closes_as_before() {
+-        msg(|m| m.set_ice_candidate(c)).write_to_bytes().unwrap(),
++        msg(|m| m.set_ice_candidate(ice()))
++            .write_to_bytes()
++            .unwrap(),
+@@ -599,93 +182,0 @@ async fn websocket_ice_candidate_closes_as_before() {
+-
+-#[tokio::test]
+-async fn switch_values_false_and_off_turn_features_off() {
+-    let hbbs = Hbbs::start(
+-        &[
+-            ("WEBRTC", "false"),
+-            ("IPV6_PUNCH", "off"),
+-            ("UDP_PUNCH", "0"),
+-        ],
+-        &[],
+-    )
+-    .await;
+-    let peer = Peer::register(&hbbs, "peer01").await;
+-    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+-    let mut req = punch_hole_request("peer01", &hbbs.key);
+-    req.webrtc_sdp_offer = offer();
+-    req.udp_port = 40000;
+-    req.socket_addr_v6 = mangle("[2001:db8::a]:40001".parse().unwrap());
+-    ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
+-    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+-    assert!(ph.webrtc_sdp_offer.is_empty());
+-    assert!(ph.socket_addr_v6.is_empty());
+-    assert_eq!(ph.udp_port, 0);
+-    for line in ["WEBRTC=N", "IPV6_PUNCH=N", "UDP_PUNCH=N"] {
+-        assert!(hbbs.log().contains(line), "{}", line);
+-    }
+-}
+-
+-// A WebRTC route keeps the controller's connection for ICE. Replies for its
+-// address can be forged by anyone; they must not queue up behind a controller
+-// that stopped reading. So the kept connection serves one response; after it
+-// only the ICE candidates of the route.
+-#[tokio::test]
+-async fn a_kept_connection_serves_one_response() {
+-    let Session {
+-        hbbs, mut ctl, ph, ..
+-    } = start_session(&[]).await;
+-    let relay_response = || {
+-        let mut rr = RelayResponse {
+-            socket_addr: ph.socket_addr.clone(),
+-            uuid: "u".to_owned(),
+-            relay_server: "relay.example:21117".to_owned(),
+-            version: "1.5.0".to_owned(),
+-            webrtc_sdp_answer: answer(),
+-            ..Default::default()
+-        };
+-        rr.set_id("peer01".to_owned());
+-        msg(|m| m.set_relay_response(rr))
+-    };
+-    for _ in 0..5 {
+-        let mut forged = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
+-        forged.send(&relay_response()).await;
+-    }
+-    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+-    let mut responses = 0;
+-    while let Some(m) = ctl.recv(700).await {
+-        if matches!(
+-            m.union,
+-            Some(rendezvous_message::Union::RelayResponse(_))
+-                | Some(rendezvous_message::Union::PunchHoleResponse(_))
+-        ) {
+-            responses += 1;
+-        }
+-    }
+-    assert_eq!(responses, 1);
+-    // the candidates still get through
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+-    assert!(ctl.expect(3000, pick_ice).await.is_some());
+-}
+-
+-// More candidates than the route's budget are dropped quietly; they do not
+-// count as misses and do not close the controller's signalling connection.
+-#[tokio::test]
+-async fn over_budget_candidates_keep_the_connection() {
+-    let Session {
+-        hbbs,
+-        peer,
+-        mut ctl,
+-        ph,
+-    } = start_session(&[]).await;
+-    for i in 0..160 {
+-        send_ice_from_controller(&mut ctl, "peer01", FP, &format!("c{}", i)).await;
+-    }
+-    let mut ice_conn = ice_connection(&hbbs).await;
+-    for i in 0..160 {
+-        send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, &format!("c{}", i)).await;
+-    }
+-    while ctl.expect(300, pick_ice).await.is_some() {}
+-    while peer.expect(300, pick_ice).await.is_some() {}
+-    assert!(!ctl.closed_within(500).await);
+-    assert!(!ice_conn.closed_within(100).await);
+-}

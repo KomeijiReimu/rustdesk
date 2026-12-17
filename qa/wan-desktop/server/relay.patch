@@ -1,0 +1,63 @@
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 0ec190acebf17b3638782a85ebb55995b30f896d..f117d12431b14bf020b6b011f9e166a5befac7c2 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -435 +435,3 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+-                    let mut peer = PEERS.lock().await.remove(&rf.uuid);
++                    // Lookup and registration must be atomic when both ends arrive together.
++                    let mut peers = PEERS.lock().await;
++                    let mut peer = peers.remove(&rf.uuid);
+@@ -436,0 +439 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
++                        drop(peers);
+@@ -452,0 +456,2 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
++                        peers.insert(rf.uuid.clone(), Box::new(stream));
++                        drop(peers);
+@@ -454 +458,0 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+-                        PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
+@@ -647,0 +652,46 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{future::Future, task::Context};
++
++    #[tokio::test]
++    async fn simultaneous_relay_requests_exchange_data() {
++        let mut request = RendezvousMessage::new();
++        request.set_request_relay(RequestRelay {
++            uuid: "concurrent-pair".into(),
++            licence_key: "test".into(),
++            ..Default::default()
++        });
++        let endpoint = |port| {
++            let addr = SocketAddr::from(([127, 0, 0, 1], port));
++            let (client, server) = tokio::io::duplex(1024);
++            let server = FramedStream::from(server, addr);
++            let task = make_pair_(server, addr, "test", Limiter::new(1_000_000.));
++            (FramedStream::from(client, addr), Box::pin(task))
++        };
++        let (mut left, mut a) = endpoint(1);
++        let (mut right, mut b) = endpoint(2);
++        for side in [&mut left, &mut right] {
++            side.send(&request).await.unwrap();
++            side.set_raw();
++        }
++
++        // Queue both requests before either can claim the same pairing slot.
++        let lock = PEERS.lock().await;
++        let mut cx = Context::from_waker(hbb_common::futures_util::task::noop_waker_ref());
++        assert!(a.as_mut().poll(&mut cx).is_pending());
++        assert!(b.as_mut().poll(&mut cx).is_pending());
++        drop(lock);
++        let first = tokio::spawn(a);
++        let second = tokio::spawn(b);
++        left.send_raw(vec![1]).await.unwrap();
++        right.send_raw(vec![2]).await.unwrap();
++        for (client, expected) in [(&mut left, 2), (&mut right, 1)] {
++            let data = timeout(1000, client.next()).await.unwrap();
++            assert_eq!(data.transpose().unwrap().as_deref(), Some(&[expected][..]));
++        }
++        first.abort();
++        second.abort();
++    }
++}
