@@ -1984,6 +1984,13 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 current.scale,
             );
         }
+        #[cfg(feature = "flutter")]
+        if let Some(control) = self.recovery.as_ref().filter(|_| pi.other_remote_sessions || !pi.inherited_privacy_impl.is_empty()) {
+            control.ui.push_event("update_privacy_mode", &[("inherited", &pi.inherited_privacy_impl)], &[]);
+        } else {
+            self.update_privacy_mode();
+        }
+        #[cfg(not(feature = "flutter"))]
         self.update_privacy_mode();
         // Clear audit_guid when connection is established successfully
         *self.audit_guid.lock().unwrap() = String::new();

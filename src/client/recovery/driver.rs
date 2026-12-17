@@ -16,7 +16,7 @@ use std::{
 type Request = (Action, u32);
 
 pub(crate) struct Controller {
-    ui: FlutterHandler,
+    pub(crate) ui: FlutterHandler,
     can_relay: bool,
     state: Mutex<State>,
     tx: mpsc::UnboundedSender<Request>,

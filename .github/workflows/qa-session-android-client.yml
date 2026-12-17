@@ -1,0 +1,136 @@
+name: Android synthetic playback on candidate APK
+
+'on':
+  push:
+    branches: [qa/session-fixes-1559-android-client01]
+
+permissions:
+  contents: read
+
+jobs:
+  android-client:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/session-fixes-1559-android-client01' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_VERSION: '1.75.0'
+      CARGO_NDK_VERSION: '3.1.2'
+      NDK_VERSION: r28c
+      VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+      VCPKG_CMAKE_VERSION: '4.3.0'
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - name: Require hosted KVM
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify the flattened candidate tree and supplied inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          common=903efcea31b1568cb81c4cd5531f2d70a3e453f0
+          test "$(git rev-parse HEAD:libs/hbb_common)" = "$common"
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$common"
+          test ! -e flutter/android/key.properties
+          additions=(
+            .github/workflows/qa-session-android-client.yml
+            .qa/client/{build.sh,emulator.sh,playback.py}
+            src/bridge_generated{,.io}.rs
+            flutter/lib/generated_bridge{,.freezed}.dart
+          )
+          for file in "${additions[@]}"; do test -s "$file" && test ! -L "$file" || exit 1; done
+          tree=$(
+            set -e
+            export GIT_INDEX_FILE="$RUNNER_TEMP/candidate.index"
+            git read-tree HEAD
+            git update-index --force-remove -- "${additions[@]}"
+            git write-tree
+          )
+          test "$tree" = ce0fc0995cfa96112541f58e12cfc9a99484ebb9
+          echo "QA: $GITHUB_SHA; candidate: e456e36164936d431244944536e7d83babfac6f7; tree: $tree; common: $common"
+          sha256sum "${additions[@]}" libs/base/protos/message.proto
+          sha256sum -c <<'SHA256'
+          85ca848736f460a818daeea572a3c9f11c72bba06252c36776c3a6d3ac6fe7f0  Cargo.lock
+          7cc8954805c2d98afea0f46285b6b21c6fd3b19e8b7780bf6b70baaade928f7a  flutter/pubspec.lock
+          8d5ff63c3955550ac1581bf6432d4c53359b7941d987d71b5d72f06e009b6ba8  src/bridge_generated.rs
+          b705b2fad47d1b908c92949a83943464a009ff511783d5a931fbd1a27d916c88  src/bridge_generated.io.rs
+          302a3625b30879aba80a8b3f58dc13da9c02bada34516088434e3de04bd9b9b6  flutter/lib/generated_bridge.dart
+          6b81314df38bd81ebcc3a80a806f33ef06a8acff62750f63ace2092ba19863e3  flutter/lib/generated_bridge.freezed.dart
+          SHA256
+          git diff --exit-code --name-only --ignore-submodules=untracked HEAD --
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Install native and synthetic playback dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl gcc-multilib git g++ g++-multilib \
+            libayatana-appindicator3-dev libasound2-dev libc6-dev libclang-dev libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev \
+            libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev \
+            libxfixes-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget \
+            python3-protobuf protobuf-compiler python3-pil ffmpeg libvpx-dev
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+          cache: false
+
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
+
+      - name: Assemble and attest the ephemeral x86_64 test APK and prepare clientqa
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_BINARY_SOURCES: clear
+        run: bash .qa/client/build.sh
+
+      - name: Run synthetic playback inside a loopback-only network namespace
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cd "$RUNNER_TEMP"
+          sudo chown "$(id -un)" /dev/kvm
+          sudo unshare --net -- /bin/bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups --no-new-privs env -i \
+              HOME="$3" USER="$4" ANDROID_HOME="$5" ANDROID_SDK_ROOT="$5" ANDROID_USER_HOME="$3/.android" \
+              ANDROID_EMULATOR_HOME="$3/.android" ANDROID_AVD_HOME="$3/.android/avd" TMPDIR="$6" \
+              PATH="$5/emulator:$5/platform-tools:/usr/bin:/bin" LANG=C.UTF-8 bash ./emulator.sh
+          ' ns "$(id -u)" "$(id -g)" "$HOME" "$(id -un)" "$ANDROID_HOME" "$RUNNER_TEMP"

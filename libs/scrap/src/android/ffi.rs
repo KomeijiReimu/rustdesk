@@ -23,7 +23,7 @@ lazy_static! {
     static ref JVM: RwLock<Option<JavaVM>> = RwLock::new(None);
     static ref MAIN_SERVICE_CTX: RwLock<Option<GlobalRef>> = RwLock::new(None); // MainService -> video service / audio service / info
     static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);
-    static ref VIDEO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("video", MAX_VIDEO_FRAME_TIMEOUT));
+    static ref VIDEO_RAW: Mutex<VideoRaw> = Mutex::new(VideoRaw::new());
     static ref AUDIO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("audio", MAX_AUDIO_FRAME_TIMEOUT));
     static ref NDK_CONTEXT_INITED: Mutex<bool> = Default::default();
     static ref MEDIA_CODEC_INFOS: RwLock<Option<MediaCodecInfos>> = RwLock::new(None);
@@ -93,8 +93,93 @@ impl FrameRaw {
     }
 }
 
-pub fn get_video_raw<'a>(dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
-    VIDEO_RAW.lock().ok()?.take(dst, last)
+struct VideoRaw {
+    frame: FrameRaw,
+    size: (usize, usize),
+}
+
+impl VideoRaw {
+    fn new() -> Self {
+        Self {
+            frame: FrameRaw::new("video", MAX_VIDEO_FRAME_TIMEOUT),
+            size: (0, 0),
+        }
+    }
+
+    // Safety: the RGBA pixels up to `limit` must remain readable for this call.
+    // Android does not guarantee that padding after the last pixel is mapped.
+    unsafe fn update(
+        &mut self,
+        data: *const u8,
+        limit: usize,
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Option<()> {
+        let row_bytes = width.checked_mul(4)?;
+        if !self.frame.enable || row_bytes == 0 || stride < row_bytes {
+            return None;
+        }
+        let len = height
+            .checked_sub(1)?
+            .checked_mul(stride)?
+            .checked_add(row_bytes)?;
+        if len > limit {
+            return None;
+        }
+        let frame = &mut self.frame;
+        frame.ready = false;
+        frame.data.clear();
+        frame.data.try_reserve(row_bytes * height).ok()?;
+        if stride == row_bytes {
+            frame
+                .data
+                .extend_from_slice(std::slice::from_raw_parts(data, len));
+        } else {
+            for y in 0..height {
+                let row = std::slice::from_raw_parts(data.add(y * stride), row_bytes);
+                frame.data.extend_from_slice(row);
+            }
+        }
+        self.size = (width, height);
+        frame.ready = true;
+        frame.last_update = Instant::now();
+        Some(())
+    }
+}
+
+pub fn get_video_raw(dst: &mut Vec<u8>, last: &mut Vec<u8>, size: (usize, usize)) -> Option<()> {
+    let mut video = VIDEO_RAW.lock().ok()?;
+    if video.size != size {
+        return None;
+    }
+    video.frame.take(dst, last)
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+
+    #[test]
+    fn packs_rgba_without_last_row_padding() {
+        let mut video = VideoRaw::new();
+        video.frame.set_enable(true);
+        let src = [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8];
+        unsafe { video.update(src.as_ptr(), src.len(), 1, 2, 8) }.unwrap();
+        let mut dst = Vec::new();
+        video.frame.take(&mut dst, &mut Vec::new()).unwrap();
+        assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn rejects_incomplete_rgba_rows() {
+        let mut video = VideoRaw::new();
+        video.frame.set_enable(true);
+        let src = [0; 16];
+        assert!(unsafe { video.update(src.as_ptr(), 11, 1, 2, 8) }.is_none());
+        assert!(unsafe { video.update(src.as_ptr(), 16, 2, 2, 4) }.is_none());
+        assert!(unsafe { video.update(src.as_ptr(), 16, 2, 0, 8) }.is_none());
+    }
 }
 
 pub fn get_audio_raw<'a>(dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
@@ -114,12 +199,37 @@ pub extern "system" fn Java_ffi_FFI_onVideoFrameUpdate(
     env: JNIEnv,
     _class: JClass,
     buffer: JObject,
+    limit: i32,
+    width: i32,
+    height: i32,
+    row_stride: i32,
 ) {
+    if limit <= 0 || width <= 0 || height <= 0 || row_stride <= 0 {
+        return;
+    }
     let jb = JByteBuffer::from(buffer);
-    if let Ok(data) = env.get_direct_buffer_address(&jb) {
-        if let Ok(len) = env.get_direct_buffer_capacity(&jb) {
-            VIDEO_RAW.lock().unwrap().update(data, len);
-        }
+    let (Ok(data), Ok(capacity)) = (
+        env.get_direct_buffer_address(&jb),
+        env.get_direct_buffer_capacity(&jb),
+    ) else {
+        return;
+    };
+    if data.is_null() || limit as usize > capacity {
+        return;
+    }
+    // MainService holds the Image and excludes reader.close() until we return.
+    let mut video = VIDEO_RAW.lock().unwrap();
+    let updated = unsafe {
+        video.update(
+            data,
+            limit as usize,
+            width as usize,
+            height as usize,
+            row_stride as usize,
+        )
+    };
+    if updated.is_none() {
+        log::trace!("Dropped unavailable Android screen frame");
     }
 }
 
@@ -170,7 +280,7 @@ pub extern "system" fn Java_ffi_FFI_setFrameRawEnable(
         let name: String = name.into();
         let value = value.eq(&1);
         if name.eq("video") {
-            VIDEO_RAW.lock().unwrap().set_enable(value);
+            VIDEO_RAW.lock().unwrap().frame.set_enable(value);
         } else if name.eq("audio") {
             AUDIO_RAW.lock().unwrap().set_enable(value);
         }

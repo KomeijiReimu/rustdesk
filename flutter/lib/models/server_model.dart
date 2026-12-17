@@ -132,6 +132,10 @@ class ServerModel with ChangeNotifier {
 
   WeakReference<FFI> parent;
 
+  // The old Linux CM can still receive client updates while closeAll drains.
+  bool get isCmClosing =>
+      isLinux && desktopType == DesktopType.cm && parent.target?.closed == true;
+
   ServerModel(this.parent) {
     _emptyIdShow = translate("Generating ...");
     _serverId = IDTextEditingController(text: _emptyIdShow);
@@ -152,6 +156,7 @@ class ServerModel with ChangeNotifier {
     timerCallback() async {
       final connectionStatus =
           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+      if (isCmClosing) return;
       final statusNum = connectionStatus['status_num'] as int;
       if (statusNum != _connectStatus) {
         _connectStatus = statusNum;
@@ -160,6 +165,7 @@ class ServerModel with ChangeNotifier {
 
       if (desktopType == DesktopType.cm) {
         final res = await bind.cmCheckClientsLength(length: _clients.length);
+        if (isCmClosing) return;
         if (res != null) {
           debugPrint("clients not match!");
           updateClientState(res);
@@ -498,6 +504,7 @@ class ServerModel with ChangeNotifier {
   updateClientState([String? json]) async {
     if (isTest) return;
     var res = await bind.cmGetClientsState();
+    if (isCmClosing) return;
     List<dynamic> clientsJson;
     try {
       clientsJson = jsonDecode(res);
@@ -533,6 +540,7 @@ class ServerModel with ChangeNotifier {
   }
 
   void addConnection(Map<String, dynamic> evt) {
+    if (isCmClosing) return;
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
       if (client.authorized) {
@@ -541,6 +549,8 @@ class ServerModel with ChangeNotifier {
         if (index < 0) {
           _clients.add(client);
         } else {
+          _clients[index].sessionDrop = client.sessionDrop;
+          _clients[index].sessionDropSend = client.sessionDropSend;
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             notifyListeners();
@@ -552,6 +562,8 @@ class ServerModel with ChangeNotifier {
       } else {
         final index = _clients.indexWhere((c) => c.id == client.id);
         if (index >= 0) {
+          _clients[index].sessionDrop = client.sessionDrop;
+          _clients[index].sessionDropSend = client.sessionDropSend;
           _clients[index].privacyMode = client.privacyMode;
           notifyListeners();
           return;
@@ -586,12 +598,12 @@ class ServerModel with ChangeNotifier {
         onTap: () {},
         page: desktop.buildConnectionCard(client)));
     Future.delayed(Duration.zero, () async {
-      if (!hideCm) windowOnTop(null);
+      if (!hideCm && !isCmClosing) windowOnTop(null);
     });
     // Only do the hidden task when on Desktop.
     if (client.authorized && isDesktop) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
-        if (!hideCm) windowManager.minimize();
+        if (!hideCm && !isCmClosing) windowManager.minimize();
         cmHiddenTimer = null;
       });
     }
@@ -820,6 +832,8 @@ class Client {
   bool clipboard = false;
   bool audio = false;
   bool file = false;
+  bool sessionDrop = false;
+  bool sessionDropSend = false;
   bool restart = false;
   bool recording = false;
   bool blockInput = false;
@@ -849,6 +863,8 @@ class Client {
     clipboard = json['clipboard'];
     audio = json['audio'];
     file = json['file'];
+    sessionDrop = json['session_drop'] ?? false;
+    sessionDropSend = json['session_drop_send'] ?? false;
     restart = json['restart'];
     recording = json['recording'];
     blockInput = json['block_input'];
@@ -874,6 +890,8 @@ class Client {
     data['clipboard'] = clipboard;
     data['audio'] = audio;
     data['file'] = file;
+    data['session_drop'] = sessionDrop;
+    data['session_drop_send'] = sessionDropSend;
     data['restart'] = restart;
     data['recording'] = recording;
     data['block_input'] = blockInput;
