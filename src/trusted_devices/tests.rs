@@ -79,6 +79,23 @@ fn legacy_proof(hwid: &[u8], info: &DeviceInfo, supports_v2: bool) -> host::Logi
 #[hbb_common::tokio::test]
 async fn password_and_configuration_revocation_gate_real_persisted_grants() {
     let mut options = configure();
+    let approvals = crate::client::wan_route::APPROVALS;
+    let mut stale = Config2::get();
+    stale.options.insert(
+        approvals.into(),
+        r#"{"private.example:21116":{"pin":"old","methods":1}}"#.into(),
+    );
+    Config::set_option(approvals.into(), "{}".into());
+    config::update_options(stale.options.clone()).await.unwrap();
+    assert_eq!(Config::get_option(approvals), "{}");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        config::sync_config(Config::get(), stale.clone()).unwrap();
+        assert_eq!(Config::get_option(approvals), "{}");
+    }
+    config::set_config2(stale).unwrap();
+    assert_eq!(Config::get_option(approvals), "{}");
+    Config::set_option(approvals.into(), String::new());
     #[cfg(windows)]
     crate::ipc::config_tests::ipc_preserves_reg_recovery()
         .await
