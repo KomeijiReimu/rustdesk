@@ -1,0 +1,271 @@
+name: Isolated Linux WAN desktop wan-desktop-5670b4b9baf7-combo
+'on':
+  push:
+    branches:
+    - qa/wan-desktop-5670b4b9baf7-combo
+permissions:
+  contents: read
+  actions: read
+env:
+  RUST_VERSION: '1.75'
+  FLUTTER_VERSION: 3.24.5
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VERSION: 1.5.5
+  VCPKG_BINARY_SOURCES: clear
+jobs:
+  linux:
+    name: build rustdesk linux ${{ matrix.job.target }}
+    runs-on: ${{ matrix.job.on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - arch: x86_64
+          target: x86_64-unknown-linux-gnu
+          distro: ubuntu18.04
+          deb_arch: amd64
+          vcpkg-triplet: x64-linux
+          'on': ubuntu-22.04
+    steps:
+    - name: Maximize build space
+      run: "sudo rm -rf /opt/ghc\nsudo rm -rf /usr/local/lib/android\nsudo rm -rf /usr/share/dotnet\nsudo apt-get update -y\nsudo apt-get install -y nasm\nif [[ \"${{ matrix.job.arch }}\" == \"x86_64\"\
+        \ ]]; then\n  sudo apt-get install -y qemu-user-static\nfi\n"
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+        ref: 5670b4b9baf7491f09a1245c81d2be8afbba459d
+    - name: Verify product and recursive submodule revisions
+      shell: bash
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 5670b4b9baf7491f09a1245c81d2be8afbba459d
+
+        test "$(git -C libs/hbb_common rev-parse HEAD)" = 903efcea31b1568cb81c4cd5531f2d70a3e453f0
+
+        git submodule status --recursive | tee submodules.log
+
+        if grep -E ''^[-+U]'' submodules.log; then exit 1; fi
+
+        '
+    - name: Set Swap Space
+      uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c
+      with:
+        swap-size-gb: 12
+    - name: Free Space
+      run: 'df -h
+
+        free -m
+
+        '
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Save Rust toolchain version
+      run: 'RUST_TOOLCHAIN_VERSION=$(cargo --version | awk ''{print $2}'')
+
+        echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
+
+        '
+    - name: Disable rust bridge build
+      run: '# only build cdylib
+
+        sed -i  "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
+
+        '
+    - name: Restore bridge files
+      shell: bash
+      run: "python3 -IB - <<'PY'\nimport hashlib, json, os, subprocess\nfrom pathlib import Path\nfrom zipfile import ZipFile\narchive = Path(os.environ['RUNNER_TEMP']) / 'wan-bridge.zip'\napi = 'repos/KomeijiReimu/rustdesk/actions/artifacts/17025125639'\n\
+        meta = json.loads(subprocess.check_output(['gh', 'api', api], timeout=45))\nassert (meta['id'], meta['name'], meta['size_in_bytes'], meta['expired']) == (17025125639, 'bridge-artifact', 80844, False)\n\
+        assert (meta['workflow_run']['id'], meta['workflow_run']['head_sha']) == (49849830798, '72821e6a85e5b3fc34f9af986f1846e61c0d185e')\nassert meta['digest'] == 'sha256:8774300f5579ee2bbbf32d29b59b1a9afa72c5ece6e0772f8ae89f29c5ea0a8f'\n\
+        with archive.open('xb') as output:\n    subprocess.run(['gh', 'api', api + '/zip'], stdout=output, check=True, timeout=90)\nassert hashlib.sha256(archive.read_bytes()).hexdigest() == '8774300f5579ee2bbbf32d29b59b1a9afa72c5ece6e0772f8ae89f29c5ea0a8f'\n\
+        with ZipFile(archive) as z:\n    files = ['src/bridge_generated.rs', 'src/bridge_generated.io.rs', 'flutter/lib/generated_bridge.dart', 'flutter/lib/generated_bridge.freezed.dart', 'flutter/macos/Runner/bridge_generated.h',\
+        \ 'flutter/ios/Runner/bridge_generated.h']\n    assert sorted(i.filename for i in z.infolist() if not i.is_dir()) == sorted(files)\n    for name in files:\n        data = z.read(name)\n        assert\
+        \ data\n        Path(name).write_bytes(data)\nprint('Verified bridge-artifact 17025125639 from run 49849830798: 8774300f5579ee2bbbf32d29b59b1a9afa72c5ece6e0772f8ae89f29c5ea0a8f')\nPY\n"
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Setup vcpkg with Github Actions binary cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: /opt/artifacts/vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: true
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: clear
+      run: "sudo apt install -y libva-dev && apt show libva-dev\nif ! $VCPKG_ROOT/vcpkg \\\n  install \\\n  --triplet ${{ matrix.job.vcpkg-triplet }} \\\n  --x-install-root=\"$VCPKG_ROOT/installed\"; then\n\
+        \  find \"${VCPKG_ROOT}/\" -name \"*.log\" | while read -r _1; do\n    echo \"$_1:\"\n    echo \"======\"\n    cat \"$_1\"\n    echo \"======\"\n    echo \"\"\n  done\n  exit 1\nfi\nhead -n 100\
+        \ \"${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log\" || true\n"
+      shell: bash
+    - name: Restore bridge files
+      shell: bash
+      run: "python3 -IB - <<'PY'\nimport hashlib, json, os, subprocess\nfrom pathlib import Path\nfrom zipfile import ZipFile\narchive = Path(os.environ['RUNNER_TEMP']) / 'wan-bridge.zip'\nassert hashlib.sha256(archive.read_bytes()).hexdigest()\
+        \ == '8774300f5579ee2bbbf32d29b59b1a9afa72c5ece6e0772f8ae89f29c5ea0a8f'\nwith ZipFile(archive) as z:\n    files = ['src/bridge_generated.rs', 'src/bridge_generated.io.rs', 'flutter/lib/generated_bridge.dart',\
+        \ 'flutter/lib/generated_bridge.freezed.dart', 'flutter/macos/Runner/bridge_generated.h', 'flutter/ios/Runner/bridge_generated.h']\n    assert sorted(i.filename for i in z.infolist() if not i.is_dir())\
+        \ == sorted(files)\n    for name in files:\n        data = z.read(name)\n        assert data\n        Path(name).write_bytes(data)\nprint('Verified bridge-artifact 17025125639 from run 49849830798:\
+        \ 8774300f5579ee2bbbf32d29b59b1a9afa72c5ece6e0772f8ae89f29c5ea0a8f')\nPY\n"
+    - name: Build libdrmtap
+      run: "sudo apt-get install -y meson ninja-build pkg-config \\\n  libdrm-dev libegl1-mesa-dev libgles2-mesa-dev\npython3 - <<'PY'\nimport importlib.util, sys\nspec = importlib.util.spec_from_file_location(\"\
+        b\", \"build.py\")\nb = importlib.util.module_from_spec(spec)\nsys.argv = [\"build.py\"]\nspec.loader.exec_module(b)\nprint(f\"::notice::built {b.build_libdrmtap_so()}\")\nPY\n"
+      shell: bash
+    - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8
+      name: Build rustdesk
+      id: vcpkg
+      with:
+        arch: ${{ matrix.job.arch }}
+        distro: ${{ matrix.job.distro }}
+        githubToken: ''
+        setup: 'ls -l "${PWD}"
+
+          ls -l /opt/artifacts/vcpkg/installed
+
+          '
+        dockerRunArgs: '--volume "${PWD}:/workspace"
+
+          --volume "/opt/artifacts:/opt/artifacts"
+
+          '
+        shell: /bin/bash
+        install: "apt-get update -y\necho -e \"installing deps\"\napt-get install -y \\\n   build-essential \\\n   clang \\\n   cmake \\\n   curl \\\n   gcc \\\n   git \\\n   g++ \\\n   libayatana-appindicator3-dev\
+          \ \\\n   libasound2-dev \\\n   libclang-10-dev \\\n   libgstreamer1.0-dev \\\n   libgstreamer-plugins-base1.0-dev \\\n   libgtk-3-dev \\\n   libpulse-dev \\\n   libva-dev \\\n   libxcb-randr0-dev\
+          \ \\\n   libxcb-shape0-dev \\\n   libxcb-xfixes0-dev \\\n   libxdo-dev \\\n   libxfixes-dev \\\n   llvm-10-dev \\\n   nasm \\\n   ninja-build \\\n   pkg-config \\\n   tree \\\n   python3 \\\n\
+          \   rpm \\\n   unzip \\\n   wget \\\n   xz-utils \\\n   libssl-dev\n# we have libopus compiled by us.\napt-get remove -y libopus-dev || true\n# output devs\nls -l ./\ntree -L 3 /opt/artifacts/vcpkg/installed\n"
+        run: "# disable git safe.directory\ngit config --global --add safe.directory \"*\"\n# rust\npushd /opt\n# do not use rustup, because memory overflow in qemu\nwget -O rust.tar.gz https://static.rust-lang.org/dist/rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{\
+          \ matrix.job.target }}.tar.gz\n# From static.rust-lang.org/dist/channel-rust-<version>.toml; a new Rust version or target needs its line.\ncase rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target\
+          \ }} in\n  rust-1.75.0-x86_64-unknown-linux-gnu) RUST_SHA256=473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6 ;;\n  rust-1.75.0-aarch64-unknown-linux-gnu) RUST_SHA256=30828cd904fcfb47f1ac43627c7033c903889ea4aca538f53dcafbb3744a9a73\
+          \ ;;\nesac\necho \"${RUST_SHA256:?no pinned SHA-256 for this Rust tarball}  rust.tar.gz\" | sha256sum -c - || exit 1\ntar -zxvf rust.tar.gz > /dev/null && rm rust.tar.gz\ncd rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{\
+          \ matrix.job.target }} && ./install.sh\nrm -rf rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}\n# edit config\nmkdir -p ~/.cargo/\necho \"\"\"\n  [source.crates-io]\n  registry =\
+          \ 'https://github.com/rust-lang/crates.io-index'\n\"\"\" > ~/.cargo/config\ncat ~/.cargo/config\n# start build\npushd /workspace\nexport VCPKG_ROOT=/opt/artifacts/vcpkg\n# use the .so built on\
+          \ the runner; build.py checks it is the pinned checkout\nexport DRMTAP_PREBUILT_DIR=/workspace/third_party/libdrmtap/build-pkg\nif [[ \"${{ matrix.job.arch }}\" == \"aarch64\" ]]; then\n  export\
+          \ JOBS=\"--jobs 3\"\nelse\n  export JOBS=\"\"\nfi\necho $JOBS\ncargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release\nrm -rf target/release/deps\
+          \ target/release/build\nrm -rf ~/.cargo\n\n# Setup Flutter\n# disable git safe.directory\ngit config --global --add safe.directory \"*\"\npushd /workspace\ncase ${{ matrix.job.arch }} in\n  aarch64)\n\
+          \    export PATH=/opt/flutter-elinux/bin:$PATH\n    sed -i \"s/flutter build linux --release/flutter-elinux build linux --verbose/g\" ./build.py\n    sed -i \"s/x64\\/release/arm64\\/release/g\"\
+          \ ./build.py\n  ;;\n  x86_64)\n    export PATH=/opt/flutter/bin:$PATH\n  ;;\nesac\npopd\npushd /opt\nwget https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${{\
+          \ env.FLUTTER_VERSION }}-stable.tar.xz\n# From flutter_infra_release/releases/releases_linux.json; a new FLUTTER_VERSION needs its line.\ncase ${{ env.FLUTTER_VERSION }} in\n  3.24.5) FLUTTER_SHA256=a7c82f551a9eae018e078f6bb186171e5a77920d35a3d75a61d9a593d0a9e4ae\
+          \ ;;\nesac\necho \"${FLUTTER_SHA256:?no pinned SHA-256 for this Flutter tarball}  flutter_linux_${{ env.FLUTTER_VERSION }}-stable.tar.xz\" | sha256sum -c - || exit 1\ntar xf flutter_linux_${{\
+          \ env.FLUTTER_VERSION }}-stable.tar.xz\ncase ${{ matrix.job.arch }} in\n  aarch64)\n    # clone repo and reset to flutter ${{ env.FLUTTER_VERSION }}, by commit because a tag can be moved\n   \
+          \ case ${{ env.FLUTTER_VERSION }} in\n      3.24.5) ELINUX_COMMIT=ac5e8387cdeadece7ed747d99da24d02adb354a6 ;;\n    esac\n    git clone https://github.com/sony/flutter-elinux.git || true\n    pushd\
+          \ flutter-elinux\n      git fetch\n      git reset --hard \"${ELINUX_COMMIT:?no pinned flutter-elinux commit for this FLUTTER_VERSION}\" || exit 1\n      bin/flutter-elinux doctor -v\n      bin/flutter-elinux\
+          \ precache --linux\n    popd\n    cp -R flutter/bin/cache/artifacts/engine/linux-x64/shader_lib flutter-elinux/flutter/bin/cache/artifacts/engine/linux-arm64\n    rm -rf flutter\n  ;;\n  x86_64)\n\
+          \    flutter doctor -v\n  ;;\nesac\n\nif [[ \"3.24.5\" == ${{ env.FLUTTER_VERSION }} ]]; then\n  case ${{ matrix.job.arch }} in\n    aarch64)\n      pushd /opt/flutter-elinux/flutter\n    ;;\n\
+          \    x86_64)\n      pushd /opt/flutter\n    ;;\n  esac\n  git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff\n  popd\nfi\n\n# build flutter\npushd\
+          \ /workspace\nexport CARGO_INCREMENTAL=0\nexport DEB_ARCH=${{ matrix.job.deb_arch }}\npushd flutter\ncase ${{ matrix.job.arch }} in\n  aarch64)\n    flutter-elinux pub get --enforce-lockfile ||\
+          \ exit 1\n  ;;\n  x86_64)\n    flutter pub get --enforce-lockfile || exit 1\n  ;;\nesac\npopd\npython3 ./build.py --flutter --skip-cargo\nfor name in rustdesk*??.deb; do\n  mv \"$name\" \"${name%%.deb}-${{\
+          \ matrix.job.arch }}.deb\"\ndone\n"
+    - name: Check the deb carries libdrmtap
+      run: "set -euo pipefail\n# Resolve by glob, not from env.VERSION: build.py names the deb from Cargo.toml, so a\n# hardcoded name fails with a bare exit 1 the first time those two drift.\nshopt -s\
+        \ nullglob\ndebs=(rustdesk-*-${{ matrix.job.arch }}.deb)\nif [ \"${#debs[@]}\" -ne 1 ]; then\n  echo \"::error::expected one rustdesk-*-${{ matrix.job.arch }}.deb, found ${#debs[@]}: ${debs[*]-none}\"\
+        \n  exit 1\nfi\ndeb=\"${debs[0]}\"\ncontents=\"$(dpkg -c \"$deb\")\"\nif [[ ! \"$contents\" =~ usr/lib/rustdesk/libdrmtap\\.so\\.0\\.[0-9]+\\.[0-9]+ ]]; then\n  echo \"::error::$deb has no versioned\
+        \ libdrmtap.so.0.x.y\"\n  exit 1\nfi\nif [[ \"$contents\" != *\"usr/lib/rustdesk/libdrmtap.so.0 ->\"* ]]; then\n  echo \"::error::$deb has no libdrmtap.so.0 soname symlink\"\n  exit 1\nfi\ndpkg-deb\
+        \ -R \"$deb\" \"$RUNNER_TEMP/wan-deb\"\nif ! grep -qF /usr/lib/rustdesk/libdrmtap.so.0 \"$RUNNER_TEMP/wan-deb\"/usr/share/rustdesk/lib/librustdesk.so; then\n  echo \"::error::$deb was not built\
+        \ with the drm feature\"\n  exit 1\nfi\n"
+      shell: bash
+    - name: Bind QA payload to the product SHA
+      shell: bash
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 5670b4b9baf7491f09a1245c81d2be8afbba459d
+
+        test "$(git -C libs/hbb_common rev-parse HEAD)" = 903efcea31b1568cb81c4cd5531f2d70a3e453f0
+
+        test -s rustdesk-1.5.5-x86_64.deb
+
+        test "$(dpkg-deb -f rustdesk-1.5.5-x86_64.deb Architecture)" = amd64
+
+        git rev-parse HEAD > build-sha.txt
+
+        sha256sum rustdesk-1.5.5-x86_64.deb | cut -d '' '' -f 1 | tee deb-sha256.txt
+
+        '
+    - name: Upload Linux QA build
+      id: candidate
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: wan-desktop-linux-x64
+        path: 'rustdesk-1.5.5-x86_64.deb
+
+          build-sha.txt
+
+          deb-sha256.txt
+
+          '
+        if-no-files-found: error
+        retention-days: 3
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-desktop-5670b4b9baf7-combo'
+    outputs:
+      archive: ${{ steps.candidate.outputs.artifact-id }}
+  desktop:
+    runs-on: ubuntu-24.04
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-desktop-5670b4b9baf7-combo'
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        sparse-checkout: qa/wan-desktop
+    - name: Check the same-run QA build, zip and DEB hashes
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARCHIVE_ID: ${{ needs.linux.outputs.archive }}
+      run: /usr/bin/python3 -IBu qa/wan-desktop/qa_acquire.py
+    - name: Prepare X11, network namespaces and server dependencies
+      run: "set -euo pipefail\nsudo apt-get -o Acquire::Retries=2 update\nsudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n  git curl ca-certificates\
+        \ unzip build-essential pkg-config libssl-dev libx11-dev libsodium-dev protobuf-compiler \\\n  python3-cryptography python3-xlib python3-pil tesseract-ocr tesseract-ocr-eng xauth xvfb x11-utils\
+        \ openbox dbus-daemon dbus-x11 fonts-dejavu-core \\\n  nftables iproute2 libgl1-mesa-dri libglx-mesa0 libegl1 libgles2 libglu1-mesa libgl1 \\\n  libgtk-3-0t64 libxdo3 libxcb-randr0 libxcb-shape0\
+        \ libxcb-xfixes0 libxfixes3 libxtst6 \\\n  libasound2t64 libsystemd0 libva2 libva-drm2 libva-x11-2 libpulse0 libayatana-appindicator3-1 \\\n  libgstreamer-plugins-base1.0-0 gstreamer1.0-pipewire\
+        \ libvulkan1 mesa-vulkan-drivers\nbash qa/wan-desktop/prepare.sh\n"
+      id: prepared
+    - name: Installed root CLI and user IPC authorization isolation
+      id: profile
+      run: bash qa/wan-desktop/launch.sh profile
+    - name: Select pinned server compiler
+      if: ${{ !cancelled() && (success() || steps.profile.outcome == 'failure') }}
+      id: compiler
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: 1.100.1
+    - name: Build pinned candidate hbbs and independent atomic-pairing hbbr
+      id: servers
+      if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+      env:
+        RUSTUP_TOOLCHAIN: 1.100.1
+        SODIUM_USE_PKG_CONFIG: '1'
+      run: 'set -euo pipefail
+
+        bash qa/wan-desktop/server/prepare.sh
+
+        sudo install -m 0755 "$RUNNER_TEMP/qa-servers/hbbs" "$RUNNER_TEMP/qa-servers/hbbr" /opt/rd-qa/
+
+        sha256sum /opt/rd-qa/hbbs /opt/rd-qa/hbbr
+
+        '
+    - name: KCP4 to corrected relay in the original window
+      if: ${{ !cancelled() && steps.servers.outcome == 'success' }}
+      run: bash qa/wan-desktop/launch.sh desktop
+    - name: Dedicated WebRTC to corrected relay in the original window
+      if: ${{ !cancelled() && steps.servers.outcome == 'success' }}
+      run: 'set -euo pipefail
+
+        sudo -n install -m 0644 qa/wan-desktop/rtc/{net,desktop}.py /opt/rd-qa/
+
+        bash qa/wan-desktop/launch.sh desktop
+
+        '
+    - name: Dedicated WebRTC to authorized private LAN to corrected relay in the original window
+      if: ${{ !cancelled() && steps.servers.outcome == 'success' }}
+      run: 'set -euo pipefail
+
+        sudo -n install -m 0644 qa/wan-desktop/lan/{net,desktop}.py /opt/rd-qa/
+
+        bash qa/wan-desktop/launch.sh desktop
+
+        '
+    - name: Real desktop settings, revoke with missing key, restart and enroll without public STUN
+      if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
+      run: bash qa/wan-desktop/launch.sh settings
+    needs:
+    - linux
