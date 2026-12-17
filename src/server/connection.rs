@@ -7239,6 +7239,8 @@ async fn start_ipc(
     }
 
     let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+    let mut file_cm = false;
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -7250,6 +7252,7 @@ async fn start_ipc(
                         match data {
                             #[cfg(windows)]
                             ipc::Data::FileDragFrame { .. } => {
+                                if !file_cm { bail!("Unverified file drag CM"); }
                                 let frame = stream.next_file_drag().await?;
                                 tx_from_cm.send(ipc::Data::FileDragFrame { frame })?;
                             }
@@ -7288,6 +7291,15 @@ async fn start_ipc(
                     Some(data) => {
                         #[cfg(windows)]
                         if let Data::FileDragFrame { frame } = data {
+                            if !file_cm && frame.has_begin() {
+                                file_cm = ipc::verified_file_cm(&stream);
+                            }
+                            if !file_cm {
+                                if frame.has_begin() {
+                                    tx_from_cm.send(Data::FileDragFrame { frame: drag::end(frame.offer_id, "File drop unavailable") })?;
+                                }
+                                continue;
+                            }
                             stream.send_file_drag(frame).await?;
                             continue;
                         }

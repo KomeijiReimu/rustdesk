@@ -1761,6 +1761,40 @@ pub struct ConnectionTmpl<T> {
 
 pub type Connection = ConnectionTmpl<Conn>;
 
+#[cfg(any(windows, all(feature = "flutter", target_os = "linux")))]
+pub(crate) fn verified_file_cm(stream: &ConnectionTmpl<ConnClient>) -> bool {
+    #[cfg(windows)]
+    {
+        if let Err(err) = ipc_windows::check_file_drop_cm(stream.inner.get_ref()) {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(30), warn, "Cannot verify file drop CM: {err}");
+            return false;
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        let expected = if uid == 0 { active_uid() } else { Some(uid) };
+        expected.is_some_and(|id| id != 0 && stream.peer_uid() == Some(id))
+            && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "_cm").is_ok()
+    }
+}
+
+#[cfg(any(windows, all(feature = "flutter", target_os = "linux")))]
+pub(crate) fn verified_drop_server(stream: &Connection) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(crate::platform::is_elevated(None), Ok(false))
+            && authorize_file_drag_pipe(stream, "_cm")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        uid != 0 && stream.peer_uid().is_some_and(|id| id == 0 || id == uid)
+            && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "_cm").is_ok()
+    }
+}
+
 impl<T> ConnectionTmpl<T>
 where
     T: AsyncRead + AsyncWrite + std::marker::Unpin,

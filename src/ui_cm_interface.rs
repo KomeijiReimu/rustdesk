@@ -625,7 +625,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     if !begin && self.file_drag_offer != Some(id) { continue; }
                                     let allowed = is_authorized && self.conn_id > 0 && self.file_drag_remote
                                         && self.file_drag_keyboard && self.file_transfer_enabled && drag::interactive();
-                                    let result = if begin && (self.file_drag_offer.is_some() || !ipc::authorize_file_drag_pipe(&self.stream, "_cm")) {
+                                    let result = if begin && (self.file_drag_offer.is_some() || !ipc::verified_drop_server(&self.stream)) {
                                         Err("File drop unavailable")
                                     } else if !cancel && !allowed {
                                         Err("File drop permission denied")
