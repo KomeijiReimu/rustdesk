@@ -16,9 +16,13 @@ import '../common.dart';
 import '../generated_bridge.dart';
 
 final class RgbaFrame extends Struct {
-  @Uint32()
+  @UintPtr()
   external int len;
   external Pointer<Uint8> data;
+  @UintPtr()
+  external int width;
+  @UintPtr()
+  external int height;
 }
 
 typedef F3 = Pointer<Uint8> Function(Pointer<Utf8>, int);
@@ -63,6 +67,8 @@ class PlatformFFI {
   void setBindingForTesting(RustdeskImpl binding) => _ffiBind = binding;
 
   F3? _session_get_rgba;
+  late final Pointer<RgbaFrame> Function(Pointer<Utf8>, int, int) _acquireRgba;
+  late final void Function(Pointer<RgbaFrame>) _releaseRgba;
 
   static get localeName => Platform.localeName;
 
@@ -106,6 +112,25 @@ class PlatformFFI {
 
   String translate(String name, String locale) =>
       _ffiBind.translate(name: name, locale: locale);
+
+  Future<void> withAndroidRgba(SessionID sessionId, int display, int round,
+      Future<void> Function(Uint8List, ui.Size) decode) async {
+    final id = sessionId.toString().toNativeUtf8();
+    final Pointer<RgbaFrame> frame;
+    try {
+      frame = _acquireRgba(id, display, round);
+    } finally {
+      malloc.free(id);
+    }
+    if (frame == nullptr) return;
+    try {
+      final pixels = frame.ref;
+      await decode(pixels.data.asTypedList(pixels.len),
+          ui.Size(pixels.width.toDouble(), pixels.height.toDouble()));
+    } finally {
+      _releaseRgba(frame);
+    }
+  }
 
   Uint8List? getRgba(SessionID sessionId, int display, int bufSize) {
     if (_session_get_rgba == null) return null;
@@ -152,7 +177,17 @@ class PlatformFFI {
                 DynamicLibrary.process();
     debugPrint('initializing FFI $_appType');
     try {
-      _session_get_rgba = dylib.lookupFunction<F3Dart, F3>("session_get_rgba");
+      if (isAndroid) {
+        _acquireRgba = dylib.lookupFunction<
+            Pointer<RgbaFrame> Function(Pointer<Utf8>, UintPtr, Uint32),
+            Pointer<RgbaFrame> Function(Pointer<Utf8>, int, int)>(
+          'session_acquire_rgba',
+        );
+        _releaseRgba = dylib.lookupFunction<Void Function(Pointer<RgbaFrame>),
+            void Function(Pointer<RgbaFrame>)>('session_release_rgba');
+      } else {
+        _session_get_rgba = dylib.lookupFunction<F3Dart, F3>("session_get_rgba");
+      }
       try {
         // SYSTEM user failed
         _dir = (await getApplicationDocumentsDirectory()).path;

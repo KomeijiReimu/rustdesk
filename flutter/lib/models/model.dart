@@ -2098,14 +2098,16 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba, {int round = 0}) async {
+  Future<void> onRgba(int display, Uint8List rgba,
+      {int round = 0, ui.Size? androidFrameSize}) async {
     final stream = parent.target?._sessionStream;
     try {
-      await decodeAndUpdate(display, rgba);
+      await decodeAndUpdate(display, rgba, androidFrameSize: androidFrameSize);
     } catch (e) {
       debugPrint('onRgba error: $e');
     }
-    if (stream == parent.target?._sessionStream) {
+    // Android releases the exact lease in withAndroidRgba, even on close.
+    if (androidFrameSize == null && stream == parent.target?._sessionStream) {
       platformFFI.nextRgba(sessionId, display, round);
     }
   }
@@ -2116,12 +2118,27 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  Future<void> decodeAndUpdate(int display, Uint8List rgba,
+      {ui.Size? androidFrameSize}) async {
     final pid = parent.target?.id;
     final stream = parent.target?._sessionStream;
     final recovery = parent.target?.ffiModel.recovery;
     final round = recovery?.round;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    if (androidFrameSize != null &&
+        (androidFrameSize.isEmpty ||
+            rect?.size != androidFrameSize ||
+            rgba.lengthInBytes !=
+                androidFrameSize.width * androidFrameSize.height * 4)) {
+      return;
+    }
+    bool currentAndroidFrame() =>
+        parent.target?.closed == false &&
+        parent.target?._sessionStream == stream &&
+        recovery?.round == round &&
+        parent.target?.ffiModel.pi.currentDisplay == display &&
+        parent.target?.ffiModel.pi.getDisplayRect(display)?.size ==
+            androidFrameSize;
     final image = await img.decodeImageFromPixels(
       rgba,
       rect?.width.toInt() ?? 0,
@@ -2130,6 +2147,7 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
+    if (androidFrameSize != null && image == null) return;
     if (parent.target?.id != pid || parent.target?._sessionStream != stream) {
       image?.dispose();
       return;
@@ -2142,13 +2160,21 @@ class ImageModel with ChangeNotifier {
       bool current() => parent.target?.closed == false &&
           parent.target?._sessionStream == stream &&
           recovery.round == round &&
+          (androidFrameSize == null || currentAndroidFrame()) &&
           (recovery.phase == 'image' || recovery.phase == 'ready');
       await update(image, isCurrentSession: current);
       if (image == _image && current()) {
         await parent.target?.onEvent2UIRgba();
       }
     } else if (round == recovery?.round && recovery?.obscured != true) {
-      await update(image);
+      await update(image,
+          isCurrentSession: androidFrameSize == null ? null : currentAndroidFrame);
+      if (androidFrameSize != null &&
+          round == 0 &&
+          image == _image &&
+          currentAndroidFrame()) {
+        await parent.target?.onEvent2UIRgba();
+      }
     } else {
       image?.dispose();
     }
@@ -4525,6 +4551,15 @@ class FFI {
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;
           final round = message.field1;
+          if (isAndroid) {
+            await platformFFI.withAndroidRgba(sessionId, display, round,
+                (rgba, size) async {
+              if (round != ffiModel.recovery.round) return;
+              await imageModel.onRgba(display, rgba,
+                  round: round, androidFrameSize: size);
+            });
+            return;
+          }
           if (round != ffiModel.recovery.round) {
             platformFFI.nextRgba(sessionId, display, round);
             return;
