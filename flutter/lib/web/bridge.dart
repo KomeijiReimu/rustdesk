@@ -276,6 +276,26 @@ class RustdeskImpl {
     throw UnsupportedError('Session control actions are native only');
   }
 
+  Future<void> sessionDrop(
+      {required UuidValue sessionId,
+      required String action,
+      required String offer,
+      required List<String> paths,
+      dynamic hint}) async {
+    throw UnsupportedError('Session file drops are native only');
+  }
+
+  Future<double> cmDropInputTime({required int connId, dynamic hint}) async => -1;
+
+  Future<void> cmDrop(
+      {required int connId,
+      required String action,
+      required String offer,
+      required List<String> paths,
+      dynamic hint}) async {
+    throw UnsupportedError('Connection manager file drops are native only');
+  }
+
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(

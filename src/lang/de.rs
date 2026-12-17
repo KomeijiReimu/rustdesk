@@ -888,5 +888,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Disconnect all other remote control sessions?", ""),
         ("Take over", ""),
         ("Disconnect others", ""),
+        ("Drop files to send to {}", ""),
+        ("Accept files from {}?", ""),
+        ("Files will be saved in a new RustDesk folder inside the folder you choose.", ""),
+        ("File transfer complete", ""),
+        ("File transfer failed", ""),
+        ("File transfer cancelled", ""),
+        ("Sending files…", ""),
+        ("Receiving files…", ""),
+        ("Send files to {}?", ""),
     ].iter().cloned().collect();
 }

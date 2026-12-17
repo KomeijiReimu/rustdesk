@@ -113,6 +113,8 @@ class FfiModel with ChangeNotifier {
     onAction: (action, ticket) => bind.sessionControlAction(
         sessionId: sessionId, action: action, ticket: ticket),
   );
+  void Function(Map<String, dynamic>)? onSessionDrop;
+  void Function()? pickSessionDropFiles;
   void Function(int, String, String)? onWindowsFileDrag;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -173,6 +175,15 @@ class FfiModel with ChangeNotifier {
 
   bool get isPeerLinux => _pi.platform == kPeerPlatformLinux;
   bool get isPeerWindows => _pi.platform == kPeerPlatformWindows;
+  bool get acceptsSessionDrop =>
+      !isWeb &&
+      pi.isSet.isTrue &&
+      waitForFirstImage.isFalse &&
+      secure == true &&
+      pi.platformAdditions['session_drop'] == true &&
+      keyboard &&
+      permissions['file'] != false &&
+      !viewOnly;
   bool get acceptsWindowsFileDrop =>
       pi.isSet.isTrue &&
       waitForFirstImage.isFalse &&
@@ -425,6 +436,8 @@ class FfiModel with ChangeNotifier {
         if (ffi == null || ffi.closed) return;
         sessionControl.update(evt, ffi.dialogManager,
             onDecline: () => closeConnection(id: peerId));
+      } else if (name == 'session_drop') {
+        onSessionDrop?.call(evt);
       } else if (name == 'route_hint') {
         if (recovery.phase == 'ready' && !recovery.forcedRelay &&
             parent.target?.dialogManager.hasOpenDialogs.value == false) {

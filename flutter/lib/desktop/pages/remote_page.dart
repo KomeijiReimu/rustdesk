@@ -23,6 +23,7 @@ import '../../common/shared_state.dart';
 import '../../utils/image.dart';
 import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
+import '../widgets/session_drop.dart';
 import '../widgets/tabbar_widget.dart';
 import '../widgets/windows_file_drop.dart';
 import 'macos_full_screen_focus_recovery.dart';
@@ -121,6 +122,19 @@ class _RemotePageState extends State<RemotePage>
 
   var _blockableOverlayState = BlockableOverlayState();
   late final _recoveryLayer = ConnectionRecoveryLayer(_ffi);
+  late final _sessionDrop = SessionDrop(
+    peer: widget.id,
+    dialogs: _ffi.dialogManager,
+    recoveryRound: () => _ffi.ffiModel.recovery.round,
+    enabled: () =>
+        mounted &&
+        !_ffi.closed &&
+        _isSelectedTab &&
+        !_recoveryLayer.desktopInputBlocked &&
+        _ffi.ffiModel.acceptsSessionDrop,
+    onAction: (action, offer, paths) => bind.sessionDrop(
+        sessionId: sessionId, action: action, offer: offer, paths: paths),
+  );
 
   final FocusNode _rawKeyFocusNode = FocusNode(debugLabel: "rawkeyFocusNode");
 
@@ -155,11 +169,31 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    if (!isWeb && (isLinux || isWindows)) {
+      _ffi.ffiModel.onSessionDrop = (event) {
+        // All displays share one transfer. An inactive copy must not decline
+        // the offer that another window is presenting to the user.
+        if (event['state'] == 'offer' &&
+            (!stateGlobal.isFocused.value || !_sessionDrop.canReceive) &&
+            bind.peerGetSessionsCount(
+                    id: widget.id, connType: _ffi.connType.index) >
+                1) {
+          return;
+        }
+        _sessionDrop.update(event);
+      };
+      _ffi.ffiModel.pickSessionDropFiles = _sessionDrop.pickFiles;
+    }
     if (isWindows && !isWeb) {
       final model = _ffi.ffiModel;
       final drop = WindowsFileDrop(
         enabled: () =>
             mounted && _windowsCanFocusRemoteInput && model.acceptsWindowsFileDrop,
+        sessionDropEnabled: () =>
+            model.isPeerLinux &&
+            _sessionDrop.canSend &&
+            _blockableOverlayState.middleBlocked.isFalse,
+        sendSessionDrop: _sessionDrop.send,
         mapPoint: _ffi.inputModel.windowsFileDropPoint,
         send: (id, action, x, y, paths) => bind.sessionWindowsFileDrag(
             sessionId: sessionId,
@@ -683,6 +717,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   Future<void> dispose() async {
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
+    _ffi.ffiModel.onSessionDrop = null;
+    _ffi.ffiModel.pickSessionDropFiles = null;
     final drop = _fileDrop;
     if (drop != null) {
       _tabStateSubscription?.cancel();
@@ -1012,6 +1048,9 @@ class _RemotePageState extends State<RemotePage>
           inputModel: _ffi.inputModel,
           child: Builder(builder: (context) {
             final peerDisplay = CurrentDisplayState.find(widget.id);
+            final linuxDrop = isLinux &&
+                !isWeb &&
+                context.select<FfiModel, bool>((m) => m.acceptsSessionDrop);
             return Obx(
               () => _ffi.ffiModel.pi.isSet.isFalse
                   ? Container(color: Colors.transparent)
@@ -1026,6 +1065,17 @@ class _RemotePageState extends State<RemotePage>
                         listenerBuilder: (child) {
                           final region = _buildRawTouchAndPointerRegion(
                               child, enterView, leaveView);
+                          if (linuxDrop) {
+                            return SessionDropTarget(
+                              session: _sessionDrop,
+                              canvas: region,
+                              // GTK can keep focus on the source until after drop.
+                              isCanvasPoint: (point) =>
+                                  _blockableOverlayState.middleBlocked.isFalse &&
+                                  _ffi.inputModel.windowsFileDropPoint(point) !=
+                                      null,
+                            );
+                          }
                           final drop = _fileDrop;
                           return drop == null
                               ? region

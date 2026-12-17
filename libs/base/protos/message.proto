@@ -90,6 +90,7 @@ message LoginRequest {
   bytes lan_challenge = 20;
   bool session_control_supported = 21;
   bool lan_video_receipts = 22;
+  bool session_drop_supported = 23;
 }
 
 // Only inside the authenticated session, before its successful LoginResponse.
@@ -1147,5 +1148,7 @@ message Message {
     FileDrag file_drag = 35;
     PrivacyScreenImage privacy_screen_image = 36;
     LanRoute lan_route = 37;
+    // Explicitly dropped selection, not the live Windows Explorer hover protocol.
+    FileDrag session_drop = 38;
   }
 }

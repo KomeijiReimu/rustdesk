@@ -888,5 +888,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Disconnect all other remote control sessions?", "要断开所有其他远控连接吗？"),
         ("Take over", "接管"),
         ("Disconnect others", "断开其他连接"),
+        ("Drop files to send to {}", "拖放文件发送给 {}"),
+        ("Accept files from {}?", "要接收来自 {} 的文件吗？"),
+        ("Files will be saved in a new RustDesk folder inside the folder you choose.", "文件将保存在所选文件夹下新建的 RustDesk 文件夹中。"),
+        ("File transfer complete", "文件传输完成"),
+        ("File transfer failed", "文件传输失败"),
+        ("File transfer cancelled", "文件传输已取消"),
+        ("Sending files…", "正在发送文件…"),
+        ("Receiving files…", "正在接收文件…"),
+        ("Send files to {}?", "要将文件发送给 {} 吗？"),
     ].iter().cloned().collect();
 }

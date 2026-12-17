@@ -740,6 +740,13 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       v.add(TTextMenu(child: label, onPressed: control.show));
     }
   }
+  final pickFiles = ffiModel.pickSessionDropFiles;
+  if (isDefaultConn && pickFiles != null && ffiModel.acceptsSessionDrop) {
+    v.add(TTextMenu(
+      child: Text('${translate('Upload files')}…'),
+      onPressed: pickFiles,
+    ));
+  }
   // record
   if (!(isDesktop || isWeb) &&
       bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&

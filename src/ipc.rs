@@ -402,6 +402,25 @@ pub enum Data {
         #[serde(skip)]
         frame: base::message_proto::FileDrag,
     },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropReady { reverse: bool },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropInput { request: u64, time: i64 },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropQuery(std::sync::mpsc::SyncSender<i64>),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropDrain(std::sync::mpsc::SyncSender<()>),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropFrame {
+        #[serde(skip)]
+        frame: base::message_proto::FileDrag,
+    },
+    // Local picker selections must never be accepted from an IPC peer.
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropLocal(crate::session_drop::Action),
     Socks(Option<config::Socks5Server>),
     FS(FS),
     Test,
@@ -1910,6 +1929,26 @@ where
         self.inner
             .codec_mut()
             .set_max_packet_length(crate::platform::windows_file_drag::MAX_FRAME);
+        let bytes = self.next_raw().await;
+        self.inner.codec_mut().set_max_packet_length(usize::MAX);
+        Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub(crate) async fn send_session_drop(&mut self, frame: base::message_proto::FileDrag) -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+        let bytes = frame.write_to_bytes()?;
+        if bytes.len() > crate::session_drop::route::MAX_FRAME {
+            bail!("Session file frame too large");
+        }
+        self.send(&Data::SessionDropFrame { frame: Default::default() }).await?;
+        self.send_raw(bytes.into()).await
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub(crate) async fn next_session_drop(&mut self) -> ResultType<base::message_proto::FileDrag> {
+        use hbb_common::protobuf::Message as _;
+        self.inner.codec_mut().set_max_packet_length(crate::session_drop::route::MAX_FRAME);
         let bytes = self.next_raw().await;
         self.inner.codec_mut().set_max_packet_length(usize::MAX);
         Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)

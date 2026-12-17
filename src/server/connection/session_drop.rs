@@ -1,0 +1,90 @@
+use super::{ipc::Data, Connection};
+use crate::session_drop::{cancel, route::Route};
+use base::{config::keys::OPTION_ONE_WAY_FILE_TRANSFER, message_proto::{FileDrag, Message}};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct State {
+    route: Route,
+    last_progress: Option<Instant>,
+}
+
+fn one_way() -> bool {
+    crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
+}
+
+fn interactive() -> bool {
+    #[cfg(windows)]
+    { crate::platform::windows_file_drag::interactive() }
+    #[cfg(target_os = "linux")]
+    { !crate::platform::is_prelogin() && !crate::platform::is_locked() }
+}
+
+impl Connection<'_> {
+    pub(super) fn supports_session_drop(&self) -> bool {
+        self.lr.session_drop_supported && self.stream.is_secured() && self.is_authed_remote_conn()
+            && matches!(self.lr.my_platform.as_str(), "Windows" | "Linux")
+    }
+
+    pub(super) fn enable_cm_drop(&mut self) {
+        if self.file && self.keyboard && self.supports_session_drop() {
+            self.send_to_cm(Data::SessionDropReady { reverse: !one_way() });
+        }
+    }
+
+    fn can_drop(&self) -> bool {
+        self.services_subed && self.file && self.peer_keyboard_enabled()
+            && !self.closed && !self.tx_to_cm.is_closed() && self.supports_session_drop()
+    }
+
+    pub(super) fn drop_expired(&self) -> bool {
+        self.session_drop.route.active().is_some() && (!self.can_drop()
+            || self.session_drop.route.reverse() && one_way()
+            || self.session_drop.last_progress.is_some_and(|time| time.elapsed() >= Duration::from_secs(120))
+            || !interactive())
+    }
+
+    async fn drop_to_peer(&mut self, frame: FileDrag) -> bool {
+        let mut message = Message::new();
+        message.set_session_drop(frame);
+        if let Err(err) = self.stream.send(&message).await {
+            self.on_close(&err.to_string(), true).await;
+            return false;
+        }
+        true
+    }
+
+    pub(super) async fn cancel_session_drop(&mut self) -> bool {
+        let Some(id) = self.session_drop.route.finish() else { return true };
+        self.send_to_cm(Data::SessionDropFrame { frame: cancel(id) });
+        self.drop_to_peer(cancel(id)).await
+    }
+
+    pub(super) async fn route_session_drop(&mut self, frame: FileDrag, peer: bool) -> bool {
+        let id = frame.offer_id;
+        if id == 0 || !self.supports_session_drop() { return true; }
+        let valid = self.can_drop() && (!frame.has_begin() || interactive());
+        if valid {
+            match self.session_drop.route.accept(&frame, peer, one_way()) {
+                Ok(true) => {
+                    self.session_drop.last_progress = Some(Instant::now());
+                    if !peer { return self.drop_to_peer(frame).await; }
+                    if self.tx_to_cm.send(Data::SessionDropFrame { frame }).is_err() {
+                        self.session_drop.route.finish();
+                        return self.drop_to_peer(cancel(id)).await;
+                    }
+                    return true;
+                }
+                Ok(false) => return true,
+                Err(reason) => hbb_common::log::trace!("Rejected session file frame: {reason}"),
+            }
+        }
+        if self.session_drop.route.active() == Some(id) {
+            return self.cancel_session_drop().await;
+        }
+        if !frame.has_begin() { return true; }
+        if peer { return self.drop_to_peer(cancel(id)).await; }
+        self.send_to_cm(Data::SessionDropFrame { frame: cancel(id) });
+        true
+    }
+}

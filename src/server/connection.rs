@@ -83,6 +83,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 mod linux_terminal;
 mod lan_video;
 mod session_control;
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+mod session_drop;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -411,6 +413,8 @@ pub struct Connection<'a> {
     lan_video: Option<lan_video::Window>,
     control: Option<session_control::Offer>,
     inherited_privacy: Option<session_control::Inherited>,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    session_drop: session_drop::State,
     diagnostics: crate::session_diagnostics::Host,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -679,6 +683,8 @@ impl Connection<'_> {
             control: None,
             inherited_privacy: None,
             rx_from_cm: session_control::CmInbox::new(rx_from_cm),
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            session_drop: Default::default(),
             diagnostics: Default::default(),
             server,
             hash,
@@ -890,6 +896,8 @@ impl Connection<'_> {
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
                             }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            conn.enable_cm_drop();
                             if conn.port_forward_socket.is_some() {
                                 break;
                             }
@@ -936,6 +944,10 @@ impl Connection<'_> {
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            if !enabled && (name == "file" || name == "keyboard") && !conn.cancel_session_drop().await {
+                                break;
+                            }
                             #[cfg(windows)]
                             if !enabled && matches!(name.as_str(), "file" | "keyboard" | "privacy_mode") {
                                 conn.privacy_image = Default::default();
@@ -1066,6 +1078,14 @@ impl Connection<'_> {
                                 conn.privacy_mode = enabled;
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            if enabled && matches!(name.as_str(), "keyboard" | "file") {
+                                conn.enable_cm_drop();
+                            }
+                        }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        ipc::Data::SessionDropFrame { frame } => {
+                            if !conn.route_session_drop(frame, false).await { break; }
                         }
                         #[cfg(windows)]
                         ipc::Data::FileDragFrame { frame } => conn.handle_file_drag(frame, false).await,
@@ -1405,6 +1425,8 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                    if conn.drop_expired() && !conn.cancel_session_drop().await { break; }
                     if conn.control.is_some() && !conn.send_control_status(false).await {
                         break;
                     }
@@ -2366,6 +2388,10 @@ impl Connection<'_> {
         if self.is_authed_remote_conn() && self.supports_control() {
             platform_additions.insert("session_control".into(), json!(true));
         }
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        if self.supports_session_drop() {
+            platform_additions.insert("session_drop".into(), json!(true));
+        }
         #[cfg(target_os = "macos")]
         if camera::is_camera_supported() {
             platform_additions.insert("support_view_camera".into(), json!(true));
@@ -2939,6 +2965,8 @@ impl Connection<'_> {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        if authorized { self.enable_cm_drop(); }
     }
 
     #[inline]
@@ -3783,6 +3811,8 @@ impl Connection<'_> {
                 Some(message::Union::PrivacyScreenImage(chunk)) => {
                     self.handle_privacy_screen_image(chunk).await;
                 }
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                Some(message::Union::SessionDrop(frame)) => return self.route_session_drop(frame, true).await,
                 #[cfg(windows)]
                 Some(message::Union::FileDrag(f)) => self.handle_file_drag(f, true).await,
                 #[allow(unused_mut)]
@@ -5669,6 +5699,10 @@ impl Connection<'_> {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                if q == BoolOption::Yes && !self.cancel_session_drop().await {
+                    self.on_close("File transfer cancellation failed", true).await;
+                }
                 #[cfg(windows)]
                 if q == BoolOption::Yes && self.peer_keyboard_enabled() {
                     self.privacy_image = Default::default();
@@ -7250,11 +7284,23 @@ async fn start_ipc(
                     }
                     Ok(Some(data)) => {
                         match data {
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            ipc::Data::SessionDropFrame { .. } => {
+                                if !file_cm { bail!("Unverified session drop CM"); }
+                                let frame = stream.next_session_drop().await?;
+                                tx_from_cm.send(ipc::Data::SessionDropFrame { frame })?;
+                            }
                             #[cfg(windows)]
                             ipc::Data::FileDragFrame { .. } => {
                                 if !file_cm { bail!("Unverified file drag CM"); }
                                 let frame = stream.next_file_drag().await?;
                                 tx_from_cm.send(ipc::Data::FileDragFrame { frame })?;
+                            }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            ipc::Data::SessionDropInput { request, .. } => {
+                                if !file_cm { bail!("Unverified session drop CM"); }
+                                let time = CLICK_TIME.load(Ordering::SeqCst).max(MOUSE_MOVE_TIME.load(Ordering::SeqCst));
+                                stream.send(&Data::SessionDropInput { request, time }).await?;
                             }
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
@@ -7289,6 +7335,20 @@ async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if !file_cm && matches!(data, Data::SessionDropReady { .. }) {
+                            file_cm = ipc::verified_file_cm(&stream);
+                            if !file_cm { continue; }
+                        }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if let Data::SessionDropFrame { frame } = data {
+                            if file_cm {
+                                stream.send_session_drop(frame).await?;
+                            } else {
+                                tx_from_cm.send(Data::SessionDropFrame { frame: crate::session_drop::cancel(frame.offer_id) })?;
+                            }
+                            continue;
+                        }
                         #[cfg(windows)]
                         if let Data::FileDragFrame { frame } = data {
                             if !file_cm && frame.has_begin() {

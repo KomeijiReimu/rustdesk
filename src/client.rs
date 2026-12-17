@@ -3936,6 +3936,8 @@ impl LoginConfigHandler {
             lan_challenge: self.lan_challenge.clone(),
             session_control_supported: cfg!(feature = "flutter") && self.conn_type == ConnType::DEFAULT_CONN,
             lan_video_receipts: !self.lan_challenge.is_empty(),
+            session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
+                && self.conn_type == ConnType::DEFAULT_CONN,
             version: crate::VERSION.to_string(),
             os_login,
             hwid,
@@ -5133,6 +5135,8 @@ pub enum Data {
     LanVideoConsumed,
     #[cfg(all(windows, feature = "flutter"))]
     WindowsFileDrag(io_loop::file_drag::Event),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDrop(crate::flutter_ffi::SessionID, crate::session_drop::Action),
     #[cfg(feature = "flutter")]
     PrivacyScreenImage(Vec<u8>, Arc<flutter_rust_bridge::StreamSink<String>>),
     #[cfg(feature = "flutter")]

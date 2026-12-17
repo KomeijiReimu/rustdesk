@@ -426,6 +426,36 @@ pub fn session_control_action(session_id: SessionID, action: String, ticket: Str
     session.send(Data::Message(msg));
 }
 
+#[allow(unused_variables)]
+pub fn session_drop(session_id: SessionID, action: String, offer: String, paths: Vec<String>) {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    {
+        use crate::client::{Data, Interface};
+        if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+            if let Some(action) = crate::session_drop::Action::from_ui(&action, &offer, paths) {
+                session.send(Data::SessionDrop(session_id, action));
+            }
+        }
+    }
+}
+
+#[allow(unused_variables)]
+pub fn cm_drop_input_time(conn_id: i32) -> f64 {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    if let Some(time) = crate::ui_cm_interface::drop_input_time(conn_id) {
+        return time as f64;
+    }
+    -1.0
+}
+
+#[allow(unused_variables)]
+pub fn cm_drop(conn_id: i32, action: String, offer: String, paths: Vec<String>) {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    if let Some(action) = crate::session_drop::Action::from_ui(&action, &offer, paths) {
+        crate::ui_cm_interface::session_drop(conn_id, action);
+    }
+}
+
 pub fn session_toggle_option(session_id: SessionID, value: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         log::warn!("toggle option {}", &value);
