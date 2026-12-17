@@ -1,0 +1,401 @@
+name: Windows stock routes wan-stock-fa83fe1a10b0-full
+'on':
+  push:
+    branches:
+    - qa/wan-stock-fa83fe1a10b0-full
+permissions:
+  contents: read
+  actions: read
+env:
+  SCITER_RUST_VERSION: '1.75'
+  FLUTTER_VERSION: 3.24.5
+  FLUTTER_WINDOWS_ARM_VERSION: 3.44.9
+  LLVM_VERSION: 15.0.6
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  RUST_VERSION: '1.75'
+  ANDROID_FLUTTER_VERSION: 3.24.5
+  CARGO_NDK_VERSION: 3.1.2
+  NDK_VERSION: r28c
+  VERSION: 1.5.5
+  VCPKG_CMAKE_VERSION: 4.3.0
+  VCPKG_BINARY_SOURCES: clear
+  ANDROID_RELEASE_TAG: ''
+jobs:
+  bridge:
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - target: x86_64-unknown-linux-gnu
+          os: ubuntu-22.04
+          extra-build-args: ''
+          flutter-version: 3.22.3
+          artifact-name: bridge-artifact
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+        ref: fa83fe1a10b0dd92afc12cc50ff494242a339918
+    - name: Verify product and recursive submodule revisions
+      shell: bash
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = fa83fe1a10b0dd92afc12cc50ff494242a339918
+
+        test "$(git -C libs/hbb_common rev-parse HEAD)" = 903efcea31b1568cb81c4cd5531f2d70a3e453f0
+
+        git submodule status --recursive | tee submodules.log
+
+        if grep -E ''^[-+U]'' submodules.log; then exit 1; fi
+
+        '
+    - name: Install prerequisites
+      run: "sudo apt-get install ca-certificates -y\nsudo apt-get update -y\nsudo apt-get install -y \\\n  clang \\\n  cmake \\\n  curl \\\n  gcc \\\n  git \\\n  g++ \\\n  libclang-dev \\\n  libgtk-3-dev\
+        \ \\\n  llvm-dev \\\n  nasm \\\n  ninja-build \\\n  pkg-config \\\n  wget\n"
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Install flutter
+      uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+      with:
+        channel: stable
+        flutter-version: ${{ matrix.job.flutter-version }}
+        cache: false
+    - name: Install flutter rust bridge deps
+      shell: bash
+      run: "cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked\ncargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features \"uuid\"\
+        \ --locked\nif [[ \"${{ matrix.job.flutter-version }}\" == \"3.22.3\" ]]; then\n  # Default Flutter 3.22.3: extended_text 14 needs a newer Dart, so downgrade for resolution.\n  sed -i -e 's/extended_text:\
+        \ 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml\n  # The entries Flutter 3.22.3 with that downgrade resolves differently (mostly packages its\n  # SDK pins), as a diff against flutter/pubspec.lock\
+        \ so every other package keeps following\n  # it. To regenerate, with Flutter 3.22.3 on PATH: run the sed above and `flutter pub get`\n  # in flutter/, then save `git diff flutter/pubspec.lock`\
+        \ to it.\n  git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff\nelse\n  # Flutter 3.44 bridge (Windows/macOS arm64, Linux riscv64): match those builds' source/pubspec state so\n  #\
+        \ the generated *.freezed.dart compiles against the same Flutter/freezed they resolve.\n  bash .github/patches/apply_flutter_3.44_source_patches.sh\nfi\npushd flutter && flutter pub get --enforce-lockfile\
+        \ && popd\n"
+    - name: Run flutter rust bridge
+      run: '~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+
+        cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+        '
+    - name: Upload Artifact
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: ${{ matrix.job.artifact-name }}
+        path: './src/bridge_generated.rs
+
+          ./src/bridge_generated.io.rs
+
+          ./flutter/lib/generated_bridge.dart
+
+          ./flutter/lib/generated_bridge.freezed.dart
+
+          ./flutter/macos/Runner/bridge_generated.h
+
+          ./flutter/ios/Runner/bridge_generated.h
+
+          '
+    env:
+      CARGO_EXPAND_VERSION: 1.0.95
+      FLUTTER_RUST_BRIDGE_VERSION: 1.80.1
+      RUST_VERSION: '1.75'
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-fa83fe1a10b0-full'
+  windows:
+    name: ${{ matrix.job.target }}
+    needs:
+    - bridge
+    - renderer
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - target: x86_64-pc-windows-msvc
+          os: windows-2022
+          arch: x86_64
+          flutter-arch: x64
+          vcpkg-triplet: x64-windows-static
+          build-args: --vram
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+        ref: fa83fe1a10b0dd92afc12cc50ff494242a339918
+    - name: Verify product and recursive submodule revisions
+      shell: bash
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = fa83fe1a10b0dd92afc12cc50ff494242a339918
+
+        test "$(git -C libs/hbb_common rev-parse HEAD)" = 903efcea31b1568cb81c4cd5531f2d70a3e453f0
+
+        git submodule status --recursive | tee submodules.log
+
+        if grep -E ''^[-+U]'' submodules.log; then exit 1; fi
+
+        '
+    - name: Restore bridge files
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
+        path: ./
+    - name: Install LLVM and Clang
+      uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+      with:
+        version: ${{ env.LLVM_VERSION }}
+    - name: Ensure unzip for Flutter setup
+      shell: bash
+      run: "if ! unzip -v >/dev/null 2>&1; then\n  choco install unzip --version=6.0.0.20250209 --yes --no-progress\n  unzip -v\nfi\n"
+    - name: Install flutter
+      id: flutter
+      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+      with:
+        channel: stable
+        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
+        architecture: x64
+    - name: Replace engine with rustdesk custom flutter engine
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      run: 'flutter doctor -v
+
+        flutter precache --windows
+
+        Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+
+        # The `main` release is re-uploaded in place: a new engine needs its hash here.
+
+        if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne ''ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e'') { throw ''windows-x64-release.zip: SHA-256 mismatch''
+        }
+
+        Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+
+        mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+        '
+    - name: Patch flutter
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: bash
+      run: "cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))\ncd $(dirname $(dirname $(which flutter)))\nif [[ \"3.24.5\" == ${{env.FLUTTER_VERSION}}\
+        \ ]]; then\n  git apply flutter_3.24.4_dropdown_menu_enableFilter.diff\nfi\n"
+    - name: Get Flutter packages (lockfile enforced)
+      working-directory: flutter
+      run: flutter pub get --enforce-lockfile
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.SCITER_RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Setup vcpkg with Github Actions binary cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: C:\vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: true
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: clear
+        VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+      run: "if ! $VCPKG_ROOT/vcpkg \\\n  install \\\n  --triplet ${{ matrix.job.vcpkg-triplet }} \\\n  --x-install-root=\"$VCPKG_ROOT/installed\"; then\n  find \"${VCPKG_ROOT}/\" -name \"*.log\" | while\
+        \ read -r _1; do\n    echo \"$_1:\"\n    echo \"======\"\n    cat \"$_1\"\n    echo \"======\"\n    echo \"\"\n  done\n  exit 1\nfi\nhead -n 100 \"${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet\
+        \ }}-rel-out.log\" || true\n"
+      shell: bash
+    - name: Build rustdesk
+      run: '# Windows: build RustDesk
+
+        # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
+
+        python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
+
+        mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk
+
+        '
+    - name: Test production recovery, transport selection, KX, scope, LAN and WAN filters
+      shell: bash
+      run: "set -euo pipefail\nFEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)\necho \"Release features: $FEATURES\"\nfilters=(client::kx_tests::\
+        \ client::webrtc_race_tests:: client::recovery::tests:: queued_broadcast_respects_this_rounds_clipboard_denial lan_route:: session_diagnostics::\n  login_scope_latches_session_scope_across_login_retries\n\
+        \  session_scope_allows_only_messages_for_authenticated_session_type\n  session_scope_login_options_are_limited_to_authenticated_session_type)\ncargo test --locked --release --lib --features \"\
+        $FEATURES\" -- \"${filters[@]}\" | tee product-tests.log\nfor name in \"${filters[@]}\"; do\n  grep -E \"^test .*${name}.* ok\" product-tests.log\ndone\ncargo test --locked --release --lib -p hbb_common\
+        \ --features webrtc -- webrtc::lan:: webrtc::wan:: --show-output | tee common-tests.log\ngrep -E '^test webrtc::lan::.* ok' common-tests.log\nif grep -F 'Skipping LAN round trip' common-tests.log;\
+        \ then exit 1; fi\ngrep -E '^test webrtc::wan::.* ok' common-tests.log\n"
+    - name: Download RustDeskTempTopMostWindow artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
+        path: ./rustdesk
+    - name: Bind QA payload to the product SHA
+      shell: pwsh
+      run: 'if ((git rev-parse HEAD) -ne "fa83fe1a10b0dd92afc12cc50ff494242a339918") { throw "Unexpected build revision" }
+
+        foreach ($f in "rustdesk.exe","WindowInjection.dll","librustdesk.dll","data/flutter_assets/AssetManifest.json") { if (!(Test-Path (Join-Path ./rustdesk $f))) { throw "Missing $f" } }
+
+        Set-Content -NoNewline -Path ./rustdesk/recovery-build-sha.txt -Value "fa83fe1a10b0dd92afc12cc50ff494242a339918"
+
+        '
+    - name: Upload Windows QA build
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: wan-stock-windows-x64
+        path: rustdesk
+        if-no-files-found: error
+        retention-days: 3
+      id: candidate
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-fa83fe1a10b0-full'
+    outputs:
+      archive: ${{ steps.candidate.outputs.artifact-id }}
+  renderer:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+    env:
+      build_output_dir: RustDeskTempTopMostWindow/WindowInjection/x64/Release
+      project_path: WindowInjection/WindowInjection.vcxproj
+    steps:
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        ref: fa83fe1a10b0dd92afc12cc50ff494242a339918
+        submodules: recursive
+    - name: Verify product and recursive submodule revisions
+      shell: bash
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = fa83fe1a10b0dd92afc12cc50ff494242a339918
+
+        test "$(git -C libs/hbb_common rev-parse HEAD)" = 903efcea31b1568cb81c4cd5531f2d70a3e453f0
+
+        git submodule status --recursive | tee submodules.log
+
+        if grep -E ''^[-+U]'' submodules.log; then exit 1; fi
+
+        '
+    - name: Download the pinned window renderer
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        repository: rustdesk-org/RustDeskTempTopMostWindow
+        ref: ecd8d6a139eee76845ea66423fb739af450fda90
+        path: RustDeskTempTopMostWindow
+        persist-credentials: false
+    - name: Apply the privacy picture renderer
+      run: ./res/privacy_screen/apply.ps1 ./RustDeskTempTopMostWindow
+    - name: Build the project
+      working-directory: RustDeskTempTopMostWindow
+      run: 'msbuild ${{ env.project_path }} -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+
+        '
+    - name: Archive build artifacts
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: topmostwindow-artifacts-x64
+        path: ./${{ env.build_output_dir }}/WindowInjection.dll
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-fa83fe1a10b0-full'
+  live:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-fa83fe1a10b0-full'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      LAN_SCENARIO: deny
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        sparse-checkout: qa/wan-stock
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+        architecture: x64
+    - name: Check harness syntax
+      shell: pwsh
+      run: 'Get-ChildItem qa/wan-stock/*.ps1 | ForEach-Object { [void][scriptblock]::Create((Get-Content -Raw -LiteralPath $_.FullName)) }
+
+        python -I -B -m compileall -q qa/wan-stock
+
+        '
+    - name: Install pinned policy dependencies
+      shell: pwsh
+      run: 'python -I -B -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r qa/wan-stock/requirements.txt'
+    - name: Verify candidate and OSS 1.1.16
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        QA_ARCHIVE: ${{ needs.windows.outputs.archive }}
+      run: python -I -B qa/wan-stock/acquire.py
+    - name: Isolated relay loss, recovery, budget and one-shot retry
+      shell: pwsh
+      run: ./qa/wan-stock/run.ps1
+    needs:
+    - windows
+  enrolled:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-fa83fe1a10b0-full'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      LAN_SCENARIO: enrolled
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        sparse-checkout: qa/wan-stock
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+        architecture: x64
+    - name: Check harness syntax
+      shell: pwsh
+      run: 'Get-ChildItem qa/wan-stock/*.ps1 | ForEach-Object { [void][scriptblock]::Create((Get-Content -Raw -LiteralPath $_.FullName)) }
+
+        python -I -B -m compileall -q qa/wan-stock
+
+        '
+    - name: Install pinned policy dependencies
+      shell: pwsh
+      run: 'python -I -B -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r qa/wan-stock/requirements.txt'
+    - name: Verify candidate and OSS 1.1.16
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        QA_ARCHIVE: ${{ needs.windows.outputs.archive }}
+      run: python -I -B qa/wan-stock/acquire.py
+    - name: Enrolled stock TCP backstop, all direct choices off (no WAN v2 or settings UI)
+      shell: pwsh
+      run: ./qa/wan-stock/run.ps1
+    needs:
+    - windows
+  shutdown:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-fa83fe1a10b0-full'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        sparse-checkout: qa/wan-stock
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+        architecture: x64
+    - name: Check harness syntax
+      shell: pwsh
+      run: 'Get-ChildItem qa/wan-stock/*.ps1 | ForEach-Object { [void][scriptblock]::Create((Get-Content -Raw -LiteralPath $_.FullName)) }
+
+        python -I -B -m compileall -q qa/wan-stock
+
+        '
+    - name: Verify candidate and OSS 1.1.16
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        QA_ARCHIVE: ${{ needs.windows.outputs.archive }}
+      run: python -I -B qa/wan-stock/acquire.py
+    - name: Verify three remote sessions and clean shutdown
+      shell: powershell
+      run: ./qa/wan-stock/exit.ps1
+    needs:
+    - windows
