@@ -1,0 +1,38 @@
+name: 'Linux same DEB: desktop settings only'
+'on':
+  push:
+    branches:
+    - qa/wan-desktop-5670b4b9baf7-settings-only
+permissions:
+  contents: read
+  actions: read
+env:
+  RUST_VERSION: '1.75'
+  FLUTTER_VERSION: 3.24.5
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VERSION: 1.5.5
+  VCPKG_BINARY_SOURCES: clear
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-desktop-5670b4b9baf7-settings-only'
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        sparse-checkout: qa/wan-desktop
+    - name: Verify the original 5670b4b9baf7 QA bundle and DEB
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: /usr/bin/python3 -IBu qa/wan-desktop/reuse.py
+    - name: Prepare the private X11 desktop and original package
+      run: "set -euo pipefail\nsudo apt-get -o Acquire::Retries=2 update\nsudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \\\n  git curl ca-certificates\
+        \ unzip build-essential pkg-config libssl-dev libx11-dev libsodium-dev protobuf-compiler \\\n  python3-cryptography python3-xlib python3-pil tesseract-ocr tesseract-ocr-eng xauth xvfb x11-utils\
+        \ openbox dbus-daemon dbus-x11 fonts-dejavu-core \\\n  nftables iproute2 libgl1-mesa-dri libglx-mesa0 libegl1 libgles2 libglu1-mesa libgl1 \\\n  libgtk-3-0t64 libxdo3 libxcb-randr0 libxcb-shape0\
+        \ libxcb-xfixes0 libxfixes3 libxtst6 \\\n  libasound2t64 libsystemd0 libva2 libva-drm2 libva-x11-2 libpulse0 libayatana-appindicator3-1 \\\n  libgstreamer-plugins-base1.0-0 gstreamer1.0-pipewire\
+        \ libvulkan1 mesa-vulkan-drivers\nbash qa/wan-desktop/prepare.sh\n"
+      id: prepared
+    - name: Real desktop settings, revoke with missing key, restart and enroll without public STUN
+      if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
+      run: bash qa/wan-desktop/launch.sh settings
