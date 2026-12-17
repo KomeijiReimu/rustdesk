@@ -386,6 +386,8 @@ pub enum Data {
     MouseMoveTime(i64),
     Authorize,
     Close,
+    #[serde(skip)]
+    EndRemoteControl(tokio::sync::mpsc::UnboundedSender<(tokio::sync::oneshot::Sender<()>, bool)>),
     #[cfg(windows)]
     SAS,
     UserSid(Option<u32>),

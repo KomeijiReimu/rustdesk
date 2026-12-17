@@ -268,6 +268,14 @@ class RustdeskImpl {
       required int round,
       dynamic hint}) async {}
 
+  Future<void> sessionControlAction(
+      {required UuidValue sessionId,
+      required String action,
+      required String ticket,
+      dynamic hint}) async {
+    throw UnsupportedError('Session control actions are native only');
+  }
+
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(

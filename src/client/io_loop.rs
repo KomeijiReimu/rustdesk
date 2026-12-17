@@ -114,6 +114,7 @@ pub struct Remote<T: InvokeUiSession> {
     lan_attempt: Option<crate::lan_route::Controller>,
     lan_video_receipts: bool,
     lan_video_pending: u8,
+    defer_privacy_restore: bool,
     diagnostics: crate::session_diagnostics::Controller,
     #[cfg(feature = "flutter")]
     pub(super) recovery_reason: Option<&'static str>,
@@ -178,6 +179,7 @@ impl<T: InvokeUiSession> Remote<T> {
             lan_attempt: None,
             lan_video_receipts: false,
             lan_video_pending: 0,
+            defer_privacy_restore: false,
             diagnostics: Default::default(),
             #[cfg(feature = "flutter")]
             recovery_reason: None,
@@ -1993,8 +1995,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         log::info!("Received first video frame");
                         self.handler.close_success();
                         self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
-                        self.send_toggle_privacy_mode_msg(peer).await;
+                        if !self.defer_privacy_restore {
+                            self.send_toggle_virtual_display_msg(peer).await;
+                            self.send_toggle_privacy_mode_msg(peer).await;
+                        }
                     }
                     self.video_format = CodecFormat::from(&vf);
 
@@ -2054,8 +2058,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             return false;
                         }
                     }
-                    Some(login_response::Union::PeerInfo(pi)) => {
+                    #[allow(unused_mut)]
+                    Some(login_response::Union::PeerInfo(mut pi)) => {
                         self.lan_attempt = None;
+                        #[cfg(feature = "flutter")]
+                        if self.handler.recovery.is_some() && !self.is_connected && peer.is_secured() {
+                            self.defer_privacy_restore = pi.other_remote_sessions || !pi.inherited_privacy_impl.is_empty();
+                            if !pi.inherited_privacy_impl.is_empty() {
+                                self.privacy_screen.mode_change(&pi.inherited_privacy_impl, true);
+                            }
+                        } else {
+                            pi.inherited_privacy_impl.clear();
+                            pi.other_remote_sessions = false;
+                        }
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -2568,6 +2583,19 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(feature = "flutter")]
+                    Some(misc::Union::SessionControl(s)) if peer.is_secured()
+                        && s.action.enum_value() == Ok(session_control::Action::STATUS)
+                        && s.ticket != 0 && s.pending != self.is_connected => {
+                        if let Some(control) = &self.handler.recovery {
+                            if s.pending { control.auth(); }
+                            control.ui.push_event("session_control", &[
+                                ("others", s.others.to_string()), ("ticket", s.ticket.to_string()),
+                                ("privacy", s.privacy.to_string()), ("pending", s.pending.to_string()),
+                                ("allowed", s.allowed.to_string()),
+                            ], &[]);
+                        }
+                    }
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }

@@ -733,6 +733,13 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       onPressed: () => showConnectionMethodDialog(ffi),
     ));
   }
+  if (isDefaultConn && !isWeb && !ffiModel.recovery.obscured) {
+    final control = ffiModel.sessionControl;
+    final label = control.menuLabel;
+    if (label != null) {
+      v.add(TTextMenu(child: label, onPressed: control.show));
+    }
+  }
   // record
   if (!(isDesktop || isWeb) &&
       bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&

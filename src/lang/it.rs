@@ -881,5 +881,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("secure-signal-enable-tip", ""),
         ("secure-signal-disable-tip", ""),
         ("secure-signal-public-stun-tip", ""),
+        ("Other remote sessions: {}", ""),
+        ("Another session is using privacy mode.", ""),
+        ("You do not have permission to disconnect other sessions.", ""),
+        ("Taking over disconnects other remote control sessions and keeps privacy mode on.", ""),
+        ("Disconnect all other remote control sessions?", ""),
+        ("Take over", ""),
+        ("Disconnect others", ""),
    ].iter().cloned().collect();
 }

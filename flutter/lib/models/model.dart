@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/connection_recovery.dart';
+import 'package:flutter_hbb/common/widgets/session_control.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -108,6 +109,10 @@ class CachedPeerData {
 
 class FfiModel with ChangeNotifier {
   final recovery = ConnectionRecovery();
+  late final sessionControl = SessionControl(
+    onAction: (action, ticket) => bind.sessionControlAction(
+        sessionId: sessionId, action: action, ticket: ticket),
+  );
   void Function(int, String, String)? onWindowsFileDrag;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -260,6 +265,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     recovery.reset();
+    sessionControl.reset();
     _pi = PeerInfo();
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -339,6 +345,12 @@ class FfiModel with ChangeNotifier {
     final previousRound = recovery.round;
     final previousPhase = recovery.phase;
     if (ffi == null || ffi.closed || !recovery.update(evt)) return;
+    if (previousRound != recovery.round ||
+        recovery.phase == 'waiting' ||
+        recovery.phase == 'paused' ||
+        recovery.phase == 'failed') {
+      sessionControl.reset();
+    }
     if (recovery.phase == 'image' &&
         (previousPhase != 'image' || previousRound != recovery.round)) {
       waitForFirstImage.value = true;
@@ -384,13 +396,18 @@ class FfiModel with ChangeNotifier {
       'text': kMsgboxTextWaitingForImage,
       'link': '',
     }, sessionId, peerId);
-    updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
+    if (cachedPeerData.updatePrivacyMode.isEmpty) {
+      updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
+    }
     // A live connection_ready can arrive before the other window's snapshot.
     final cachedDirect = data.direct;
     if (direct == null && cachedDirect != null) {
       setConnectionType(peerId, data.secure, cachedDirect, data.streamType);
     }
     await handlePeerInfo(data.peerInfo, peerId, true);
+    if (!isWeb && pi.platformAdditions['session_control'] == true) {
+      await sessionControl.onAction('query', '');
+    }
     if (data.lastCursorId.isNotEmpty) {
       updateLastCursorId(data.lastCursorId);
       handleCursorId(data.lastCursorId);
@@ -403,6 +420,11 @@ class FfiModel with ChangeNotifier {
       var name = evt['name'];
       if (name == 'recovery') {
         _handleRecovery(evt, peerId);
+      } else if (name == 'session_control') {
+        final ffi = parent.target;
+        if (ffi == null || ffi.closed) return;
+        sessionControl.update(evt, ffi.dialogManager,
+            onDecline: () => closeConnection(id: peerId));
       } else if (name == 'route_hint') {
         if (recovery.phase == 'ready' && !recovery.forcedRelay &&
             parent.target?.dialogManager.hasOpenDialogs.value == false) {
@@ -1930,6 +1952,16 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> evt, SessionID sessionId, String peerId,
       {bool confirmed = false}) async {
     notifyListeners();
+    final inherited = evt['inherited'];
+    if (inherited is String) {
+      // Inherited shielding is live session state, not a new saved preference.
+      cachedPeerData.updatePrivacyMode = {'inherited': inherited};
+      PrivacyModeState.find(peerId).value = inherited;
+      return;
+    }
+    // A live notification outranks a window snapshot, even during option lookup.
+    final update = <String, dynamic>{if (confirmed) 'name': 'update_privacy_mode'};
+    cachedPeerData.updatePrivacyMode = update;
     try {
       final isOn = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: 'privacy-mode');
@@ -1937,11 +1969,13 @@ class FfiModel with ChangeNotifier {
         final round = recovery.round;
         var privacyModeImpl = await bind.sessionGetOption(
             sessionId: sessionId, arg: 'privacy-mode-impl-key');
-        if (round != recovery.round) return;
+        if (round != recovery.round ||
+            !identical(cachedPeerData.updatePrivacyMode, update)) return;
         // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
         final initDefaultPrivacyMode = 'privacy_mode_impl_mag';
-        PrivacyModeState.find(peerId).value =
-            privacyModeImpl ?? initDefaultPrivacyMode;
+        final mode = privacyModeImpl ?? initDefaultPrivacyMode;
+        if (confirmed) update['inherited'] = mode;
+        PrivacyModeState.find(peerId).value = mode;
         final ffi = parent.target;
         if (confirmed && ffi != null && ffi.sessionId == sessionId &&
             evt['restore_image_session'] == sessionId.toString() &&
@@ -1950,6 +1984,7 @@ class FfiModel with ChangeNotifier {
           unawaited(restorePrivacyScreenImage(ffi, peerId));
         }
       } else {
+        if (confirmed) update['inherited'] = '';
         PrivacyModeState.find(peerId).value = '';
       }
     } catch (e) {
@@ -4360,6 +4395,7 @@ class FFI {
   /// Mobile reuse FFI
   void mobileReset() {
     ffiModel.recovery.reset();
+    ffiModel.sessionControl.reset();
     ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;

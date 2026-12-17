@@ -3934,6 +3934,7 @@ impl LoginConfigHandler {
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
             lan_challenge: self.lan_challenge.clone(),
+            session_control_supported: cfg!(feature = "flutter") && self.conn_type == ConnType::DEFAULT_CONN,
             lan_video_receipts: !self.lan_challenge.is_empty(),
             version: crate::VERSION.to_string(),
             os_login,

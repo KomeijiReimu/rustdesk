@@ -881,5 +881,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("secure-signal-enable-tip", "為 {} 啟用已驗證身分的直連？\n\n本裝置將記住目前伺服器的公開金鑰。伺服器管理員核准後，雙方裝置可以在直連前互相驗證身分。\n\n直連時，對方裝置可能看到你的網路位址。\n\n啟用後，請分別開啟要使用的 UDP、IPv6 或 WebRTC 選項。"),
         ("secure-signal-disable-tip", "關閉 {} 的已驗證身分直連？本裝置將恢復使用一般連線設定，其他伺服器的設定不變。"),
         ("secure-signal-public-stun-tip", "未設定 ICE 伺服器時，允許使用 stun.cloudflare.com:3478 和 stun.l.google.com:19302 為 UDP 或 WebRTC 直連探測本機的公用 IP 位址。這兩項服務都能看到該位址。"),
+        ("Other remote sessions: {}", "其他遠端控制連線：{}"),
+        ("Another session is using privacy mode.", "另一個工作階段正在使用隱私模式。"),
+        ("You do not have permission to disconnect other sessions.", "你沒有權限中斷其他工作階段。"),
+        ("Taking over disconnects other remote control sessions and keeps privacy mode on.", "接管會中斷其他遠端控制連線，並保持隱私模式開啟。"),
+        ("Disconnect all other remote control sessions?", "要中斷所有其他遠端控制連線嗎？"),
+        ("Take over", "接管"),
+        ("Disconnect others", "中斷其他連線"),
     ].iter().cloned().collect();
 }

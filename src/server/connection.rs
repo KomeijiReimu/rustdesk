@@ -82,6 +82,7 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod lan_video;
+mod session_control;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -305,6 +306,8 @@ enum MessageInput {
     Event(QueuedInput),
     #[cfg(windows)]
     ReleaseOwned,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Drained { committed: bool, done: tokio::sync::oneshot::Sender<()> },
     BlockOn,
     BlockOff,
 }
@@ -406,6 +409,8 @@ pub struct Connection<'a> {
     lan_rendezvous: Option<crate::lan_route::Scope>,
     lan_deferred: Option<Message>,
     lan_video: Option<lan_video::Window>,
+    control: Option<session_control::Offer>,
+    inherited_privacy: Option<session_control::Inherited>,
     diagnostics: crate::session_diagnostics::Host,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -419,6 +424,7 @@ pub struct Connection<'a> {
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
+    rx_from_cm: session_control::CmInbox,
     authorized: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
@@ -489,7 +495,7 @@ pub struct Connection<'a> {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios", target_os = "windows")))]
+    #[cfg(target_os = "android")]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
     sent_final_message: bool,
@@ -641,7 +647,7 @@ impl Connection<'_> {
             challenge: Config::get_auto_password(6),
             ..Default::default()
         };
-        let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
+        let (tx_from_cm_holder, rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
         // holding tx_from_cm_holder to avoid cpu burning of rx_from_cm.recv when all sender closed
         let tx_from_cm = tx_from_cm_holder.clone();
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -649,7 +655,7 @@ impl Connection<'_> {
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
-        let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+        let hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
@@ -670,6 +676,9 @@ impl Connection<'_> {
             lan_rendezvous,
             lan_deferred: None,
             lan_video: None,
+            control: None,
+            inherited_privacy: None,
+            rx_from_cm: session_control::CmInbox::new(rx_from_cm),
             diagnostics: Default::default(),
             server,
             hash,
@@ -738,7 +747,7 @@ impl Connection<'_> {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios", target_os = "windows")))]
+            #[cfg(target_os = "android")]
             pressed_modifiers: Default::default(),
             closed: false,
             sent_final_message: false,
@@ -808,7 +817,11 @@ impl Connection<'_> {
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
-        let started = Instant::now();
+        let mut close = session_control::CloseSignals {
+            started: Instant::now(),
+            hbbs_rx,
+            manual: false,
+        };
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
@@ -822,7 +835,7 @@ impl Connection<'_> {
             });
         }
         #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -847,10 +860,9 @@ impl Connection<'_> {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
-        let mut manual_disconnect = false;
         loop {
             if let Some(message) = conn.lan_deferred.take() {
-                if !conn.on_message(message).await {
+                if !conn.on_message(message, &mut close).await {
                     break;
                 }
             }
@@ -864,13 +876,14 @@ impl Connection<'_> {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
-                _ = login_deadline(conn.authorized, started) => {
+                _ = login_deadline(conn.authorized, close.started) => {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
-                Some(data) = rx_from_cm.recv() => {
+                Some(data) = conn.rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            if conn.awaiting_control() { continue; }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
@@ -884,7 +897,7 @@ impl Connection<'_> {
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
-                            manual_disconnect = true;
+                            close.manual = true;
                             conn.send_close_reason_no_retry("").await;
                             conn.on_close("connection manager", true).await;
                             break;
@@ -1183,7 +1196,7 @@ impl Connection<'_> {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
-                                    if !conn.on_message(msg_in).await {
+                                    if !conn.on_message(msg_in, &mut close).await {
                                         break;
                                     }
                                     if conn.port_forward_socket.is_some() && conn.authorized {
@@ -1219,11 +1232,9 @@ impl Connection<'_> {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
-                Ok(conns) = hbbs_rx.recv() => {
+                Ok(conns) = close.hbbs_rx.recv() => {
                     if conns.contains(&id) {
-                        manual_disconnect = true;
-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
-                        conn.on_close("web console", true).await;
+                        conn.close_by_web_console(&mut close).await;
                         break;
                     }
                 }
@@ -1324,6 +1335,45 @@ impl Connection<'_> {
                 },
                 Some(data) = rx_from_authed.recv() => {
                     match data {
+                        ipc::Data::EndRemoteControl(ready) => {
+                            if ready.is_closed() { continue; }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                let (done, drained) = tokio::sync::oneshot::channel();
+                                if conn.tx_input.send(MessageInput::Drained { committed: false, done }).is_err() {
+                                    conn.on_close("Input worker unavailable", true).await;
+                                    break;
+                                }
+                                tokio::select! {
+                                    _ = ready.closed() => continue,
+                                    result = drained => if result.is_err() {
+                                        conn.on_close("Input worker unavailable", true).await;
+                                        break;
+                                    },
+                                }
+                            }
+                            // A dropped acknowledgement aborts the handoff, not this session.
+                            let (release, wait) = tokio::sync::oneshot::channel();
+                            if ready.send((release, conn.lock_after_session_end && conn.keyboard)).is_err()
+                                || wait.await.is_err() {
+                                continue;
+                            }
+                            conn.on_close("Session taken over", false).await;
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                // on_close queues the Windows release. A cancelled handoff
+                                // must leave the original controller's held input intact.
+                                let (done, released) = tokio::sync::oneshot::channel();
+                                if conn.tx_input.send(MessageInput::Drained { committed: true, done }).is_err()
+                                    || released.await.is_err()
+                                {
+                                    log::trace!("Input worker stopped during controller handoff");
+                                }
+                            }
+                            conn.send_close_reason_no_retry("").await;
+                            close.manual = true;
+                            break;
+                        }
                         ipc::Data::Close => {
                             conn.send_before_close(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
@@ -1355,6 +1405,9 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    if conn.control.is_some() && !conn.send_control_status(false).await {
+                        break;
+                    }
                     // A peer can still answer TestDelay while never returning video credits.
                     // Capture resumes on its own after 3s, so do not wait indefinitely here.
                     if conn.lan_video.as_ref().is_some_and(|w| w.stalled(Duration::from_millis(SEND_TIMEOUT_VIDEO))) {
@@ -1437,13 +1490,19 @@ impl Connection<'_> {
             conn.try_empty_file_clipboard();
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if conn.inherited_privacy.take().is_some_and(|p| p.lock_on_failure) {
+            #[cfg(target_os = "macos")]
+            privacy_mode::macos::turn_off_before_lock(id);
+            lock_screen().await;
+        }
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
-        if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
+        if let Err(err) = conn.try_port_forward_loop().await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
         }
@@ -1460,7 +1519,7 @@ impl Connection<'_> {
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+            peer_close_timeout(conn.stream, is_kcp, close.manual, conn.authorized)
         } else {
             None
         };
@@ -1471,7 +1530,7 @@ impl Connection<'_> {
     fn handle_input(
         receiver: std_mpsc::Receiver<MessageInput>,
         tx: Sender,
-        #[cfg(windows)] conn_id: i32,
+        conn_id: i32,
         #[cfg(windows)] generation: Arc<AtomicU64>,
     ) {
         let mut block_input_mode = false;
@@ -1484,7 +1543,9 @@ impl Connection<'_> {
         reset_input_ondisconn();
         #[cfg(windows)]
         let inject_key = |msg: &KeyEvent| handle_key(msg, conn_id);
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let inject_key = |msg: &KeyEvent| handle_owned_key(msg, conn_id);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let inject_key = handle_key;
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -1523,6 +1584,13 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     MessageInput::ReleaseOwned => portable_client::release_owned_input(conn_id),
+                    MessageInput::Drained { committed, done } => {
+                        if committed {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            release_owned_input(conn_id);
+                        }
+                        let _ = done.send(());
+                    }
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
@@ -1558,6 +1626,8 @@ impl Connection<'_> {
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        release_owned_input(conn_id);
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -1570,10 +1640,7 @@ impl Connection<'_> {
         log::debug!("post_seq_loop exited");
     }
 
-    async fn try_port_forward_loop(
-        &mut self,
-        rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
-    ) -> ResultType<()> {
+    async fn try_port_forward_loop(&mut self) -> ResultType<()> {
         let mut last_recv_time = Instant::now();
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
@@ -1581,7 +1648,7 @@ impl Connection<'_> {
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
-                    Some(data) = rx_from_cm.recv() => {
+                    Some(data) = self.rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
                                 bail!("Close requested from connection manager");
@@ -2141,16 +2208,20 @@ impl Connection<'_> {
         if !self.check_trusted_device().await {
             return false;
         }
+        if self.lr.union.is_none() && privacy_mode::is_in_privacy_mode()
+            && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id)
+        {
+            if !self.supports_control() {
+                return self.check_privacy_mode_on().await;
+            }
+            self.stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
+            return self.send_control_status(true).await;
+        }
+        self.finish_authorization().await
+    }
+
+    async fn finish_authorization(&mut self) -> bool {
         self.lr.trusted_device_v2_token.clear();
-        self.authorized = true;
-        self.unauthorized_id = None;
-        // One-time means gone once it has let a peer in, not once that peer
-        // leaves. This session's later logins come in on the password the
-        // session remembers, so they are not affected.
-        password::update_temporary_password();
-        // Releases the budget `check_id_whitelist` charges against this address: only a peer
-        // that got this far proved more than a self-reported id.
-        self.clear_id_whitelist_failures();
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
         } else if self.is_port_forward() {
@@ -2162,13 +2233,31 @@ impl Connection<'_> {
         } else {
             (0, AuthConnType::Remote)
         };
-        self.authed_conn_id = Some(self::raii::AuthedConnID::new(
-            self.inner.id(),
+        let register = |conn: &Self| self::raii::AuthedConnID::new(
+            conn.inner.id(),
             auth_conn_type,
-            self.session_key(),
-            self.tx_from_authed.clone(),
-            self.lr.clone(),
-        ));
+            conn.session_key(),
+            conn.tx_from_authed.clone(),
+            conn.lr.clone(),
+        );
+        self.authed_conn_id = if auth_conn_type == AuthConnType::Remote {
+            self.admit_remote(register)
+        } else {
+            Some(register(self))
+        };
+        if self.authed_conn_id.is_none() {
+            self.send_login_error_before_close("Connection not allowed").await;
+            return false;
+        }
+        self.authorized = true;
+        self.unauthorized_id = None;
+        // One-time means gone once it has let a peer in, not once that peer
+        // leaves. This session's later logins come in on the password the
+        // session remembers, so they are not affected.
+        password::update_temporary_password();
+        // Releases the budget `check_id_whitelist` charges against this address: only a peer
+        // that got this far proved more than a self-reported id.
+        self.clear_id_whitelist_failures();
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -2272,6 +2361,10 @@ impl Connection<'_> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.is_authed_remote_conn() && self.supports_control() {
+            platform_additions.insert("session_control".into(), json!(true));
         }
         #[cfg(target_os = "macos")]
         if camera::is_camera_supported() {
@@ -2507,10 +2600,36 @@ impl Connection<'_> {
                 }
             }
         }
+        if self.is_authed_remote_conn() && self.admit_remote(|_| ()).is_none() {
+            self.send_login_error_before_close("Connection not allowed").await;
+            return false;
+        }
+        let control = res.has_peer_info() && self.is_authed_remote_conn() && self.supports_control();
+        if control {
+            let info = res.mut_peer_info();
+            info.other_remote_sessions = AUTHED_CONNS.lock().unwrap().iter()
+                .any(|c| c.conn_type == AuthConnType::Remote && c.conn_id != self.inner.id);
+            if let Some(inherited) = &self.inherited_privacy {
+                info.inherited_privacy_impl = inherited.implementation.clone();
+            }
+        }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
-        self.send(msg_out).await;
+        if self.inherited_privacy.is_some() {
+            if !control {
+                self.send_before_close(msg_out).await;
+                return false;
+            }
+            if self.stream.send(&msg_out).await.is_err() {
+                return false;
+            }
+        } else {
+            self.send(msg_out).await;
+        }
         self.update_scoped_login_options().await;
+        if control && !self.send_control_status(true).await {
+            return false;
+        }
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
             let is_existing_dir = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
@@ -2547,7 +2666,7 @@ impl Connection<'_> {
             self.send_permission(Permission::Keyboard, false).await;
         } else if sub_service {
             if !wait_session_id_confirm {
-                self.try_sub_monitor_services();
+                return self.try_sub_monitor_services();
             }
         }
         true
@@ -2575,10 +2694,9 @@ impl Connection<'_> {
         self.port_forward_socket.is_some() || self.port_forward_mux.is_some()
     }
 
-    fn try_sub_monitor_services(&mut self) {
+    fn try_sub_monitor_services(&mut self) -> bool {
         let is_remote = self.is_remote();
         if is_remote && !self.services_subed {
-            self.services_subed = true;
             if let Some(s) = self.server.upgrade() {
                 let mut noperms = Vec::new();
                 if !self.peer_keyboard_enabled() && !self.show_remote_cursor {
@@ -2613,9 +2731,16 @@ impl Connection<'_> {
                 if self.host_pointer_feedback && !s.contains(NAME_HOST_POINTER_FEEDBACK) {
                     s.add_service(new_host_pointer_feedback());
                 }
-                s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
+                if self.admit_remote(|conn| s.add_monitor_connection(conn.inner.clone(), &noperms, conn.display_idx)).is_none() {
+                    return false;
+                }
+                self.inherited_privacy = None;
+            } else if self.inherited_privacy.is_some() {
+                return false;
             }
+            self.services_subed = true;
         }
+        true
     }
 
     #[cfg(windows)]
@@ -3339,7 +3464,7 @@ impl Connection<'_> {
         }
     }
 
-    async fn on_message(&mut self, msg: Message) -> bool {
+    async fn on_message(&mut self, msg: Message, close: &mut session_control::CloseSignals) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
@@ -3356,6 +3481,12 @@ impl Connection<'_> {
             if let Some(message) = self.authorized_scope_violation(&msg) {
                 return self.handle_authorized_scope_violation(message).await;
             }
+        }
+        if let Some(misc::Union::SessionControl(control)) = msg.misc().union.as_ref() {
+            return self.handle_control(control, close).await;
+        }
+        if self.awaiting_control() && !matches!(msg.union, Some(message::Union::TestDelay(_))) {
+            return true;
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
@@ -3428,7 +3559,7 @@ impl Connection<'_> {
                     self.port_forward_address = addr;
                 }
                 _ => {
-                    if !self.check_privacy_mode_on().await {
+                    if !self.supports_control() && !self.check_privacy_mode_on().await {
                         return false;
                     }
                 }
@@ -3840,15 +3971,6 @@ impl Connection<'_> {
                         };
                         #[cfg(windows)]
                         let is_press = me.press;
-
-                        #[cfg(not(windows))]
-                        if let Some(key) = key {
-                            if is_press {
-                                self.pressed_modifiers.insert(key);
-                            } else {
-                                self.pressed_modifiers.remove(&key);
-                            }
-                        }
 
                         if is_press {
                             match me.union {
@@ -4539,8 +4661,8 @@ impl Connection<'_> {
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
-                            } else if !self.terminal {
-                                self.try_sub_monitor_services();
+                            } else if !self.terminal && !self.try_sub_monitor_services() {
+                                return false;
                             }
                         }
                     }
@@ -6371,14 +6493,6 @@ impl Connection<'_> {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn release_pressed_modifiers(&mut self) {
-        for modifier in self.pressed_modifiers.iter() {
-            rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
-        }
-        self.pressed_modifiers.clear();
-    }
-
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
         if Config::get_option("allow-auto-disconnect") == "Y" {
             let mut minute: u64 = Config::get_option("auto-disconnect-timeout")
@@ -7429,8 +7543,6 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.release_pressed_modifiers();
         #[cfg(windows)]
         if !self.closed {
             self.cancel_file_drag();
@@ -7763,7 +7875,9 @@ mod raii {
                 .iter()
                 .filter(|c| c.conn_type == AuthConnType::Remote)
                 .count();
-            if remote_count == 0 {
+            // During handoff the new owner has not subscribed yet.
+            // reset_all() would unconditionally remove its private virtual display.
+            if remote_count == 0 && !privacy_mode::is_in_privacy_mode() {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;
