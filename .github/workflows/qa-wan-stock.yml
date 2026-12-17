@@ -1,0 +1,51 @@
+name: Diagnose Windows relay wait (same archive, not a release gate)
+'on':
+  push:
+    branches:
+    - qa/wan-stock-27498f9868bb-pairs
+permissions:
+  contents: read
+  actions: read
+jobs:
+  live:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/wan-stock-27498f9868bb-pairs'
+    runs-on: windows-2022
+    timeout-minutes: 13
+    env:
+      LAN_SCENARIO: deny
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        sparse-checkout: qa/wan-stock
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+        architecture: x64
+    - name: Check harness syntax
+      shell: pwsh
+      run: 'Get-ChildItem qa/wan-stock/*.ps1 | ForEach-Object { [void][scriptblock]::Create((Get-Content -Raw -LiteralPath $_.FullName)) }
+
+        python -I -B -m compileall -q qa/wan-stock
+
+        '
+    - name: Install pinned policy dependencies
+      shell: pwsh
+      run: 'python -I -B -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r qa/wan-stock/requirements.txt'
+    - name: Verify candidate and OSS 1.1.16
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python -I -B qa/wan-stock/acquire.py
+    - name: Observe original hbbr and single-worker control, alternating clean sessions
+      shell: pwsh
+      run: |
+        $n = 0
+        foreach ($setting in @('default','single','default','single','default')) {
+          $n++
+          Write-Output "DIAGNOSTIC ONLY: sample $n condition $setting"
+          $env:QA_RELAY_CONTROL = if ($setting -eq 'single') { 'single' } else { '' }
+          & ./qa/wan-stock/run.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'incomplete sample' }
+        }
+        Write-Output 'END: 5 diagnostic samples, not a product acceptance run'

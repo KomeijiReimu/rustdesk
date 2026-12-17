@@ -1,0 +1,12 @@
+{
+  "product": "27498f9868bbe59b9ce46c1533969a1ebadda0b3",
+  "name": "wan-stock-windows-x64",
+  "workflow": ".github/workflows/qa-wan-stock.yml",
+  "source": {
+    "head": "72821e6a85e5b3fc34f9af986f1846e61c0d185e",
+    "branch": "qa/wan-stock-27498f9868bb-a",
+    "run": 49849830798,
+    "artifact": 17030170970,
+    "digest": "e1fc1a39164801e3f9cc825ca6016f6b19d5367d504ab5c3ea6cc91eee368c7f"
+  }
+}
