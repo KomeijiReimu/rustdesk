@@ -112,6 +112,8 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     lan_attempt: Option<crate::lan_route::Controller>,
+    lan_video_receipts: bool,
+    lan_video_pending: u8,
     diagnostics: crate::session_diagnostics::Controller,
     #[cfg(feature = "flutter")]
     pub(super) recovery_reason: Option<&'static str>,
@@ -174,6 +176,8 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             lan_attempt: None,
+            lan_video_receipts: false,
+            lan_video_pending: 0,
             diagnostics: Default::default(),
             #[cfg(feature = "flutter")]
             recovery_reason: None,
@@ -916,6 +920,23 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
+            Data::LanVideoConsumed => {
+                if self.lan_video_pending == 0 {
+                    return true;
+                }
+                self.lan_video_pending -= 1;
+                let mut receipt = Misc::new();
+                receipt.set_video_received(true);
+                let mut msg = Message::new();
+                msg.set_misc(receipt);
+                if let Err(err) = peer.send(&msg).await {
+                    self.sent_close_reason = true;
+                    if !self.recover_transport(Some("network")) {
+                        self.handler.on_establish_connection_error(err.to_string());
+                    }
+                    return false;
+                }
+            }
             Data::Close => {
                 #[cfg(all(windows, feature = "flutter"))]
                 self.file_drag.finish("Connection closed");
@@ -1922,11 +1943,17 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            if let Some(message::Union::LoginResponse(login)) = msg_in.union.as_ref() {
+                if !self.is_connected {
+                    self.lan_video_receipts &= login.lan_video_receipts && login.has_peer_info();
+                }
+            }
             match msg_in.union {
                 Some(message::Union::LanRoute(offer)) if !self.is_connected => {
                     if let Some(attempt) = self.lan_attempt.take() {
                         match attempt.answer(peer, offer).await {
                             Ok(true) => {
+                                self.lan_video_receipts = true;
                                 self.handler.update_direct(Some(true));
                                 self.handler.set_connection_type(true, true, "LAN/WebRTC");
                                 self.diagnostics.set_route("LAN/WebRTC");
@@ -1957,6 +1984,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(feature = "flutter")]
                 Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen.reply(reply),
                 Some(message::Union::VideoFrame(vf)) => {
+                    if self.lan_video_receipts && (!self.is_connected || self.lan_video_pending >= 2) {
+                        self.handler.on_establish_connection_error("Invalid LAN video window".into());
+                        return false;
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");
@@ -1989,6 +2020,13 @@ impl<T: InvokeUiSession> Remote<T> {
                         } else {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
                         }
+                    }
+                    if self.lan_video_receipts {
+                        if thread.video_sender.send(MediaData::LanReceipt(self.sender.clone())).is_err() {
+                            self.handler.on_establish_connection_error("Video decoder stopped".into());
+                            return false;
+                        }
+                        self.lan_video_pending += 1;
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -3517,6 +3555,41 @@ mod tests {
 
     async fn arrives(far: &mut Stream) -> bool {
         matches!(hbb_common::timeout(300, far.next()).await, Ok(Some(Ok(_))))
+    }
+
+    #[tokio::test]
+    async fn lan_credit_waits_for_the_decoder_even_when_a_refresh_discards_the_frame() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.is_connected = true;
+        remote.first_frame = true;
+        remote.lan_video_receipts = true;
+        let (video_sender, video_receiver) = std::sync::mpsc::channel();
+        let queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let discard = Arc::new(RwLock::new(true));
+        remote.video_threads.insert(0, VideoThread {
+            diagnostics: Default::default(),
+            video_queue: queue.clone(),
+            video_sender,
+            decode_fps: Default::default(),
+            frame_count: Default::default(),
+            discard_queue: discard.clone(),
+            fps_control: Default::default(),
+        });
+        let mut msg = Message::new();
+        msg.set_video_frame(VideoFrame::new());
+        let bytes = msg.write_to_bytes().unwrap();
+        assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+        assert!(!arrives(&mut far).await);
+        assert!(remote.receiver.is_empty());
+        client::start_video_thread(
+            remote.handler.clone(), 0, video_receiver, queue, Default::default(),
+            remote.chroma.clone(), discard, Default::default(),
+            |_, _, _, _| panic!("discarded frames must not render"),
+        );
+        let receipt = timeout(3000, remote.receiver.recv()).await.unwrap().unwrap();
+        assert!(remote.handle_msg_from_ui(receipt, &mut peer).await);
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        assert!(Message::parse_from_bytes(&bytes).unwrap().misc().video_received());
     }
 
     fn clipboard() -> Data {

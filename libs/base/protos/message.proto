@@ -88,6 +88,7 @@ message LoginRequest {
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
   bytes lan_challenge = 20;
+  bool lan_video_receipts = 22;
 }
 
 // Only inside the authenticated session, before its successful LoginResponse.
@@ -170,6 +171,7 @@ message LoginResponse {
   bool enable_trusted_devices = 3;
   bool trusted_device_v2_supported = 4;
   bytes trusted_device_v2_token = 5;
+  bool lan_video_receipts = 6;
 }
 
 message TouchScaleUpdate {

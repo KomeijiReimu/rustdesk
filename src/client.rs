@@ -3934,6 +3934,7 @@ impl LoginConfigHandler {
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
             lan_challenge: self.lan_challenge.clone(),
+            lan_video_receipts: !self.lan_challenge.is_empty(),
             version: crate::VERSION.to_string(),
             os_login,
             hwid,
@@ -4047,6 +4048,7 @@ impl LoginConfigHandler {
 pub enum MediaData {
     VideoQueue,
     VideoFrame(Box<VideoFrame>),
+    LanReceipt(tokio::sync::mpsc::UnboundedSender<Data>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4204,6 +4206,13 @@ pub fn start_video_thread<F, T>(
                             session.send(Data::Message(
                                 session.lc.read().unwrap().update_supported_decodings(),
                             ));
+                        }
+                    }
+                    // The marker follows the frame on this decoder's FIFO, even when
+                    // a refresh discarded it. Never return credit to a later round.
+                    MediaData::LanReceipt(sender) => {
+                        if sender.send(Data::LanVideoConsumed).is_err() {
+                            break;
                         }
                     }
                     MediaData::Reset => {
@@ -5120,6 +5129,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     Close,
+    LanVideoConsumed,
     #[cfg(all(windows, feature = "flutter"))]
     WindowsFileDrag(io_loop::file_drag::Event),
     #[cfg(feature = "flutter")]

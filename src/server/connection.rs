@@ -81,6 +81,7 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
 #[cfg(target_os = "linux")]
 mod linux_terminal;
+mod lan_video;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -273,6 +274,7 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    lan_backlog: Option<Arc<lan_video::Backlog>>,
 }
 
 struct InputMouse {
@@ -403,6 +405,7 @@ pub struct Connection<'a> {
     wan_kcp: &'a mut Option<Arc<crate::kcp_stream::KcpStream>>,
     lan_rendezvous: Option<crate::lan_route::Scope>,
     lan_deferred: Option<Message>,
+    lan_video: Option<lan_video::Window>,
     diagnostics: crate::session_diagnostics::Host,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -529,7 +532,7 @@ pub struct Connection<'a> {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self { id, tx, tx_video, lan_backlog: None }
     }
 }
 
@@ -551,6 +554,9 @@ impl Subscriber for ConnInner {
             _ => false,
         };
         let tx = if tx_by_video {
+            if self.lan_backlog.as_ref().is_some_and(|q| !q.reserve()) {
+                return;
+            }
             self.tx_video.as_mut()
         } else {
             self.tx.as_mut()
@@ -652,11 +658,7 @@ impl Connection<'_> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Connection {
-            inner: ConnInner {
-                id,
-                tx: Some(tx),
-                tx_video: Some(tx_video),
-            },
+            inner: ConnInner::new(id, Some(tx), Some(tx_video)),
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
@@ -667,6 +669,7 @@ impl Connection<'_> {
             wan_kcp,
             lan_rendezvous,
             lan_deferred: None,
+            lan_video: None,
             diagnostics: Default::default(),
             server,
             hash,
@@ -1224,9 +1227,13 @@ impl Connection<'_> {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
+                Some((instant, value)) = rx_video.recv(), if conn.lan_video.as_ref().map_or(true, lan_video::Window::writable) => {
+                    if conn.inner.lan_backlog.as_ref().is_some_and(|q| !q.take()) {
+                        conn.on_close("LAN video queue overflow", false).await;
+                        break;
+                    }
                     let queued = instant.elapsed();
-                    if !conn.video_ack_required {
+                    if !conn.video_ack_required && conn.lan_video.is_none() {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
@@ -1238,6 +1245,9 @@ impl Connection<'_> {
                     }
                     if let Some(message::Union::VideoFrame(vf)) = &value.union {
                         conn.diagnostics.sent(vf.encode_us, queued, writing.elapsed());
+                        if let Some(display) = conn.lan_video.as_mut().and_then(|w| w.sent(vf.display as usize)) {
+                            video_service::notify_video_frame_fetched(display, id, Some(instant.into()));
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -1345,6 +1355,12 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    // A peer can still answer TestDelay while never returning video credits.
+                    // Capture resumes on its own after 3s, so do not wait indefinitely here.
+                    if conn.lan_video.as_ref().is_some_and(|w| w.stalled(Duration::from_millis(SEND_TIMEOUT_VIDEO))) {
+                        conn.on_close("Video receipt timeout", false).await;
+                        break;
+                    }
                     #[cfg(windows)]
                     if conn.file_drag.active().is_some() && !conn.can_file_drag() {
                         conn.revoke_file_drag("File drop no longer available").await;
@@ -2467,15 +2483,22 @@ impl Connection<'_> {
                 ))
                 .await
                 {
-                    Ok(true) => {
-                        if self.stream.is_webrtc() {
-                            self.wan_kcp.take();
-                        }
-                    }
-                    Ok(false) => {
+                    Ok(crate::lan_route::Upgrade::Closed) => {
                         self.on_close("Peer close", true).await;
                         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
                         return false;
+                    }
+                    Ok(route) => {
+                        if self.stream.is_webrtc() {
+                            self.wan_kcp.take();
+                        }
+                        if matches!(route, crate::lan_route::Upgrade::Committed)
+                            && self.lr.lan_video_receipts && !self.video_ack_required
+                        {
+                            self.lan_video = Some(Default::default());
+                            self.inner.lan_backlog = Some(Default::default());
+                            res.lan_video_receipts = true;
+                        }
                     }
                     Err(error) => {
                         self.on_close(&error.to_string(), true).await;
@@ -4397,6 +4420,13 @@ impl Connection<'_> {
                         if self.should_handle_render_broadcast_message() {
                             self.refresh_video_display(Some(display as usize));
                             self.update_auto_disconnect_timer();
+                        }
+                    }
+                    Some(misc::Union::VideoReceived(received)) if self.lan_video.is_some() => {
+                        if received {
+                            if let Some(display) = self.lan_video.as_mut().and_then(lan_video::Window::received) {
+                                video_service::notify_video_frame_fetched(display, self.inner.id, None);
+                            }
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
