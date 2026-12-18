@@ -240,6 +240,12 @@ impl Connection<'_> {
             return self.send_control_status(true).await;
         }
         if pending {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if self.requires_lock_aware_client() {
+                drop(held);
+                self.send_login_error_before_close("Please update the controlling device to connect to this locked desktop.").await;
+                return false;
+            }
             if !privacy_mode::transfer_private_display(current.owner, &current.implementation, self.inner.id) {
                 return false;
             }

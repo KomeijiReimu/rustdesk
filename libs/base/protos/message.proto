@@ -91,6 +91,7 @@ message LoginRequest {
   bool session_control_supported = 21;
   bool lan_video_receipts = 22;
   bool session_drop_supported = 23;
+  bool suppress_auto_login_supported = 24;
 }
 
 // Only inside the authenticated session, before its successful LoginResponse.
@@ -160,6 +161,7 @@ message PeerInfo {
   WindowsSessions windows_sessions = 13;
   string inherited_privacy_impl = 14;
   bool other_remote_sessions = 15;
+  bool suppress_auto_login = 16;
 }
 
 message WindowsSession {  

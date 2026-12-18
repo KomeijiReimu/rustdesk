@@ -83,6 +83,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 mod linux_terminal;
 mod lan_video;
 mod session_control;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod session_lock;
 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
 mod session_drop;
 mod trusted_devices;
@@ -413,6 +415,10 @@ pub struct Connection<'a> {
     lan_video: Option<lan_video::Window>,
     control: Option<session_control::Offer>,
     inherited_privacy: Option<session_control::Inherited>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    host_lock: session_lock::Lease,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    controller_lock_requested: bool,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     session_drop: session_drop::State,
     diagnostics: crate::session_diagnostics::Host,
@@ -682,6 +688,10 @@ impl Connection<'_> {
             lan_video: None,
             control: None,
             inherited_privacy: None,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            host_lock: Default::default(),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            controller_lock_requested: false,
             rx_from_cm: session_control::CmInbox::new(rx_from_cm),
             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             session_drop: Default::default(),
@@ -823,6 +833,8 @@ impl Connection<'_> {
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let mut handed_off = false;
         let mut close = session_control::CloseSignals {
             started: Instant::now(),
             hbbs_rx,
@@ -1374,10 +1386,15 @@ impl Connection<'_> {
                             }
                             // A dropped acknowledgement aborts the handoff, not this session.
                             let (release, wait) = tokio::sync::oneshot::channel();
-                            if ready.send((release, conn.lock_after_session_end && conn.keyboard)).is_err()
+                            let lock = conn.lock_after_session_end && conn.keyboard;
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                            let lock = lock || conn.host_lock.lock_on_handoff_failure();
+                            if ready.send((release, lock)).is_err()
                                 || wait.await.is_err() {
                                 continue;
                             }
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                            { handed_off = true; }
                             conn.on_close("Session taken over", false).await;
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             {
@@ -1512,11 +1529,14 @@ impl Connection<'_> {
             conn.try_empty_file_clipboard();
         }
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if conn.inherited_privacy.take().is_some_and(|p| p.lock_on_failure) {
-            #[cfg(target_os = "macos")]
-            privacy_mode::macos::turn_off_before_lock(id);
-            lock_screen().await;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            // A broken send or a bare break must not remove the privacy cover first.
+            if !conn.closed && conn.is_authed_remote_conn() {
+                conn.on_close("End", true).await;
+            }
+            let inherited = conn.inherited_privacy.take().is_some_and(|p| p.lock_on_failure);
+            conn.host_lock.leave(handed_off, inherited, id, conn.controller_lock_requested).await;
         }
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
@@ -2230,6 +2250,12 @@ impl Connection<'_> {
         if !self.check_trusted_device().await {
             return false;
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.lr.union.is_none() && self.requires_lock_aware_client() {
+            // Older controllers can type a saved password as ordinary key events.
+            self.send_login_error_before_close("Please update the controlling device to connect to this locked desktop.").await;
+            return false;
+        }
         if self.lr.union.is_none() && privacy_mode::is_in_privacy_mode()
             && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id)
         {
@@ -2240,6 +2266,18 @@ impl Connection<'_> {
             return self.send_control_status(true).await;
         }
         self.finish_authorization().await
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn requires_lock_aware_client(&self) -> bool {
+        !self.lr.suppress_auto_login_supported && Config::get_bool_option(keys::OPTION_ALLOW_LOCK_ON_CONNECT)
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn requires_desktop_admission(&self) -> bool {
+        self.inherited_privacy.is_some()
+            || Config::get_bool_option(keys::OPTION_ALLOW_LOCK_ON_CONNECT)
+            || Config::get_bool_option(keys::OPTION_ENABLE_LOCK_ON_DISCONNECT)
     }
 
     async fn finish_authorization(&mut self) -> bool {
@@ -2441,6 +2479,11 @@ impl Connection<'_> {
                 }
             }
             if !msg.is_empty() {
+                // An authorized connection must not resume dispatch without a lock lease.
+                if self.requires_desktop_admission() {
+                    self.send_login_error_before_close(msg).await;
+                    return false;
+                }
                 res.set_error(msg);
                 let mut msg_out = Message::new();
                 msg_out.set_login_response(res);
@@ -2548,6 +2591,11 @@ impl Connection<'_> {
             };
             match displays_on_login {
                 Err(err) => {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    if self.requires_desktop_admission() {
+                        self.send_login_error_before_close(err).await;
+                        return false;
+                    }
                     res.set_error(format!("{}", err));
                 }
                 Ok((displays, primary_display_idx)) => {
@@ -2587,7 +2635,10 @@ impl Connection<'_> {
             }
             self.on_remote_authorized();
         }
-        if !self.enroll_trusted_device(&mut res).await {
+        // Do not replace a trusted-device credential before desktop admission succeeds.
+        let defer_enrollment = cfg!(any(windows, target_os = "linux", target_os = "macos"))
+            && res.has_peer_info() && self.is_authed_remote_conn();
+        if !defer_enrollment && !self.enroll_trusted_device(&mut res).await {
             return false;
         }
         if res.has_peer_info() && self.is_authed_remote_conn() && !self.from_switch {
@@ -2629,6 +2680,31 @@ impl Connection<'_> {
         if self.is_authed_remote_conn() && self.admit_remote(|_| ()).is_none() {
             self.send_login_error_before_close("Connection not allowed").await;
             return false;
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if defer_enrollment {
+            if !self.host_lock.enter(
+                self.inherited_privacy.is_some(),
+                self.lr.suppress_auto_login_supported,
+            ).await {
+                self.send_login_error_before_close("Could not confirm that the remote device is locked").await;
+                return false;
+            }
+            if !self.check_trusted_device().await {
+                return false;
+            }
+            if self.admit_remote(|_| ()).is_none() {
+                self.send_login_error_before_close("Connection not allowed").await;
+                return false;
+            }
+            if !self.enroll_trusted_device(&mut res).await {
+                return false;
+            }
+            if self.admit_remote(|_| ()).is_none() {
+                self.send_login_error_before_close("Connection not allowed").await;
+                return false;
+            }
+            res.mut_peer_info().suppress_auto_login = self.host_lock.suppress_auto_login();
         }
         let control = res.has_peer_info() && self.is_authed_remote_conn() && self.supports_control();
         if control {
@@ -4020,7 +4096,7 @@ impl Connection<'_> {
                 }
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 Some(message::Union::OsLogin(login)) => {
-                    if self.peer_keyboard_enabled() {
+                    if self.peer_keyboard_enabled() && !self.host_lock.suppress_auto_login() {
                         self.type_auto_login_password(login.password).await;
                     }
                     self.update_auto_disconnect_timer();
@@ -6129,6 +6205,8 @@ impl Connection<'_> {
         {
             #[cfg(target_os = "macos")]
             privacy_mode::macos::turn_off_before_lock(self.inner.id());
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            { self.controller_lock_requested = true; }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lock_screen().await;
         }

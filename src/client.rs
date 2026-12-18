@@ -3938,6 +3938,7 @@ impl LoginConfigHandler {
             lan_video_receipts: !self.lan_challenge.is_empty(),
             session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
                 && self.conn_type == ConnType::DEFAULT_CONN,
+            suppress_auto_login_supported: self.conn_type == ConnType::DEFAULT_CONN,
             version: crate::VERSION.to_string(),
             os_login,
             hwid,

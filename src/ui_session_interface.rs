@@ -1962,7 +1962,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             if !self.is_view_camera() {
                 self.try_change_init_resolution(pi.current_display);
                 let p = self.lc.read().unwrap().should_auto_login();
-                if !p.is_empty() {
+                if !pi.suppress_auto_login && !p.is_empty() {
                     #[allow(unused_mut)]
                     let mut login = self.clone();
                     #[cfg(feature = "flutter")]
