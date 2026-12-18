@@ -19,6 +19,7 @@ mod lan_route;
 mod secure_signal;
 mod session_diagnostics;
 #[cfg(all(any(feature = "flutter", test), any(windows, target_os = "linux")))]
+/// cbindgen:ignore
 mod session_drop;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
