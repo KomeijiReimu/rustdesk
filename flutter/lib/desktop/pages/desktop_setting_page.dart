@@ -525,6 +525,14 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
+    final signal = !isWeb && !incomingOnly ? SecureSignalSettings() : null;
+    final signalHint = signal?.hint ?? '';
+
+    Widget connectionHint(String text) => Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: Text(text, style: Theme.of(context).textTheme.bodySmall),
+        ).marginOnly(left: _kContentHSubMargin);
+
     final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
     (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
@@ -622,38 +630,29 @@ class _GeneralState extends State<_General> {
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
-      if (!isWeb && !incomingOnly) ...[
+      if (signal != null) ...[
         _OptionCheckBox(
           context,
           'Enable TCP hole punching',
           kOptionEnableTcpPunch,
           isServer: false,
         ),
-        if (secureSignalScope.isNotEmpty)
-          _OptionCheckBox(
-            context,
-            'Authenticated direct connections',
-            kOptionSecureSignalEnrolled,
-            optGetter: isSecureSignalEnrolled,
-            optSetter: (_, enabled) => setSecureSignalEnrollment(enabled),
-            update: (_) {
-              if (mounted) setState(() {});
-            },
-          ),
-        _OptionCheckBox(
-          context,
-          'Enable UDP hole punching',
-          kOptionEnableUdpPunch,
-          isServer: false,
-        ),
-        _OptionCheckBox(
-          context,
-          'Enable IPv6 P2P connection',
-          kOptionEnableIpv6Punch,
-          isServer: false,
-        ),
+        if (signalHint.isNotEmpty) connectionHint(signalHint),
+        directOption('Enable UDP hole punching', kOptionEnableUdpPunch, signal),
+        directOption(
+            'Enable IPv6 P2P connection', kOptionEnableIpv6Punch, signal),
       ],
-      if (!incomingOnly) ...webrtcOptions(context),
+      if (!incomingOnly) ...webrtcOptions(context, signal),
+      if (signal != null && signal.scope.isNotEmpty) ...[
+        directOption(
+            'Allow public STUN servers', kOptionSecureSignalPublicStun, signal),
+        connectionHint(translate('secure-signal-public-stun-tip')),
+      ],
+      if (signal != null && signal.enrolled)
+        _SubButton('Forget trusted server key', () async {
+          await signal.forgetKey();
+          if (mounted) setState(() {});
+        }, signal.canForget),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -944,11 +943,26 @@ class _GeneralState extends State<_General> {
     });
   }
 
+  Widget directOption(String label, String key, SecureSignalSettings? signal) =>
+      _OptionCheckBox(
+        context,
+        label,
+        key,
+        isServer: false,
+        enabled: signal?.canChange(key) ?? true,
+        optGetter: signal == null ? null : () => signal.getOption(key),
+        optSetter: signal?.setOption,
+        update: (_) {
+          if (mounted) setState(() {});
+        },
+      );
+
   // How long an already-connected relay is held back to give the direct WebRTC
   // attempt a chance to win. It only means anything while WebRTC is on, so it
   // follows the checkbox as an indented sub-option and is hidden outright when
   // the box is clear — the shape `directIp` uses for its port.
-  List<Widget> webrtcOptions(BuildContext context) {
+  List<Widget> webrtcOptions(
+      BuildContext context, SecureSignalSettings? signal) {
     final stored = bind.mainGetLocalOption(key: kOptionRelayFallbackDelay);
     final controller = TextEditingController(text: stored);
     // What the field holds against what is saved. Apply is offered only while
@@ -958,15 +972,10 @@ class _GeneralState extends State<_General> {
     final typed = RxString(stored);
     final saved = RxString(stored);
     return [
-      _OptionCheckBox(
-        context,
-        'Enable WebRTC P2P connection',
-        kOptionEnableWebrtc,
-        isServer: false,
-        update: (_) => setState(() {}),
-      ),
+      directOption('Enable WebRTC P2P connection', kOptionEnableWebrtc, signal),
       () {
-        final enabled = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+        final enabled = signal?.getOption(kOptionEnableWebrtc) ??
+            mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
         final isOptFixed = isOptionFixed(kOptionRelayFallbackDelay);
         return Offstage(
           offstage: !enabled,

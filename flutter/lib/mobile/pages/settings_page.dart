@@ -100,11 +100,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _hideWebSocket = false;
   var _enableTrustedDevices = false;
   var _enableTcpPunch = false;
-  var _enableUdpPunch = false;
   var _allowInsecureTlsFallback = false;
   var _disableUdp = false;
-  var _enableIpv6Punch = false;
-  var _enableWebrtc = false;
   var _isUsingPublicServer = false;
   var _allowAskForNoteAtEndOfConnection = false;
   var _preventSleepWhileConnected = true;
@@ -146,19 +143,12 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             isWeb;
     _enableTrustedDevices = mainGetBoolOptionSync(kOptionEnableTrustedDevices);
     _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
-    _refreshDirectConnections();
     _allowAskForNoteAtEndOfConnection =
         mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
     _preventSleepWhileConnected =
         mainGetLocalBoolOptionSync(kOptionKeepAwakeDuringOutgoingSessions);
     _showTerminalExtraKeys =
         mainGetLocalBoolOptionSync(kOptionEnableShowTerminalExtraKeys);
-  }
-
-  void _refreshDirectConnections() {
-    _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
-    _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
-    _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
   }
 
   @override
@@ -737,6 +727,28 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     final disabledSettings = bind.isDisableSettings();
     final hideSecuritySettings =
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
+    final signal = !isWeb && !incomingOnly ? SecureSignalSettings() : null;
+    final signalHint = signal?.hint ?? '';
+
+    Future<void> changeDirectOption(String key, bool value) async {
+      if (signal == null) {
+        await mainSetLocalBoolOption(key, value);
+      } else {
+        await signal.setOption(key, value);
+      }
+      if (mounted) setState(() {});
+    }
+
+    SettingsTile directMethod(String title, String key) =>
+        SettingsTile.switchTile(
+          title: Text(translate(title)),
+          initialValue:
+              signal?.getOption(key) ?? mainGetLocalBoolOptionSync(key),
+          onToggle: (signal?.canChange(key) ?? !isOptionFixed(key))
+              ? (v) => changeDirectOption(key, v)
+              : null,
+        );
+
     final settings = SettingsList(
       sections: [
         customClientSection,
@@ -777,8 +789,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 onPressed: (context) {
                   showServerSettings(gFFI.dialogManager, (callback) async {
                     _isUsingPublicServer = await bind.mainIsUsingPublicServer();
-                    _refreshDirectConnections();
-                    setState(callback);
+                    if (mounted) setState(callback);
                   });
                 }),
           if (!_hideNetwork && !_hideProxy)
@@ -857,61 +868,33 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       });
                     },
             ),
-          if (!incomingOnly && secureSignalScope.isNotEmpty)
-            SettingsTile.switchTile(
+          if (signalHint.isNotEmpty)
+            SettingsTile(
               title: Text(translate('Authenticated direct connections')),
-              initialValue: isSecureSignalEnrolled(),
-              onToggle: isOptionFixed(kOptionSecureSignalEnrolled)
-                  ? null
-                  : (enabled) async {
-                      await setSecureSignalEnrollment(enabled);
-                      if (mounted) setState(_refreshDirectConnections);
-                    },
+              description: Text(signalHint),
             ),
-          if (!incomingOnly)
+          if (!incomingOnly) ...[
+            directMethod('Enable UDP hole punching', kOptionEnableUdpPunch),
+            directMethod('Enable IPv6 P2P connection', kOptionEnableIpv6Punch),
+            directMethod('Enable WebRTC P2P connection', kOptionEnableWebrtc),
+          ],
+          if (signal != null && signal.scope.isNotEmpty)
             SettingsTile.switchTile(
-              title: Text(translate('Enable UDP hole punching')),
-              initialValue: _enableUdpPunch,
-              onToggle: isOptionFixed(kOptionEnableUdpPunch)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableUdpPunch, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
-                      setState(() {
-                        _enableUdpPunch = newValue;
-                      });
-                    },
+              title: Text(translate('Allow public STUN servers')),
+              description: Text(translate('secure-signal-public-stun-tip')),
+              initialValue: signal.getOption(kOptionSecureSignalPublicStun),
+              onToggle: signal.canChange(kOptionSecureSignalPublicStun)
+                  ? (v) => changeDirectOption(kOptionSecureSignalPublicStun, v)
+                  : null,
             ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable IPv6 P2P connection')),
-              initialValue: _enableIpv6Punch,
-              onToggle: isOptionFixed(kOptionEnableIpv6Punch)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableIpv6Punch, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
-                      setState(() {
-                        _enableIpv6Punch = newValue;
-                      });
-                    },
-            ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable WebRTC P2P connection')),
-              initialValue: _enableWebrtc,
-              onToggle: isOptionFixed(kOptionEnableWebrtc)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableWebrtc, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
-                      setState(() {
-                        _enableWebrtc = newValue;
-                      });
-                    },
+          if (signal != null && signal.enrolled)
+            SettingsTile(
+              title: Text(translate('Forget trusted server key')),
+              enabled: signal.canForget,
+              onPressed: (_) async {
+                await signal.forgetKey();
+                if (mounted) setState(() {});
+              },
             ),
           SettingsTile(
               title: Text(translate('Language')),

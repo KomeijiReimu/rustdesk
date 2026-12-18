@@ -594,7 +594,7 @@ impl RendezvousMediator {
                 }
             }
             Some(rendezvous_message::Union::PunchHole(mut ph)) => {
-                if crate::client::wan_route::protected(&self.host) {
+                if crate::client::wan_route::block_legacy(&self.host) {
                     ph.webrtc_sdp_offer.clear();
                     ph.socket_addr_v6 = Default::default();
                     ph.udp_port = 0;
@@ -620,7 +620,7 @@ impl RendezvousMediator {
                 });
             }
             Some(rendezvous_message::Union::IceCandidate(ice)) => {
-                if crate::client::wan_route::protected(&self.host) {
+                if crate::client::wan_route::block_legacy(&self.host) {
                     return Ok(());
                 }
                 let queued = {
@@ -843,7 +843,7 @@ impl RendezvousMediator {
             fla.control_permissions.clone().into_option(),
             fla.controlled_context.clone().into_option(),
         );
-        if peer_addr_v6.port() > 0 && !relay && !crate::client::wan_route::protected(&self.host) {
+        if peer_addr_v6.port() > 0 && !relay && !crate::client::wan_route::block_legacy(&self.host) {
             socket_addr_v6 = start_ipv6(
                 peer_addr_v6,
                 addr,

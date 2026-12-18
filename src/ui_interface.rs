@@ -173,7 +173,11 @@ pub fn refresh_options() {
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
     if key.as_ref().starts_with("secure-signal-") {
         return match key.as_ref() {
-            wan_route::SCOPE | wan_route::ENROLLED => {
+            wan_route::SCOPE
+            | wan_route::CONTEXT
+            | wan_route::ENROLLED
+            | wan_route::PUBLIC_STUN
+            | wan_route::KEY_MISMATCH => {
                 selected_consent().option(key.as_ref()).unwrap_or_default()
             }
             _ => String::new(),
@@ -273,6 +277,7 @@ fn cache_host_approvals(options: &HashMap<String, String>) {
 #[cfg(any(feature = "flutter", target_os = "android", target_os = "ios"))]
 pub(crate) fn set_signal_consent(name: &str, value: &str) -> hbb_common::ResultType<()> {
     let current = selected_consent();
+    let value = current.command_value(name, value)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let updated = current.changed(name, value)?;

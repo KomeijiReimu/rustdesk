@@ -368,7 +368,7 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// relay fallback already covers a round that ends up with no usable direct transport.
 fn tcp_punch_allowed(server: &str) -> bool {
-    if wan_route::protected(server) {
+    if wan_route::block_legacy(server) {
         return crate::get_tcp_punch_enabled() || wan_route::transports(server) == 0;
     }
     crate::get_tcp_punch_enabled()
@@ -500,12 +500,13 @@ impl Client {
         };
 
         let enrolled = wan_route::protected(&rendezvous_server);
+        let legacy = !enrolled && !wan_route::block_legacy(&rendezvous_server);
         if enrolled {
             wan_route::check_root(&rendezvous_server, key)?;
         }
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
-        if !enrolled && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        if legacy && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::test_ipv6().await;
         }
 
@@ -513,7 +514,7 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if !enrolled && crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if legacy && crate::get_udp_punch_enabled() && !interface.is_force_relay() {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -531,7 +532,7 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if !enrolled && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let ipv6 = if legacy && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::get_ipv6_socket().await
         } else {
             None
@@ -547,7 +548,7 @@ impl Client {
                 route
             }
         };
-        let webrtc_offerer = if !enrolled && Self::should_create_webrtc_offerer(&interface) {
+        let webrtc_offerer = if legacy && Self::should_create_webrtc_offerer(&interface) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -881,7 +882,7 @@ impl Client {
                 let server = check_port(server, RENDEZVOUS_PORT);
                 socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
-                    if wan_route::protected(&server) {
+                    if wan_route::block_legacy(&server) {
                         wan_route::check_root(&server, &key)?;
                         webrtc_offerer = None;
                         udp = (None, None);
