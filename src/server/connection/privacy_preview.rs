@@ -63,7 +63,7 @@ impl Connection<'_> {
             && !self.tx_to_cm.is_closed()
             && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
             && !privacy_mode::get_privacy_mode_conn_id()
-                .is_some_and(|owner| owner != 0 && owner != self.inner.id())
+                .is_some_and(|owner| owner != 0 && owner != self.inner.id)
     }
 
     pub(super) async fn request_preview(&mut self, request: PrivacyScreenImage) {
