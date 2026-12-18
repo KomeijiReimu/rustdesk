@@ -5142,6 +5142,8 @@ pub enum Data {
     #[cfg(feature = "flutter")]
     PrivacyScreenImage(Vec<u8>, Arc<flutter_rust_bridge::StreamSink<String>>),
     #[cfg(feature = "flutter")]
+    GetPrivacyScreenImage(Arc<flutter_rust_bridge::StreamSink<Vec<u8>>>),
+    #[cfg(feature = "flutter")]
     SendPrivacyScreenChunk,
     RejectInsecureConnection,
     Login((String, String, String, bool)),

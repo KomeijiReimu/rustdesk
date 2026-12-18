@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data' show BytesBuilder;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
@@ -16,6 +17,7 @@ import '../../common.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../../native/win32.dart' if (dart.library.html) '../../web/win32.dart';
 import '../shared_state.dart';
 
 const _maxSide = 4096;
@@ -39,9 +41,8 @@ bool canSetPrivacyScreenImage(FFI ffi, {bool restoring = false}) {
       model.pi.platformAdditions['privacy_screen_image'] == true &&
       // A confirmed restore can precede the first frame, while interactive
       // input is still blocked. Never override an actual permission denial.
-      (model.keyboard ||
-          (restoring && model.recovery.phase == 'image' &&
-              model.permissions['keyboard'] != false)) &&
+      model.permissions['keyboard'] != false &&
+      (model.keyboard || (restoring && model.recovery.phase == 'image')) &&
       !model.viewOnly &&
       model.permissions['privacy_mode'] != false &&
       model.permissions['file'] != false;
@@ -73,6 +74,28 @@ class PrivacyScreenImage {
         data[data.length - 2] != 0xff ||
         data.last != 0xd9) {
       throw const FormatException(_openError);
+    }
+  }
+
+  // Files and previews, unlike picked images, must already be normalized.
+  static Future<PrivacyScreenImage> _checked(Uint8List data) async {
+    final image = PrivacyScreenImage.fromData(data);
+    final buffer = await ui.ImmutableBuffer.fromUint8List(image.jpeg);
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      if (descriptor.width > _maxSide || descriptor.height > _maxSide) {
+        throw const FormatException(_openError);
+      }
+      // A readable header alone doesn't make a usable override.
+      codec = await descriptor.instantiateCodec(targetWidth: 1, targetHeight: 1);
+      (await codec.getNextFrame()).image.dispose();
+      return image;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer.dispose();
     }
   }
 
@@ -133,9 +156,9 @@ class PrivacyScreenImage {
 
 Future<File> _imageFile(String? peerId) async {
   if (peerId == null) {
-    final root = Platform.environment['LOCALAPPDATA'];
-    if (!isWindows || root == null || !path.isAbsolute(root)) {
-      throw const FileSystemException('LOCALAPPDATA unavailable');
+    final root = getWindowsLocalAppData_();
+    if (root == null || !path.isAbsolute(root)) {
+      throw const FileSystemException('LocalAppData unavailable');
     }
     return File(path.join(root, 'RustDesk', 'privacy-screen.bin'));
   }
@@ -147,10 +170,11 @@ Future<File> _imageFile(String? peerId) async {
 Future<PrivacyScreenImage?> _readImage(String? peerId) async {
   final file = await _imageFile(peerId);
   if (!await file.exists()) return null;
-  if (await file.length() > _maxJpegBytes + 1) {
-    throw const FormatException(_openError);
+  final data = BytesBuilder(copy: false);
+  await for (final chunk in file.openRead(0, _maxJpegBytes + 2)) {
+    data.add(chunk);
   }
-  return PrivacyScreenImage.fromData(await file.readAsBytes());
+  return PrivacyScreenImage._checked(data.takeBytes());
 }
 
 Future<void> _saveImage(String? peerId, PrivacyScreenImage? image) async {
@@ -172,29 +196,46 @@ Future<void> _saveImage(String? peerId, PrivacyScreenImage? image) async {
 // Mobile reuses the FFI and session ID. PeerInfo is replaced on close.
 class _PrivacySession {
   final FFI ffi;
+  final SessionID sessionId;
   final String id;
   final PeerInfo peer;
-  final int round;
+  final int? round;
 
   _PrivacySession(this.ffi, [String? peerId])
-      : id = peerId ?? ffi.id,
+      : sessionId = ffi.sessionId,
+        id = peerId ?? ffi.id,
         peer = ffi.ffiModel.pi,
-        round = ffi.ffiModel.recovery.round;
+        // Only the startup hint can precede the first connection round.
+        round = peerId != null && ffi.ffiModel.recovery.round == 0
+            ? null
+            : ffi.ffiModel.recovery.round;
 
   bool get current =>
-      !ffi.closed && ffi.id == id && identical(ffi.ffiModel.pi, peer) &&
-      (round == 0 || ffi.ffiModel.recovery.round == round);
+      !ffi.closed &&
+      ffi.id == id &&
+      ffi.sessionId == sessionId &&
+      identical(ffi.ffiModel.pi, peer) &&
+      (round == null || ffi.ffiModel.recovery.round == round);
+
+  bool get canEdit => current && canSetPrivacyScreenImage(ffi);
+
+  bool get canPreview =>
+      canEdit &&
+      peer.platform == kPeerPlatformWindows &&
+      peer.platformAdditions['privacy_screen_preview'] == true &&
+      peer.isSet.value &&
+      !ffi.ffiModel.waitForFirstImage.value &&
+      ffi.ffiModel.secure == true;
 
   Future<void> updateImageHint({bool? saved}) async {
     try {
       if (saved == null) {
-        final file = await _imageFile(id);
-        if (!await file.exists()) return;
+        if (await _readImage(id) == null) return;
         saved = true;
       }
       if (!current) return;
       await bind.sessionSetFlutterOption(
-          sessionId: ffi.sessionId,
+          sessionId: sessionId,
           k: 'privacy-screen-image-saved',
           v: saved ? 'Y' : '');
     } catch (e) {
@@ -208,12 +249,12 @@ class _PrivacySession {
     }
     if (!_mode1(PrivacyModeState.find(id).value) ||
         !bind.sessionGetToggleOptionSync(
-            sessionId: ffi.sessionId, arg: 'privacy-mode')) {
+            sessionId: sessionId, arg: 'privacy-mode')) {
       return;
     }
     final error = await bind
         .sessionSetPrivacyScreenImage(
-            sessionId: ffi.sessionId, data: image?.data ?? Uint8List(0))
+            sessionId: sessionId, data: image?.data ?? Uint8List(0))
         .first
         .timeout(const Duration(seconds: 35));
     if (error.isNotEmpty || !current) throw StateError(_applyError);
@@ -265,7 +306,10 @@ class _PrivacyScreenEditor extends StatefulWidget {
 }
 
 class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
+  // Only _image is saved or uploaded. A null override also means reset.
   PrivacyScreenImage? _image;
+  PrivacyScreenImage? _preview;
+  StreamSubscription<PrivacyScreenImage>? _request;
   bool _busy = false;
   bool _changed = false;
   bool _canReset = false;
@@ -274,7 +318,61 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
   @override
   void initState() {
     super.initState();
+    widget.session?.ffi.ffiModel.addListener(_sessionChanged);
     _load(_Source.saved);
+  }
+
+  @override
+  void dispose() {
+    widget.session?.ffi.ffiModel.removeListener(_sessionChanged);
+    _clearPreview();
+    super.dispose();
+  }
+
+  void _sessionChanged() {
+    final session = widget.session!;
+    if (!session.canEdit) {
+      widget.close();
+    } else if ((_request != null || _preview != null) && !session.canPreview) {
+      setState(_clearPreview);
+    }
+  }
+
+  void _clearPreview() {
+    unawaited(_request?.cancel());
+    _request = null;
+    final preview = _preview;
+    if (preview != null) {
+      // Image.memory otherwise keeps the peer's bytes in the global cache.
+      unawaited(MemoryImage(preview.jpeg).evict());
+      _preview = null;
+    }
+  }
+
+  void _loadPreview() {
+    _clearPreview();
+    final session = widget.session;
+    if (session == null || !session.canPreview || _image != null) return;
+
+    void done() {
+      if (mounted) setState(() => _request = null);
+    }
+
+    // Don't block the picker, reset or cancel while the peer replies.
+    try {
+      _request = bind
+          .sessionGetPrivacyScreenImage(sessionId: session.sessionId)
+          .timeout(const Duration(seconds: 35))
+          .take(1)
+          .where((data) => data.isNotEmpty && session.canPreview)
+          .asyncMap(PrivacyScreenImage._checked)
+          .listen((image) {
+        if (mounted && session.canPreview && _image == null) _preview = image;
+      }, onError: (Object _) => done(), onDone: done, cancelOnError: true);
+    } catch (_) {
+      // An unavailable preview always falls back to the built-in default.
+      _request = null;
+    }
   }
 
   Future<void> _load(_Source source) async {
@@ -285,7 +383,9 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
     });
     try {
       if (source == _Source.saved) {
-        _image = await _readImage(session?.id);
+        final saved = await _readImage(session?.id);
+        if (!mounted || session?.canEdit == false) return;
+        _image = saved;
       } else {
         final model = session?.ffi.ffiModel;
         String? selected;
@@ -304,22 +404,27 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
         } finally {
           if (session?.current == true) model?.endAndroidDocumentPicker();
         }
-        if (selected == null || !mounted || session?.current == false) return;
-        _image = await PrivacyScreenImage.prepare(
+        if (selected == null || !mounted || session?.canEdit == false) return;
+        final image = await PrivacyScreenImage.prepare(
             await ui.ImmutableBuffer.fromFilePath(selected));
+        if (!mounted || session?.canEdit == false) return;
+        _clearPreview();
+        _image = image;
         _changed = true;
       }
       _canReset = _image != null;
     } catch (e) {
-      _error = _openError;
       if (source == _Source.saved) _canReset = true;
+      if (source != _Source.saved || session == null) _error = _openError;
     } finally {
+      if (mounted && source == _Source.saved && _image == null) _loadPreview();
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _save() async {
     final session = widget.session;
+    if (_busy || !_changed || session?.canEdit == false) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -327,11 +432,11 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
     var failure = _applyError;
     try {
       if (session != null) await session.apply(_image);
-      if (session?.current == false) return;
+      if (!mounted || session?.canEdit == false) return;
       failure = 'Could not save the image.';
       await _saveImage(session?.id, _image);
       unawaited(session?.updateImageHint(saved: _image != null));
-      if (!mounted || session?.current == false) return;
+      if (!mounted || session?.canEdit == false) return;
       widget.close();
       showToast(translate('Successful'));
     } catch (e) {
@@ -349,7 +454,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final image = _image;
+    final image = _image ?? _preview;
     final display = widget.session?.peer.tryGetDisplay();
     final ratio = display != null && display.width > 0 && display.height > 0
         ? display.width / display.height
@@ -388,11 +493,11 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
                                     color: Colors.white, fontSize: 10)),
                           )),
                     ),
-                  ] else if (!_busy)
+                  ] else if (!_busy && _request == null)
                     Center(
                         child: Text(translate('Default'),
                             style: const TextStyle(color: Colors.white))),
-                  if (_busy)
+                  if (_busy || _request != null)
                     const Align(
                         alignment: Alignment.bottomCenter,
                         child: LinearProgressIndicator()),
@@ -410,10 +515,17 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
                 selected: image.fit == fit,
                 onSelected: _busy
                     ? null
-                    : (_) => setState(() {
-                          image.fit = fit;
+                    : (selected) {
+                        if (!selected || widget.session?.canEdit == false) return;
+                        setState(() {
+                          _image ??= PrivacyScreenImage.fromData(
+                              Uint8List.fromList(image.data));
+                          _clearPreview();
+                          _image!.fit = fit;
+                          _canReset = true;
                           _changed = true;
-                        }),
+                        });
+                      },
               ),
           ]),
         Wrap(alignment: WrapAlignment.center, spacing: 8, children: [
@@ -433,15 +545,19 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
                           _canReset = false;
                           _changed = true;
                           _error = null;
+                          _loadPreview();
                         }),
                 child: Text(translate('Restore default'))),
         ]),
         const SizedBox(height: 8),
-        Text(
-            translate(widget.session == null
-                ? 'This computer will use the image the next time Mode 1 starts.'
-                : 'Saved on this device for this peer. The image is sent only when Mode 1 is on.'),
-            style: Theme.of(context).textTheme.bodySmall),
+        if (widget.session == null || image != null)
+          Text(
+              translate(widget.session == null
+                  ? 'This computer will use the image the next time Mode 1 starts.'
+                  : _preview != null
+                      ? "Using the remote computer's image. Changes are saved on this device only."
+                      : 'Saved on this device for this peer. The image is sent only when Mode 1 is on.'),
+              style: Theme.of(context).textTheme.bodySmall),
         if (_error != null)
           Text(translate(_error!),
               style: TextStyle(color: Theme.of(context).colorScheme.error)),

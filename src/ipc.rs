@@ -402,6 +402,14 @@ pub enum Data {
         #[serde(skip)]
         frame: base::message_proto::FileDrag,
     },
+    #[cfg(all(windows, feature = "flutter"))]
+    PrivacyPreviewRequest(u64),
+    #[cfg(all(windows, feature = "flutter"))]
+    PrivacyPreviewReply {
+        token: u64,
+        #[serde(skip)]
+        image: Bytes,
+    },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDropReady { reverse: bool },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -1911,6 +1919,14 @@ where
     pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
         self.inner.send(data).await?;
         Ok(())
+    }
+
+    #[cfg(all(windows, feature = "flutter"))]
+    pub(crate) async fn next_privacy_preview(&mut self) -> ResultType<Bytes> {
+        self.inner.codec_mut().set_max_packet_length(4 * 1024 * 1024 + 1);
+        let bytes = self.next_raw().await;
+        self.inner.codec_mut().set_max_packet_length(usize::MAX);
+        Ok(bytes?.into())
     }
 
     #[cfg(windows)]

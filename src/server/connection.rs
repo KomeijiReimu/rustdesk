@@ -82,6 +82,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod lan_video;
+#[cfg(all(windows, feature = "flutter"))]
+mod privacy_preview;
 mod session_control;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod session_lock;
@@ -451,6 +453,8 @@ pub struct Connection<'a> {
     privacy_mode: bool,
     #[cfg(windows)]
     privacy_image: privacy_mode::screen_image::Upload,
+    #[cfg(all(windows, feature = "flutter"))]
+    preview: privacy_preview::Preview,
     // Dropping the receiver cancels the pending activation.
     #[cfg(windows)]
     privacy_preparation: Option<(
@@ -721,6 +725,8 @@ impl Connection<'_> {
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
             #[cfg(windows)]
             privacy_image: Default::default(),
+            #[cfg(all(windows, feature = "flutter"))]
+            preview: Default::default(),
             #[cfg(windows)]
             privacy_preparation: None,
             control_permissions,
@@ -963,6 +969,8 @@ impl Connection<'_> {
                             #[cfg(windows)]
                             if !enabled && matches!(name.as_str(), "file" | "keyboard" | "privacy_mode") {
                                 conn.privacy_image = Default::default();
+                                #[cfg(feature = "flutter")]
+                                { conn.preview = Default::default(); }
                             }
                             #[cfg(windows)]
                             if !enabled && (name == "file" || name == "keyboard") {
@@ -1103,6 +1111,8 @@ impl Connection<'_> {
                         ipc::Data::SessionDropUnavailable => {
                             if conn.supports_session_drop() && !conn.session_drop_unavailable().await { break; }
                         }
+                        #[cfg(all(windows, feature = "flutter"))]
+                        ipc::Data::PrivacyPreviewReply { token, image } => conn.preview_ready(token, image).await,
                         #[cfg(windows)]
                         ipc::Data::FileDragFrame { frame } => conn.handle_file_drag(frame, false).await,
                         ipc::Data::RawMessage(bytes) => {
@@ -1469,6 +1479,8 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     conn.portable_check();
+                    #[cfg(all(windows, feature = "flutter"))]
+                    conn.preview.expire();
                     #[cfg(windows)]
                     if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
                         let impl_key = impl_key.clone();
@@ -2399,6 +2411,10 @@ impl Connection<'_> {
                 })
             {
                 platform_additions.insert("privacy_screen_image".into(), json!(true));
+                #[cfg(feature = "flutter")]
+                if self.stream.is_secured() && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y" {
+                    platform_additions.insert("privacy_screen_preview".into(), json!(true));
+                }
             }
             platform_additions.insert("supported_privacy_mode_impl".into(), json!(modes));
         }
@@ -5958,6 +5974,11 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     async fn handle_privacy_screen_image(&mut self, chunk: PrivacyScreenImage) {
+        if chunk.fetch {
+            #[cfg(feature = "flutter")]
+            self.request_preview(chunk).await;
+            return;
+        }
         if chunk.reply {
             self.privacy_image = Default::default();
             return;
@@ -7390,6 +7411,12 @@ async fn start_ipc(
                                 if !file_cm { bail!("Unverified session drop CM"); }
                                 tx_from_cm.send(Data::SessionDropUnavailable)?;
                             }
+                            #[cfg(all(windows, feature = "flutter"))]
+                            Data::PrivacyPreviewReply { token, .. } => {
+                                if !file_cm { bail!("Unverified privacy preview CM"); }
+                                let image = stream.next_privacy_preview().await?;
+                                tx_from_cm.send(Data::PrivacyPreviewReply { token, image })?;
+                            }
                             #[cfg(windows)]
                             ipc::Data::FileDragFrame { .. } => {
                                 if !file_cm { bail!("Unverified file drag CM"); }
@@ -7435,6 +7462,16 @@ async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        #[cfg(all(windows, feature = "flutter"))]
+                        if let Data::PrivacyPreviewRequest(token) = data {
+                            if !file_cm { file_cm = ipc::verified_file_cm(&stream); }
+                            if file_cm {
+                                stream.send(&Data::PrivacyPreviewRequest(token)).await?;
+                            } else {
+                                tx_from_cm.send(Data::PrivacyPreviewReply { token, image: Default::default() })?;
+                            }
+                            continue;
+                        }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !file_cm && matches!(data, Data::SessionDropReady { .. }) {
                             file_cm = ipc::verified_file_cm(&stream);

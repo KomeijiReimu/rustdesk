@@ -22,7 +22,7 @@ mod win_input;
 pub mod win_mag;
 #[cfg(windows)]
 pub mod win_topmost_window;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, feature = "flutter", test))]
 pub(crate) mod screen_image;
 
 #[cfg(target_os = "macos")]

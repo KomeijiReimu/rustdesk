@@ -438,6 +438,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ = status_timer.tick() => {
                             #[cfg(feature = "flutter")]
+                            self.privacy_screen.expire_fetch();
+                            #[cfg(feature = "flutter")]
                             if let Some(recovery) = &self.handler.recovery {
                                 recovery.io_progress();
                             }
@@ -628,6 +630,8 @@ impl<T: InvokeUiSession> Remote<T> {
         self.file_drag.finish("Connection closed");
         #[cfg(feature = "flutter")]
         self.privacy_screen.finish("Connection closed");
+        #[cfg(feature = "flutter")]
+        self.privacy_screen.cancel_fetch();
         log::debug!("Exit io_loop of id={}", self.handler.get_id());
         if let Some(s) = self.stop_voice_call_sender.take() {
             s.send(()).ok();
@@ -1038,6 +1042,8 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             #[cfg(feature = "flutter")]
             Data::SendPrivacyScreenChunk => self.send_privacy_screen_chunk(peer).await,
+            #[cfg(feature = "flutter")]
+            Data::GetPrivacyScreenImage(result) => self.fetch_privacy_screen(peer, result).await,
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
@@ -2020,7 +2026,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 #[cfg(feature = "flutter")]
-                Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen.reply(reply),
+                Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen_received(peer, reply).await,
                 Some(message::Union::VideoFrame(vf)) => {
                     if self.lan_video_receipts && (!self.is_connected || self.lan_video_pending >= 2) {
                         self.handler.on_establish_connection_error("Invalid LAN video window".into());
@@ -2646,6 +2652,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 Ok(Permission::Keyboard | Permission::File | Permission::PrivacyMode))
                         {
                             self.privacy_screen.finish("Permission denied");
+                            self.privacy_screen.cancel_fetch();
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !p.enabled && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
@@ -2996,6 +3003,7 @@ impl<T: InvokeUiSession> Remote<T> {
         #[cfg(feature = "flutter")]
         {
             self.privacy_screen.supported = false;
+            self.privacy_screen.preview_supported = false;
         }
         #[cfg(all(windows, feature = "flutter"))]
         {
@@ -3027,6 +3035,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     && platform_additions
                         .get("privacy_screen_image")
                         .and_then(|v| v.as_bool()) == Some(true);
+                self.privacy_screen.preview_supported = self.privacy_screen.supported
+                    && platform_additions.get("privacy_screen_preview").and_then(|v| v.as_bool()) == Some(true);
             }
             #[cfg(all(windows, feature = "flutter"))]
             {

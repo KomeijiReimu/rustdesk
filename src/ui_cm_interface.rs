@@ -35,6 +35,9 @@ use serde_derive::Serialize;
 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
 #[path = "session_drop/cm.rs"]
 mod drop_cm;
+#[cfg(all(windows, feature = "flutter"))]
+#[path = "privacy_mode/preview_cm.rs"]
+mod preview_cm;
 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
 pub(crate) use drop_cm::{drop_input_time, session_drop};
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -650,6 +653,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         break;
                                     }
                                 }
+                                #[cfg(all(windows, feature = "flutter"))]
+                                Data::PrivacyPreviewRequest(token) => {
+                                    if self.privacy_preview(token).await.is_err() { break; }
+                                }
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropInput { request, time } => drop_query.complete(request, time),
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -833,6 +840,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     #[cfg(windows)]
                     if let Data::SwitchPermission { name, enabled } = &data {
                         if name == "keyboard" { self.file_drag_keyboard = *enabled; }
+                        #[cfg(feature = "flutter")]
+                        if name == "privacy_mode" {
+                            if let Some(client) = CLIENTS.write().unwrap().get_mut(&self.conn_id)
+                                .filter(|c| c.tx.same_channel(&self.tx)) {
+                                client.privacy_mode = *enabled;
+                            }
+                        }
                         if !*enabled && (name == "keyboard" || name == "file") && self.file_drag_offer.take().is_some() {
                             crate::platform::windows_file_drag::close(self.conn_id);
                         }

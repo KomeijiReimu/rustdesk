@@ -501,6 +501,23 @@ pub fn session_set_privacy_screen_image(
     Ok(())
 }
 
+pub fn session_get_privacy_screen_image(
+    result: StreamSink<Vec<u8>>,
+    session_id: SessionID,
+) -> ResultType<()> {
+    let sender = sessions::get_session_by_session_id(&session_id)
+        .and_then(|session| session.sender.read().unwrap().clone());
+    let result = Arc::new(result);
+    if let Some(sender) = sender {
+        let request = crate::client::Data::GetPrivacyScreenImage(Arc::clone(&result));
+        if sender.send(request).is_ok() {
+            return Ok(());
+        }
+    }
+    result.add(Vec::new());
+    Ok(())
+}
+
 pub fn session_get_flutter_option(session_id: SessionID, k: String) -> Option<String> {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         Some(session.get_flutter_option(k))
