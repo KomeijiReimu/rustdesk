@@ -296,8 +296,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("wayland-drm-tip", "For unattended access on Wayland, try DRM screen capture, or use X11 if it does not work."),
         ("login-wayland-drm-tip", "To access the Wayland login screen, try DRM screen capture or switch it to X11."),
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
-        ("secure-signal-enable-tip", "Enable authenticated direct connections for {}?\n\nThis ties this device to the current server key. If the server operator approves, both devices can verify each other before connecting directly.\n\nDirect connections can reveal your network addresses to the other device.\n\nTurn on UDP, IPv6 or WebRTC separately for each method you want to use."),
-        ("secure-signal-disable-tip", "Turn off authenticated direct connections for {}? This device will use its regular connection settings again. Settings for other servers will not change."),
+        ("secure-signal-enable-tip", "Direct Internet connections via UDP, IPv6 or WebRTC require server support and approval and may reveal your IP address to the other device. The first time you enable one of these methods or allow public STUN, this device saves the server key for {}.\n\nUntil then, this device tries LAN and WebRTC connections as configured. Once the key is saved, you must select WebRTC even for LAN upgrades."),
+        ("secure-signal-disable-tip", "Forget the trusted key for {}? This affects only that server. It revokes permission to use UDP, IPv6 and WebRTC for direct Internet connections and to use public STUN. You also lose protection against unexpected changes to this key.\n\nLAN connections revert to their previous settings. Standard TCP connections remain available."),
         ("secure-signal-public-stun-tip", "If no ICE server is configured, allow stun.cloudflare.com:3478 and stun.l.google.com:19302 to discover this device’s public IP for UDP or WebRTC. Both services can see that address."),
     ].iter().cloned().collect();
 }
