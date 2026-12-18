@@ -133,6 +133,36 @@ fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<
     Ok(())
 }
 
+pub(super) fn check_file_drop_cm(client: &ConnectionClient) -> ResultType<()> {
+    use base::platform::windows::RAIIHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let pipe = HANDLE(client.as_raw_handle());
+    let mut pid = 0;
+    unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }
+        .context("Failed to resolve file drop CM process")?;
+    if pid == 0 {
+        bail!("File drop CM process is unavailable");
+    }
+    // Keep the process object alive across the PID-based checks.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
+    let _process = RAIIHandle(process.0.cast());
+    let mut session = 0;
+    unsafe { GetNamedPipeServerSessionId(pipe, &mut session) }
+        .context("Failed to resolve file drop CM session")?;
+    if matches!(session, 0 | u32::MAX)
+        || platform::get_current_process_session_id() != Some(session)
+        || platform::get_session_id_of_process(pid) != Some(session)
+    {
+        bail!("File drop CM is not in the local interactive session");
+    }
+    super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_cm")?;
+    if platform::is_elevated(Some(pid))? {
+        bail!("File drop CM must not be elevated");
+    }
+    platform::authorize_file_drop_cm_user(process, session)
+}
+
 fn ensure_pipe_security(pipe: HANDLE, require_system: bool) -> ResultType<bool> {
     let mut owner = PSID::default();
     let mut dacl = std::ptr::null_mut();

@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/connection_recovery.dart';
+import 'package:flutter_hbb/common/widgets/session_control.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -108,6 +109,12 @@ class CachedPeerData {
 
 class FfiModel with ChangeNotifier {
   final recovery = ConnectionRecovery();
+  late final sessionControl = SessionControl(
+    onAction: (action, ticket) => bind.sessionControlAction(
+        sessionId: sessionId, action: action, ticket: ticket),
+  );
+  void Function(Map<String, dynamic>)? onSessionDrop;
+  void Function()? pickSessionDropFiles;
   void Function(int, String, String)? onWindowsFileDrag;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -168,6 +175,15 @@ class FfiModel with ChangeNotifier {
 
   bool get isPeerLinux => _pi.platform == kPeerPlatformLinux;
   bool get isPeerWindows => _pi.platform == kPeerPlatformWindows;
+  bool get acceptsSessionDrop =>
+      !isWeb &&
+      pi.isSet.isTrue &&
+      waitForFirstImage.isFalse &&
+      secure == true &&
+      pi.platformAdditions['session_drop'] == true &&
+      keyboard &&
+      permissions['file'] != false &&
+      !viewOnly;
   bool get acceptsWindowsFileDrop =>
       pi.isSet.isTrue &&
       waitForFirstImage.isFalse &&
@@ -260,6 +276,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     recovery.reset();
+    sessionControl.reset();
     _pi = PeerInfo();
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -339,6 +356,12 @@ class FfiModel with ChangeNotifier {
     final previousRound = recovery.round;
     final previousPhase = recovery.phase;
     if (ffi == null || ffi.closed || !recovery.update(evt)) return;
+    if (previousRound != recovery.round ||
+        recovery.phase == 'waiting' ||
+        recovery.phase == 'paused' ||
+        recovery.phase == 'failed') {
+      sessionControl.reset();
+    }
     if (recovery.phase == 'image' &&
         (previousPhase != 'image' || previousRound != recovery.round)) {
       waitForFirstImage.value = true;
@@ -384,13 +407,18 @@ class FfiModel with ChangeNotifier {
       'text': kMsgboxTextWaitingForImage,
       'link': '',
     }, sessionId, peerId);
-    updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
+    if (cachedPeerData.updatePrivacyMode.isEmpty) {
+      updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
+    }
     // A live connection_ready can arrive before the other window's snapshot.
     final cachedDirect = data.direct;
     if (direct == null && cachedDirect != null) {
       setConnectionType(peerId, data.secure, cachedDirect, data.streamType);
     }
     await handlePeerInfo(data.peerInfo, peerId, true);
+    if (!isWeb && pi.platformAdditions['session_control'] == true) {
+      await sessionControl.onAction('query', '');
+    }
     if (data.lastCursorId.isNotEmpty) {
       updateLastCursorId(data.lastCursorId);
       handleCursorId(data.lastCursorId);
@@ -403,6 +431,13 @@ class FfiModel with ChangeNotifier {
       var name = evt['name'];
       if (name == 'recovery') {
         _handleRecovery(evt, peerId);
+      } else if (name == 'session_control') {
+        final ffi = parent.target;
+        if (ffi == null || ffi.closed) return;
+        sessionControl.update(evt, ffi.dialogManager,
+            onDecline: () => closeConnection(id: peerId));
+      } else if (name == 'session_drop') {
+        onSessionDrop?.call(evt);
       } else if (name == 'route_hint') {
         if (recovery.phase == 'ready' && !recovery.forcedRelay &&
             parent.target?.dialogManager.hasOpenDialogs.value == false) {
@@ -1930,6 +1965,16 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> evt, SessionID sessionId, String peerId,
       {bool confirmed = false}) async {
     notifyListeners();
+    final inherited = evt['inherited'];
+    if (inherited is String) {
+      // Inherited shielding is live session state, not a new saved preference.
+      cachedPeerData.updatePrivacyMode = {'inherited': inherited};
+      PrivacyModeState.find(peerId).value = inherited;
+      return;
+    }
+    // A live notification outranks a window snapshot, even during option lookup.
+    final update = <String, dynamic>{if (confirmed) 'name': 'update_privacy_mode'};
+    cachedPeerData.updatePrivacyMode = update;
     try {
       final isOn = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: 'privacy-mode');
@@ -1937,11 +1982,13 @@ class FfiModel with ChangeNotifier {
         final round = recovery.round;
         var privacyModeImpl = await bind.sessionGetOption(
             sessionId: sessionId, arg: 'privacy-mode-impl-key');
-        if (round != recovery.round) return;
+        if (round != recovery.round ||
+            !identical(cachedPeerData.updatePrivacyMode, update)) return;
         // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
         final initDefaultPrivacyMode = 'privacy_mode_impl_mag';
-        PrivacyModeState.find(peerId).value =
-            privacyModeImpl ?? initDefaultPrivacyMode;
+        final mode = privacyModeImpl ?? initDefaultPrivacyMode;
+        if (confirmed) update['inherited'] = mode;
+        PrivacyModeState.find(peerId).value = mode;
         final ffi = parent.target;
         if (confirmed && ffi != null && ffi.sessionId == sessionId &&
             evt['restore_image_session'] == sessionId.toString() &&
@@ -1950,6 +1997,7 @@ class FfiModel with ChangeNotifier {
           unawaited(restorePrivacyScreenImage(ffi, peerId));
         }
       } else {
+        if (confirmed) update['inherited'] = '';
         PrivacyModeState.find(peerId).value = '';
       }
     } catch (e) {
@@ -2098,14 +2146,16 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba, {int round = 0}) async {
+  Future<void> onRgba(int display, Uint8List rgba,
+      {int round = 0, ui.Size? androidFrameSize}) async {
     final stream = parent.target?._sessionStream;
     try {
-      await decodeAndUpdate(display, rgba);
+      await decodeAndUpdate(display, rgba, androidFrameSize: androidFrameSize);
     } catch (e) {
       debugPrint('onRgba error: $e');
     }
-    if (stream == parent.target?._sessionStream) {
+    // Android releases the exact lease in withAndroidRgba, even on close.
+    if (androidFrameSize == null && stream == parent.target?._sessionStream) {
       platformFFI.nextRgba(sessionId, display, round);
     }
   }
@@ -2116,12 +2166,27 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  Future<void> decodeAndUpdate(int display, Uint8List rgba,
+      {ui.Size? androidFrameSize}) async {
     final pid = parent.target?.id;
     final stream = parent.target?._sessionStream;
     final recovery = parent.target?.ffiModel.recovery;
     final round = recovery?.round;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    if (androidFrameSize != null &&
+        (androidFrameSize.isEmpty ||
+            rect?.size != androidFrameSize ||
+            rgba.lengthInBytes !=
+                androidFrameSize.width * androidFrameSize.height * 4)) {
+      return;
+    }
+    bool currentAndroidFrame() =>
+        parent.target?.closed == false &&
+        parent.target?._sessionStream == stream &&
+        recovery?.round == round &&
+        parent.target?.ffiModel.pi.currentDisplay == display &&
+        parent.target?.ffiModel.pi.getDisplayRect(display)?.size ==
+            androidFrameSize;
     final image = await img.decodeImageFromPixels(
       rgba,
       rect?.width.toInt() ?? 0,
@@ -2130,6 +2195,7 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
+    if (androidFrameSize != null && image == null) return;
     if (parent.target?.id != pid || parent.target?._sessionStream != stream) {
       image?.dispose();
       return;
@@ -2142,13 +2208,21 @@ class ImageModel with ChangeNotifier {
       bool current() => parent.target?.closed == false &&
           parent.target?._sessionStream == stream &&
           recovery.round == round &&
+          (androidFrameSize == null || currentAndroidFrame()) &&
           (recovery.phase == 'image' || recovery.phase == 'ready');
       await update(image, isCurrentSession: current);
       if (image == _image && current()) {
         await parent.target?.onEvent2UIRgba();
       }
     } else if (round == recovery?.round && recovery?.obscured != true) {
-      await update(image);
+      await update(image,
+          isCurrentSession: androidFrameSize == null ? null : currentAndroidFrame);
+      if (androidFrameSize != null &&
+          round == 0 &&
+          image == _image &&
+          currentAndroidFrame()) {
+        await parent.target?.onEvent2UIRgba();
+      }
     } else {
       image?.dispose();
     }
@@ -4334,6 +4408,7 @@ class FFI {
   /// Mobile reuse FFI
   void mobileReset() {
     ffiModel.recovery.reset();
+    ffiModel.sessionControl.reset();
     ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;
@@ -4525,6 +4600,15 @@ class FFI {
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;
           final round = message.field1;
+          if (isAndroid) {
+            await platformFFI.withAndroidRgba(sessionId, display, round,
+                (rgba, size) async {
+              if (round != ffiModel.recovery.round) return;
+              await imageModel.onRgba(display, rgba,
+                  round: round, androidFrameSize: size);
+            });
+            return;
+          }
           if (round != ffiModel.recovery.round) {
             platformFFI.nextRgba(sessionId, display, round);
             return;

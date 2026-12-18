@@ -1,0 +1,13 @@
+name: Device builds - Windows x64 MSI and Android universal APK
+'on':
+  push:
+    branches: [qa/session-fixes-1559-device01]
+permissions:
+  contents: read
+jobs:
+  installers:
+    if: github.repository == 'KomeijiReimu/rustdesk' && github.ref == 'refs/heads/qa/session-fixes-1559-device01' && !github.event.deleted
+    uses: ./.github/workflows/flutter-build.yml
+    with:
+      upload-artifact: false
+      publish-update-metadata: false

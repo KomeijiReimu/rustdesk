@@ -74,6 +74,9 @@ use std::{
 #[cfg(all(windows, feature = "flutter"))]
 #[path = "windows_file_drag/connection.rs"]
 pub mod file_drag;
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+#[path = "session_drop.rs"]
+mod session_drop;
 #[cfg(feature = "flutter")]
 #[path = "privacy_screen.rs"]
 mod privacy_screen;
@@ -112,17 +115,24 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     lan_attempt: Option<crate::lan_route::Controller>,
+    lan_video_receipts: bool,
+    lan_video_pending: u8,
+    defer_privacy_restore: bool,
     diagnostics: crate::session_diagnostics::Controller,
     #[cfg(feature = "flutter")]
     pub(super) recovery_reason: Option<&'static str>,
     #[cfg(all(windows, feature = "flutter"))]
     file_drag: file_drag::State,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    session_drop: crate::session_drop::Transfer,
     #[cfg(feature = "flutter")]
     privacy_screen: privacy_screen::State,
 }
 
 #[derive(Default)]
 struct ParsedPeerInfo {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    session_drop: bool,
     platform: String,
     is_installed: bool,
     idd_impl: String,
@@ -174,11 +184,16 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             lan_attempt: None,
+            lan_video_receipts: false,
+            lan_video_pending: 0,
+            defer_privacy_restore: false,
             diagnostics: Default::default(),
             #[cfg(feature = "flutter")]
             recovery_reason: None,
             #[cfg(all(windows, feature = "flutter"))]
             file_drag: Default::default(),
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            session_drop: Default::default(),
             #[cfg(feature = "flutter")]
             privacy_screen: Default::default(),
         }
@@ -593,7 +608,7 @@ impl<T: InvokeUiSession> Remote<T> {
         false
     }
 
-    #[cfg(all(windows, feature = "flutter"))]
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     fn file_drag_send_failed(&mut self) {
         // The drag handlers return false only when sending a protocol message fails.
         if !self.recover_transport(Some("network")) {
@@ -603,6 +618,11 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn finish_services(&mut self) {
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        {
+            let output = self.session_drop.cancel();
+            self.notify_session_drop(output.event);
+        }
         #[cfg(all(windows, feature = "flutter"))]
         self.file_drag.finish("Connection closed");
         #[cfg(feature = "flutter")]
@@ -916,6 +936,23 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
+            Data::LanVideoConsumed => {
+                if self.lan_video_pending == 0 {
+                    return true;
+                }
+                self.lan_video_pending -= 1;
+                let mut receipt = Misc::new();
+                receipt.set_video_received(true);
+                let mut msg = Message::new();
+                msg.set_misc(receipt);
+                if let Err(err) = peer.send(&msg).await {
+                    self.sent_close_reason = true;
+                    if !self.recover_transport(Some("network")) {
+                        self.handler.on_establish_connection_error(err.to_string());
+                    }
+                    return false;
+                }
+            }
             Data::Close => {
                 #[cfg(all(windows, feature = "flutter"))]
                 self.file_drag.finish("Connection closed");
@@ -977,6 +1014,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 if let Some(msg) = msg {
                     allow_err!(peer.send(&msg).await);
+                }
+            }
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            Data::SessionDrop(ui, action) => {
+                if !self.session_drop_action(peer, Some(ui), action).await {
+                    return false;
                 }
             }
             #[cfg(all(windows, feature = "flutter"))]
@@ -1041,6 +1084,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::Option(ref option)) => {
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes)
+                                && !self.cancel_session_drop(peer).await
+                            {
+                                return false;
+                            }
                             #[cfg(all(windows, feature = "flutter"))]
                             if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes)
                                 && !self.cancel_file_drag(peer, "Control disabled").await
@@ -1922,11 +1971,17 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            if let Some(message::Union::LoginResponse(login)) = msg_in.union.as_ref() {
+                if !self.is_connected {
+                    self.lan_video_receipts &= login.lan_video_receipts && login.has_peer_info();
+                }
+            }
             match msg_in.union {
                 Some(message::Union::LanRoute(offer)) if !self.is_connected => {
                     if let Some(attempt) = self.lan_attempt.take() {
                         match attempt.answer(peer, offer).await {
                             Ok(true) => {
+                                self.lan_video_receipts = true;
                                 self.handler.update_direct(Some(true));
                                 self.handler.set_connection_type(true, true, "LAN/WebRTC");
                                 self.diagnostics.set_route("LAN/WebRTC");
@@ -1947,6 +2002,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                Some(message::Union::SessionDrop(frame)) => {
+                    if !self.session_drop_action(peer, None, crate::session_drop::Action::Incoming(frame)).await {
+                        return false;
+                    }
+                }
                 #[cfg(all(windows, feature = "flutter"))]
                 Some(message::Union::FileDrag(drag)) => {
                     if !self.file_drag_peer(drag, peer).await {
@@ -1957,13 +2018,19 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(feature = "flutter")]
                 Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen.reply(reply),
                 Some(message::Union::VideoFrame(vf)) => {
+                    if self.lan_video_receipts && (!self.is_connected || self.lan_video_pending >= 2) {
+                        self.handler.on_establish_connection_error("Invalid LAN video window".into());
+                        return false;
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");
                         self.handler.close_success();
                         self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
-                        self.send_toggle_privacy_mode_msg(peer).await;
+                        if !self.defer_privacy_restore {
+                            self.send_toggle_virtual_display_msg(peer).await;
+                            self.send_toggle_privacy_mode_msg(peer).await;
+                        }
                     }
                     self.video_format = CodecFormat::from(&vf);
 
@@ -1989,6 +2056,13 @@ impl<T: InvokeUiSession> Remote<T> {
                         } else {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
                         }
+                    }
+                    if self.lan_video_receipts {
+                        if thread.video_sender.send(MediaData::LanReceipt(self.sender.clone())).is_err() {
+                            self.handler.on_establish_connection_error("Video decoder stopped".into());
+                            return false;
+                        }
+                        self.lan_video_pending += 1;
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2016,8 +2090,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             return false;
                         }
                     }
-                    Some(login_response::Union::PeerInfo(pi)) => {
+                    #[allow(unused_mut)]
+                    Some(login_response::Union::PeerInfo(mut pi)) => {
                         self.lan_attempt = None;
+                        #[cfg(feature = "flutter")]
+                        if self.handler.recovery.is_some() && !self.is_connected && peer.is_secured() {
+                            self.defer_privacy_restore = pi.other_remote_sessions || !pi.inherited_privacy_impl.is_empty();
+                            if !pi.inherited_privacy_impl.is_empty() {
+                                self.privacy_screen.mode_change(&pi.inherited_privacy_impl, true);
+                            }
+                        } else {
+                            pi.inherited_privacy_impl.clear();
+                            pi.other_remote_sessions = false;
+                        }
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -2530,6 +2615,19 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(feature = "flutter")]
+                    Some(misc::Union::SessionControl(s)) if peer.is_secured()
+                        && s.action.enum_value() == Ok(session_control::Action::STATUS)
+                        && s.ticket != 0 && s.pending != self.is_connected => {
+                        if let Some(control) = &self.handler.recovery {
+                            if s.pending { control.auth(); }
+                            control.ui.push_event("session_control", &[
+                                ("others", s.others.to_string()), ("ticket", s.ticket.to_string()),
+                                ("privacy", s.privacy.to_string()), ("pending", s.pending.to_string()),
+                                ("allowed", s.allowed.to_string()),
+                            ], &[]);
+                        }
+                    }
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
@@ -2544,6 +2642,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 Ok(Permission::Keyboard | Permission::File | Permission::PrivacyMode))
                         {
                             self.privacy_screen.finish("Permission denied");
+                        }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if !p.enabled && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
+                            && !self.cancel_session_drop(peer).await
+                        {
+                            return false;
                         }
                         #[cfg(all(windows, feature = "flutter"))]
                         if !p.enabled
@@ -2902,6 +3006,10 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
         {
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            {
+                self.peer_info.session_drop = platform_additions.get("session_drop").and_then(|v| v.as_bool()) == Some(true);
+            }
             self.peer_info.is_installed = platform_additions
                 .get("is_installed")
                 .map(|v| v.as_bool())
@@ -3517,6 +3625,41 @@ mod tests {
 
     async fn arrives(far: &mut Stream) -> bool {
         matches!(hbb_common::timeout(300, far.next()).await, Ok(Some(Ok(_))))
+    }
+
+    #[tokio::test]
+    async fn lan_credit_waits_for_the_decoder_even_when_a_refresh_discards_the_frame() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.is_connected = true;
+        remote.first_frame = true;
+        remote.lan_video_receipts = true;
+        let (video_sender, video_receiver) = std::sync::mpsc::channel();
+        let queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let discard = Arc::new(RwLock::new(true));
+        remote.video_threads.insert(0, VideoThread {
+            diagnostics: Default::default(),
+            video_queue: queue.clone(),
+            video_sender,
+            decode_fps: Default::default(),
+            frame_count: Default::default(),
+            discard_queue: discard.clone(),
+            fps_control: Default::default(),
+        });
+        let mut msg = Message::new();
+        msg.set_video_frame(VideoFrame::new());
+        let bytes = msg.write_to_bytes().unwrap();
+        assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+        assert!(!arrives(&mut far).await);
+        assert!(remote.receiver.is_empty());
+        client::start_video_thread(
+            remote.handler.clone(), 0, video_receiver, queue, Default::default(),
+            remote.chroma.clone(), discard, Default::default(),
+            |_, _, _, _| panic!("discarded frames must not render"),
+        );
+        let receipt = timeout(3000, remote.receiver.recv()).await.unwrap().unwrap();
+        assert!(remote.handle_msg_from_ui(receipt, &mut peer).await);
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        assert!(Message::parse_from_bytes(&bytes).unwrap().misc().video_received());
     }
 
     fn clipboard() -> Data {

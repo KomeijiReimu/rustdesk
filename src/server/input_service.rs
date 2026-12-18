@@ -582,6 +582,11 @@ enum KeysDown {
     EnigoKey(u64),
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod handoff;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use handoff::{handle_owned_key, release_owned_input};
+
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WindowsHeldInput {
@@ -618,8 +623,7 @@ fn windows_owned_key(record: KeysDown, down: bool, inject: impl FnOnce() -> bool
     true
 }
 
-#[cfg(windows)]
-fn windows_mouse_button(buttons: i32) -> Option<MouseButton> {
+fn mouse_button(buttons: i32) -> Option<MouseButton> {
     match buttons {
         MOUSE_BUTTON_LEFT => Some(MouseButton::Left),
         MOUSE_BUTTON_RIGHT => Some(MouseButton::Right),
@@ -659,7 +663,7 @@ pub(super) fn release_windows_input(conn: Option<i32>) {
                 }
             }
             WindowsHeldInput::Button(buttons) => {
-                if let Some(button) = windows_mouse_button(buttons) {
+                if let Some(button) = mouse_button(buttons) {
                     en.mouse_up(button);
                 }
             }
@@ -1548,7 +1552,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         }
         #[cfg(windows)]
         MOUSE_TYPE_DOWN | MOUSE_TYPE_UP => {
-            if let Some(button) = windows_mouse_button(buttons) {
+            if let Some(button) = mouse_button(buttons) {
                 let mut held = WINDOWS_HELD_INPUT.lock().unwrap();
                 let input = WindowsHeldInput::Button(buttons);
                 if evt_type == MOUSE_TYPE_DOWN {
@@ -1564,44 +1568,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
                 }
             }
         }
-        #[cfg(not(windows))]
-        MOUSE_TYPE_DOWN => match buttons {
-            MOUSE_BUTTON_LEFT => {
-                allow_err!(en.mouse_down(MouseButton::Left));
-            }
-            MOUSE_BUTTON_RIGHT => {
-                allow_err!(en.mouse_down(MouseButton::Right));
-            }
-            MOUSE_BUTTON_WHEEL => {
-                allow_err!(en.mouse_down(MouseButton::Middle));
-            }
-            MOUSE_BUTTON_BACK => {
-                allow_err!(en.mouse_down(MouseButton::Back));
-            }
-            MOUSE_BUTTON_FORWARD => {
-                allow_err!(en.mouse_down(MouseButton::Forward));
-            }
-            _ => {}
-        },
-        #[cfg(not(windows))]
-        MOUSE_TYPE_UP => match buttons {
-            MOUSE_BUTTON_LEFT => {
-                en.mouse_up(MouseButton::Left);
-            }
-            MOUSE_BUTTON_RIGHT => {
-                en.mouse_up(MouseButton::Right);
-            }
-            MOUSE_BUTTON_WHEEL => {
-                en.mouse_up(MouseButton::Middle);
-            }
-            MOUSE_BUTTON_BACK => {
-                en.mouse_up(MouseButton::Back);
-            }
-            MOUSE_BUTTON_FORWARD => {
-                en.mouse_up(MouseButton::Forward);
-            }
-            _ => {}
-        },
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        MOUSE_TYPE_DOWN | MOUSE_TYPE_UP => {
+            handoff::mouse(&mut en, conn, buttons, evt_type == MOUSE_TYPE_DOWN);
+        }
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
             #[allow(unused_mut)]
             let mut x = -evt.x;
@@ -1832,6 +1802,11 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     });
     #[cfg(not(windows))]
     {
+        if let Some(key) = handoff::raw_modifier(code as u32) {
+            let release = handoff::Release::Key(KeysDown::RdevKey(rawkey));
+            handoff::modifier(key, release, keydown, || simulate_(&event_type));
+            return;
+        }
         record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
         simulate_(&event_type);
     }
@@ -1868,11 +1843,11 @@ fn simulate_windows_key(event_type: &EventType) -> bool {
 
 #[inline]
 #[cfg(target_os = "macos")]
-fn simulate_(event_type: &EventType) {
+fn simulate_(event_type: &EventType) -> bool {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
         if let Some(input) = VIRTUAL_INPUT_STATE.as_ref() {
-            let _ = input.simulate(&event_type);
+            return input.simulate(&event_type).is_ok();
         } else if matches!(event_type, EventType::KeyRelease(_)) {
             hbb_common::throttled_log!(
                 VirtualInputState::KEY_UP_ERROR_LOG_INTERVAL,
@@ -1880,6 +1855,7 @@ fn simulate_(event_type: &EventType) {
                 "Failed to inject macOS key-up: virtual input is not initialized"
             );
         }
+        false
     }
 }
 
@@ -1915,11 +1891,12 @@ fn release_capslock() {
 
 #[cfg(not(target_os = "macos"))]
 #[inline]
-fn simulate_(event_type: &EventType) {
+fn simulate_(event_type: &EventType) -> bool {
     match rdev::simulate(&event_type) {
-        Ok(()) => (),
+        Ok(()) => true,
         Err(_simulate_error) => {
             log::error!("Could not send {:?}", &event_type);
+            false
         }
     }
 }
@@ -1954,6 +1931,10 @@ fn map_keyboard_mode(evt: &KeyEvent) {
 #[inline]
 fn wayland_send_raw_key(code: u16, down: bool) {
     let mut en = ENIGO.lock().unwrap();
+    if let Some(key) = handoff::raw_modifier(code.into()) {
+        handoff::enigo_modifier(&mut en, key, handoff::Release::Wayland(code), down);
+        return;
+    }
     if down {
         en.key_down(enigo::Key::Raw(code)).ok();
     } else {
@@ -2468,9 +2449,13 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             }
             #[cfg(not(windows))]
             {
-                let record_key = ck.value() as u64;
-                record_pressed_key(KeysDown::EnigoKey(record_key), down);
-                process_control_key(&mut en, &ck, down);
+                let record = KeysDown::EnigoKey(ck.value() as u64);
+                if let Some(&key) = MODIFIER_MAP.get(&ck.value()) {
+                    handoff::enigo_modifier(&mut en, key, handoff::Release::Key(record), down);
+                } else {
+                    record_pressed_key(record, down);
+                    process_control_key(&mut en, &ck, down);
+                }
             }
         }
         Some(key_event::Union::Chr(chr)) => {

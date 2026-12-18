@@ -276,7 +276,8 @@ class MainService : Service() {
     }
 
     private var isHalfScale: Boolean? = null;
-    private fun updateScreenInfo(orientation: Int) {
+    @Synchronized
+    private fun updateScreenInfo(orientation: Int): Boolean {
         var w: Int
         var h: Int
         var dpi: Int
@@ -307,28 +308,27 @@ class MainService : Service() {
         }
         Log.d(logTag,"updateScreenInfo:w:$w,h:$h")
         var scale = 1
-        if (w != 0 && h != 0) {
-            if (isHalfScale == true && (w > MAX_SCREEN_SIZE || h > MAX_SCREEN_SIZE)) {
-                scale = 2
-                w /= scale
-                h /= scale
-                dpi /= scale
-            }
-            if (SCREEN_INFO.width != w) {
-                SCREEN_INFO.width = w
-                SCREEN_INFO.height = h
-                SCREEN_INFO.scale = scale
-                SCREEN_INFO.dpi = dpi
-                if (isStart) {
-                    stopCapture()
-                    FFI.refreshScreen()
-                    startCapture()
-                } else {
-                    FFI.refreshScreen()
-                }
-            }
-
+        if (isHalfScale == true && (w > MAX_SCREEN_SIZE || h > MAX_SCREEN_SIZE)) {
+            scale = 2
+            w /= scale
+            h /= scale
+            dpi /= scale
         }
+        if (w <= 0 || h <= 0 || dpi <= 0) return false
+        if (SCREEN_INFO.width != w || SCREEN_INFO.height != h) {
+            SCREEN_INFO.width = w
+            SCREEN_INFO.height = h
+            SCREEN_INFO.scale = scale
+            SCREEN_INFO.dpi = dpi
+            if (isStart) {
+                stopCapture()
+                FFI.refreshScreen()
+                startCapture()
+            } else {
+                FFI.refreshScreen()
+            }
+        }
+        return true
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -401,22 +401,29 @@ class MainService : Service() {
                     PixelFormat.RGBA_8888,
                     4
                 ).apply {
-                    setOnImageAvailableListener({ imageReader: ImageReader ->
-                        try {
-                            // If not call acquireLatestImage, listener will not be called again
-                            imageReader.acquireLatestImage().use { image ->
-                                if (image == null || !isStart) return@setOnImageAvailableListener
-                                val planes = image.planes
-                                val buffer = planes[0].buffer
-                                buffer.rewind()
-                                FFI.onVideoFrameUpdate(buffer)
-                            }
-                        } catch (ignored: java.lang.Exception) {
-                        }
-                    }, serviceHandler)
+                    setOnImageAvailableListener(::onImageAvailable, serviceHandler)
                 }
             Log.d(logTag, "ImageReader.setOnImageAvailableListener done")
             imageReader?.surface
+        }
+    }
+
+    // ImageReader.close() invalidates even acquired buffers. Hold the start/stop
+    // monitor through the synchronous JNI copy and ignore queued old readers.
+    @Synchronized
+    private fun onImageAvailable(reader: ImageReader) {
+        if (reader !== imageReader || !isStart) return
+        try {
+            reader.acquireLatestImage()?.use { image ->
+                if (image.format != PixelFormat.RGBA_8888 ||
+                    image.width != reader.width || image.height != reader.height) return
+                val plane = image.planes.singleOrNull() ?: return
+                val buffer = plane.buffer
+                if (plane.pixelStride != 4 || buffer.position() != 0) return
+                FFI.onVideoFrameUpdate(buffer, buffer.limit(), image.width, image.height, plane.rowStride)
+            }
+        } catch (e: Exception) {
+            Log.v(logTag, "Dropping unreadable screen image", e)
         }
     }
 
@@ -579,9 +586,8 @@ class MainService : Service() {
             Log.w(logTag, "startCapture fail,mediaProjection is null")
             return false
         }
+        if (!updateScreenInfo(resources.configuration.orientation)) return false
         captureRestartInVoiceCall = inVoiceCall
-        
-        updateScreenInfo(resources.configuration.orientation)
         Log.d(logTag, "Start Capture")
         surface = createSurface()
 
