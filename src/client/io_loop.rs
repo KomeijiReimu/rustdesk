@@ -299,23 +299,22 @@ impl<T: InvokeUiSession> Remote<T> {
                     #[cfg(feature = "flutter")]
                     let allow_lan = allow_lan
                         || self.handler.recovery.as_ref().is_some_and(|r| r.allow_lan());
-                    // A public connection can win even on a shared LAN with different
-                    // egress addresses. The authenticated bearer stays live until COMMIT.
-                    let allow_lan = allow_lan && if client::wan_route::protected(&rendezvous_server) {
-                        client::wan_route::allowed(&rendezvous_server)
-                    } else {
-                        !direct && LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) != "N"
-                    };
+                    // A public path can still benefit from LAN. Do not replace a
+                    // working private TCP connection with an unmeasured UDP path.
+                    let allow_lan = allow_lan
+                        && crate::lan_route::route(&peer, direct) != "Private/TCP"
+                        && if client::wan_route::protected(&rendezvous_server) {
+                            client::wan_route::allowed(&rendezvous_server)
+                        } else {
+                            !direct && LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) != "N"
+                        };
                     let mut lc = self.handler.lc.write().unwrap();
                     self.lan_attempt = crate::lan_route::Controller::new(
                         &peer,
                         key,
                         // A path can pass the proof and fail during video. Reconnect
                         // on the original transports without changing relay settings.
-                        allow_lan
-                             && pk.is_some()
-                             && !lc.force_relay
-                             && lc.other_server.is_none(),
+                        allow_lan && pk.is_some() && !lc.force_relay && lc.other_server.is_none(),
                         &rendezvous_server,
                     );
                     lc.lan_challenge = self

@@ -1270,6 +1270,12 @@ impl Connection<'_> {
                         break;
                     }
                 }
+                _ = lan_video::probe(&mut conn.lan_video) => {
+                    if let Err(err) = lan_video::send_probe(conn.stream).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                }
                 Some((instant, value)) = rx_video.recv(), if conn.lan_video.as_ref().map_or(true, lan_video::Window::writable) => {
                     if conn.inner.lan_backlog.as_ref().is_some_and(|q| !q.take()) {
                         conn.on_close("LAN video queue overflow", false).await;
