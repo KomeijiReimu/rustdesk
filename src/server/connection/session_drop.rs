@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub(super) struct State {
     route: Route,
     last_progress: Option<Instant>,
+    last_show: Option<Instant>,
 }
 
 fn one_way() -> bool {
@@ -24,6 +25,45 @@ impl Connection<'_> {
     pub(super) fn supports_session_drop(&self) -> bool {
         self.lr.session_drop_supported && self.stream.is_secured() && self.is_authed_remote_conn()
             && matches!(self.lr.my_platform.as_str(), "Windows" | "Linux")
+    }
+
+    pub(super) fn supports_session_drop_show(&self) -> bool {
+        self.supports_session_drop() && !one_way() && !hbb_common::password_security::hide_cm()
+    }
+
+    pub(super) async fn session_drop_unavailable(&mut self) -> bool {
+        let mut message = Message::new();
+        message.set_session_drop_show(false);
+        if let Err(err) = self.stream.send(&message).await {
+            self.on_close(&err.to_string(), true).await;
+            return false;
+        }
+        true
+    }
+
+    pub(super) async fn show_session_drop(&mut self) -> bool {
+        if self
+            .session_drop
+            .last_show
+            .is_some_and(|time| time.elapsed() < Duration::from_secs(3))
+            || !self.authorized
+            || !self.can_drop()
+            || !self.supports_session_drop_show()
+            || self.session_drop.route.active().is_some()
+        {
+            return self.session_drop_unavailable().await;
+        }
+        self.session_drop.last_show = Some(Instant::now());
+        if !interactive()
+            || self
+                .tx_to_cm
+                .send(Data::SessionDropReady { reverse: true })
+                .is_err()
+            || self.tx_to_cm.send(Data::SessionDropShow).is_err()
+        {
+            return self.session_drop_unavailable().await;
+        }
+        true
     }
 
     pub(super) fn enable_cm_drop(&mut self) {

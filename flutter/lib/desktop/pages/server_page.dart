@@ -133,37 +133,27 @@ class ConnectionManagerState extends State<ConnectionManager>
     with WidgetsBindingObserver {
   final RxBool _controlPageBlock = false.obs;
   final RxBool _sidePageBlock = false.obs;
+  final _protectedPage = GlobalKey();
+
+  Future<CmDropGesture> _checkDropInput(Client client, int start,
+      {bool proposal = false}) async {
+    bool blocked() =>
+        !mounted || gFFI.closed || (!proposal && _controlPageBlock.value);
+    if (blocked()) return CmDropGesture.invalid;
+    // Keep the CM alive for closeAll before validating the gesture, not
+    // between the final picker/offer checks and the native submission.
+    await windowManager.setPreventClose(true);
+    return checkCmDropGesture(client.id, start, blocked: blocked);
+  }
 
   SessionDrop _sessionDrop(Client client) => SessionDrop(
         peer: client.peerId,
         dialogs: gFFI.dialogManager,
-        enabled: () {
-          final model = gFFI.serverModel;
-          final state = model.tabController.state.value;
-          return mounted &&
-              !gFFI.closed &&
-              !model.hideCm &&
-              model.clients.contains(client) &&
-              state.selected >= 0 &&
-              state.selected < state.tabs.length &&
-              state.selectedTabInfo.key == client.id.toString() &&
-              client.type_() == ClientType.remote &&
-              client.authorized &&
-              !client.disconnected &&
-              client.sessionDrop &&
-              client.keyboard &&
-              client.file;
-        },
+        enabled: () =>
+            gFFI.serverModel.canUseSessionDrop(client) && mounted && !gFFI.closed,
         sendAllowed: () => client.sessionDropSend,
         // Permission to operate the CM is not consent to select local files.
-        checkGesture: (start) async {
-          bool blocked() => !mounted || gFFI.closed || _controlPageBlock.value;
-          if (blocked()) return CmDropGesture.invalid;
-          // Keep the CM alive for closeAll before validating the gesture, not
-          // between the final picker/offer checks and the native submission.
-          await windowManager.setPreventClose(true);
-          return checkCmDropGesture(client.id, start, blocked: blocked);
-        },
+        checkGesture: (start) => _checkDropInput(client, start),
         onAction: (action, offer, paths) => bind.cmDrop(
             connId: client.id, action: action, offer: offer, paths: paths),
       );
@@ -173,6 +163,10 @@ class ConnectionManagerState extends State<ConnectionManager>
     final client = model.clients
         .firstWhereOrNull((c) => c.id.toString() == event['id']);
     if (client == null) return;
+    if (event['state'] == 'show') {
+      unawaited(model.showSessionDropBar(client, select: true));
+      return;
+    }
     final session = _sessionDrop(client);
     if (event['state'] == 'offer' && session.canReceive) {
       model.cmHiddenTimer?.cancel();
@@ -240,6 +234,18 @@ class ConnectionManagerState extends State<ConnectionManager>
         serverModel.cmHiddenTimer!.cancel();
         serverModel.cmHiddenTimer = null;
         debugPrint("CM hidden timer has been canceled");
+      }
+      // AbsorbPointer still owns the click. Explain the bar without forwarding
+      // the event to the picker or any other protected CM control.
+      if (e is PointerDownEvent && _controlPageBlock.value) {
+        final client = serverModel.clients.firstWhereOrNull(
+            (c) => c.sessionDropSend && serverModel.canUseSessionDrop(c));
+        if (client == null) return;
+        final bar = GlobalObjectKey(client).currentContext?.findRenderObject();
+        if (bar is RenderBox && bar.hasSize &&
+            bar.paintBounds.contains(bar.globalToLocal(e.position))) {
+          _sessionDrop(client).explainLocalConfirmation();
+        }
       }
     }
 
@@ -320,10 +326,13 @@ class ConnectionManagerState extends State<ConnectionManager>
                             width: realClosedWidth,
                             child: allowRemoteCMModification()
                                 ? pageView
-                                : buildRemoteBlock(
-                                    child: _buildKeyEventBlock(pageView),
-                                    block: _controlPageBlock,
-                                    mask: false,
+                                : KeyedSubtree(
+                                    key: _protectedPage,
+                                    child: buildRemoteBlock(
+                                      child: _buildKeyEventBlock(pageView),
+                                      block: _controlPageBlock,
+                                      mask: false,
+                                    ),
                                   ))),
                   ]);
                   return Container(
@@ -683,7 +692,7 @@ class _PrivilegeBoard extends StatefulWidget {
 }
 
 class _PrivilegeBoardState extends State<_PrivilegeBoard> {
-  late final client = widget.client;
+  Client get client => widget.client;
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
       {required bool canModify}) {
@@ -929,8 +938,15 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
     return Column(mainAxisSize: MainAxisSize.min, children: [
       board,
       Obx(() => session.enabled()
-          ? SessionDropTarget(key: ObjectKey(client), session: session)
-              .marginSymmetric(horizontal: 5)
+          ? SessionDropTarget(
+              key: GlobalObjectKey(client),
+              session: session,
+              blockedPage: () => cm._controlPageBlock.value
+                  ? cm._protectedPage.currentContext?.findRenderObject()
+                  : null,
+              checkProposal: (start) =>
+                  cm._checkDropInput(client, start, proposal: true),
+            ).marginSymmetric(horizontal: 5)
           : const SizedBox.shrink()),
     ]);
   }

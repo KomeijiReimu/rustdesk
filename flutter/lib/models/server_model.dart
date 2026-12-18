@@ -33,7 +33,14 @@ class ServerModel with ChangeNotifier {
   bool _fileOk = false;
   bool _clipboardOk = false;
   bool _showElevation = false;
-  bool hideCm = false;
+  // The first client list can arrive before the startup hide_cm query.
+  bool _hideCm = desktopType == DesktopType.cm && (isWindows || isLinux);
+  bool get hideCm => _hideCm;
+  set hideCm(bool value) {
+    if (_hideCm == value) return;
+    _hideCm = value;
+    if (_clients.any((client) => client.sessionDrop)) notifyListeners();
+  }
   int _connectStatus = 0; // Rendezvous Server status
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";
@@ -51,6 +58,70 @@ class ServerModel with ChangeNotifier {
   final List<Client> _clients = [];
 
   Timer? cmHiddenTimer;
+
+  bool canUseSessionDrop(Client client, {bool selected = true}) {
+    final state = tabController.state.value;
+    return !isWeb &&
+        (isWindows || isLinux) &&
+        !hideCm &&
+        _clients.contains(client) &&
+        client.type_() == ClientType.remote &&
+        client.authorized &&
+        !client.disconnected &&
+        client.sessionDrop &&
+        client.keyboard &&
+        client.file &&
+        (!selected ||
+            (state.selected >= 0 &&
+                state.selected < state.tabs.length &&
+                state.selectedTabInfo.key == client.id.toString()));
+  }
+
+  Future<void> showSessionDropBar(Client client, {bool select = false}) async {
+    try {
+      if (await _revealSessionDropBar(client, select)) return;
+    } catch (e) {
+      debugPrint('Could not show the session send bar: $e');
+    }
+    // Only an explicit request needs a reply. The connection ID may have
+    // been reused while the window manager was processing the request.
+    if (!select || parent.target?.closed != false || client.disconnected ||
+        !_clients.contains(client)) return;
+    try {
+      await bind.cmDrop(
+          connId: client.id, action: 'unavailable', offer: '', paths: const []);
+    } catch (e) {
+      debugPrint('Could not report the unavailable send bar: $e');
+    }
+  }
+
+  Future<bool> _revealSessionDropBar(Client client, bool select) async {
+    bool ready({bool selected = true}) =>
+        desktopType == DesktopType.cm &&
+        client.sessionDropSend &&
+        canUseSessionDrop(client, selected: selected) &&
+        parent.target?.closed == false &&
+        parent.target?.dialogManager.hasOpenDialogs.value == false;
+
+    if (!ready(selected: !select)) return false;
+    if (select && !canUseSessionDrop(client)) {
+      if (!tabController.jumpToByKey(client.id.toString())) return false;
+    }
+    cmHiddenTimer?.cancel();
+    cmHiddenTimer = null;
+    // Accept can minimize the CM before the verified capability arrives.
+    // Repeated readiness notifications must not focus an already visible CM.
+    if (await windowManager.isMinimized()) {
+      if (ready()) await windowManager.restore();
+    } else if (!await windowManager.isVisible() && ready()) {
+      await windowManager.show(inactive: true);
+    }
+    return !select ||
+        (await windowManager.isVisible() &&
+            !await windowManager.isMinimized() &&
+            await windowManager.getOpacity() > 0 &&
+            ready());
+  }
 
   final _wakelockKey = UniqueKey();
 
@@ -549,11 +620,14 @@ class ServerModel with ChangeNotifier {
         if (index < 0) {
           _clients.add(client);
         } else {
+          final sendBarReady =
+              !_clients[index].sessionDropSend && client.sessionDropSend;
           _clients[index].sessionDrop = client.sessionDrop;
           _clients[index].sessionDropSend = client.sessionDropSend;
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             notifyListeners();
+            if (sendBarReady) unawaited(showSessionDropBar(_clients[index]));
             return;
           }
           _clients[index].authorized = true;
@@ -597,13 +671,21 @@ class ServerModel with ChangeNotifier {
         closable: false,
         onTap: () {},
         page: desktop.buildConnectionCard(client)));
-    Future.delayed(Duration.zero, () async {
-      if (!hideCm && !isCmClosing) windowOnTop(null);
-    });
+    // Startup handles its own reveal. Don't queue a second focus request
+    // while the CM is hidden or the hide_cm query is still pending.
+    if (!hideCm) {
+      Future.delayed(Duration.zero, () async {
+        if (!hideCm && !isCmClosing) windowOnTop(null);
+      });
+    }
     // Only do the hidden task when on Desktop.
     if (client.authorized && isDesktop) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
-        if (!hideCm && !isCmClosing) windowManager.minimize();
+        if (!hideCm &&
+            !isCmClosing &&
+            !_clients.any((c) => c.sessionDropSend && canUseSessionDrop(c))) {
+          windowManager.minimize();
+        }
         cmHiddenTimer = null;
       });
     }

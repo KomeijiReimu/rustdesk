@@ -645,6 +645,12 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropReady { reverse } => self.enable_session_drop(reverse),
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                                Data::SessionDropShow => {
+                                    if !self.show_session_drop() && self.stream.send(&Data::SessionDropUnavailable).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropInput { request, time } => drop_query.complete(request, time),
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropFrame { .. } => {

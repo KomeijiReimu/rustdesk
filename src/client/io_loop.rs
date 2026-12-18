@@ -133,6 +133,8 @@ pub struct Remote<T: InvokeUiSession> {
 struct ParsedPeerInfo {
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     session_drop: bool,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    session_drop_show: bool,
     platform: String,
     is_installed: bool,
     idd_impl: String,
@@ -2007,6 +2009,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         return false;
                     }
                 }
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                Some(message::Union::SessionDropShow(false)) if self.is_connected
+                    && peer.is_secured() && self.peer_info.session_drop_show => self.session_drop_unavailable(),
                 #[cfg(all(windows, feature = "flutter"))]
                 Some(message::Union::FileDrag(drag)) => {
                     if !self.file_drag_peer(drag, peer).await {
@@ -3008,6 +3013,8 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             {
                 self.peer_info.session_drop = platform_additions.get("session_drop").and_then(|v| v.as_bool()) == Some(true);
+                self.peer_info.session_drop_show = self.peer_info.session_drop
+                    && platform_additions.get("session_drop_show").and_then(|v| v.as_bool()) == Some(true);
             }
             self.peer_info.is_installed = platform_additions
                 .get("is_installed")

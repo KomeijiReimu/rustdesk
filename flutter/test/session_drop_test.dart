@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/desktop/widgets/session_drop.dart';
 import 'package:flutter_hbb/desktop/widgets/windows_file_drop.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:flutter_hbb/models/chat_model.dart' show ChatModel;
 import 'package:flutter_hbb/models/input_model.dart' show InputModel;
 import 'package:flutter_hbb/models/model.dart'
     show CanvasModel, Display, FFI, FfiModel;
@@ -21,9 +22,23 @@ import 'package:path/path.dart' as path;
 
 class _Binding extends Fake implements RustdeskImpl {
   double inputTime = 0;
+  final cmDrops = <List>[];
+
+  @override
+  Future<void> cmDrop({
+    required int connId,
+    required String action,
+    required String offer,
+    required List<String> paths,
+    dynamic hint,
+  }) async => cmDrops.add([connId, action, offer, paths]);
 
   @override
   String mainGetLocalOption({required String key, dynamic hint}) => 'Y';
+  @override
+  bool isIncomingOnly({dynamic hint}) => false;
+  @override
+  bool isOutgoingOnly({dynamic hint}) => false;
   @override
   Future<double> cmDropInputTime({required int connId, dynamic hint}) async =>
       connId == 7 ? inputTime : -1.0;
@@ -43,6 +58,10 @@ class _RemotePeer extends FfiModel {
 }
 
 class _Connection extends Fake implements FFI {
+  @override
+  bool closed = false;
+  @override
+  late final chatModel = ChatModel(WeakReference<FFI>(this));
   @override
   final sessionId = SessionID('00000000-0000-0000-0000-000000000000');
   @override
@@ -214,6 +233,160 @@ void main() {
   });
 
   testWidgets(
+      'only a selected, authorized reverse transfer keeps the CM visible',
+      (tester) async {
+    const channel = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final previous = desktopType;
+    desktopType = DesktopType.cm;
+    final actions = <String>[];
+    var minimized = true;
+    var visible = true;
+    var windowError = false;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (windowError) throw PlatformException(code: 'window unavailable');
+      if (call.method == 'isMinimized') return minimized;
+      if (call.method == 'isVisible') return visible;
+      if (call.method == 'getOpacity') return 1.0;
+      actions.add(call.method);
+      if (call.method == 'restore') minimized = false;
+      return null;
+    });
+    addTearDown(() {
+      desktopType = previous;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final cm = _Connection();
+    final model = cm.serverModel;
+    void connect(int id, {bool ready = false}) {
+      final client = Client(
+          id, true, false, false, 'A', '$id', true, false, false)
+        ..file = true
+        ..sessionDrop = ready
+        ..sessionDropSend = ready;
+      model.addConnection({'client': jsonEncode(client.toJson())});
+    }
+
+    connect(7);
+    connect(8);
+    await tester.pump();
+    final first = model.clients.first, second = model.clients.last;
+    const refused = [7, 'unavailable', '', []];
+    connect(7, ready: true);
+    await model.showSessionDropBar(first, select: true);
+    expect(actions, isEmpty, reason: 'hide_cm is not resolved yet');
+    expect(bridge.cmDrops, [refused]);
+    bridge.cmDrops.clear();
+    model.hideCm = false;
+    expect(model.canUseSessionDrop(first), isFalse);
+    connect(8, ready: true);
+    await tester.pump();
+    expect(actions, ['restore']);
+    connect(8, ready: true);
+    await tester.pump(const Duration(seconds: 4));
+    expect(actions, ['restore'], reason: 'no repeated focus or auto-minimize');
+    expect(bridge.cmDrops, isEmpty);
+    first.keyboard = false;
+    await model.showSessionDropBar(first, select: true);
+    first.keyboard = true;
+    cm.dialogManager.hasOpenDialogs.value = true;
+    await model.showSessionDropBar(first, select: true);
+    cm.dialogManager.hasOpenDialogs.value = false;
+    expect(model.canUseSessionDrop(second), isTrue);
+    await model.showSessionDropBar(first, select: true);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(model.canUseSessionDrop(first), isTrue);
+    expect(actions, ['restore']);
+    expect(bridge.cmDrops, [refused, refused], reason: 'permission and dialog');
+    model.hideCm = true;
+    minimized = true;
+    await model.showSessionDropBar(second, select: true);
+    expect(actions, ['restore']);
+    expect(model.canUseSessionDrop(first), isFalse);
+
+    bridge.cmDrops.clear();
+    model.hideCm = false;
+    minimized = false;
+    visible = false;
+    await model.showSessionDropBar(first, select: true);
+    expect(actions.last, 'show');
+    expect(bridge.cmDrops, [refused], reason: 'show left the window invisible');
+    windowError = true;
+    await model.showSessionDropBar(first);
+    expect(bridge.cmDrops, [refused], reason: 'readiness is not a request');
+    await model.showSessionDropBar(first, select: true);
+    expect(bridge.cmDrops, [refused, refused]);
+    final stale = model.showSessionDropBar(first, select: true);
+    model.clients[0] = Client.fromJson(first.toJson());
+    await stale;
+    expect(bridge.cmDrops, [refused, refused], reason: 'connection ID reused');
+  });
+
+  testWidgets(
+      'a covered CM bar admits only a proposal through its own pointer guard',
+      (tester) async {
+    final guard = GlobalKey();
+    var blocked = true;
+    final sent = <String>[];
+    final session = SessionDrop(
+      peer: 'A',
+      dialogs: OverlayDialogManager(),
+      enabled: () => true,
+      checkGesture: (start) =>
+          checkCmDropGesture(7, start, blocked: () => blocked),
+      onAction: (action, _, __) async => sent.add(action),
+    );
+    Future<void> render({bool covered = false}) => tester.pumpWidget(MaterialApp(
+          navigatorKey: globalKey,
+          theme: MyTheme.lightTheme,
+          home: Scaffold(body: Stack(fit: StackFit.expand, children: [
+            MouseRegion(
+              key: guard,
+              child: AbsorbPointer(
+                absorbing: blocked,
+                child: Center(
+                  child: SizedBox(
+                    width: 270,
+                    child: SessionDropTarget(
+                      session: session,
+                      blockedPage: () => guard.currentContext?.findRenderObject(),
+                      checkProposal: (_) async => CmDropGesture.remote,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (covered) const Listener(behavior: HitTestBehavior.opaque),
+          ])),
+        ));
+    await render(covered: true);
+    final bar = tester.getCenter(find.text('Local confirmation required'));
+    Future<void> drop(Offset point) async {
+      await _drop(tester, point, [path.absolute('report.txt')]);
+      await tester.pump(const Duration(milliseconds: 121));
+      await tester.pumpAndSettle();
+    }
+
+    await drop(bar);
+    expect(find.text('Send'), findsNothing);
+    await render();
+    await drop(const Offset(5, 5));
+    expect(find.text('Send'), findsNothing);
+    await drop(bar);
+    expect(
+        find.text('Confirm on this computer. Remote clicks cannot send files.'),
+        findsOneWidget);
+    await tester.tap(find.text('Send'));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(sent, isEmpty);
+    blocked = false;
+    await _lifecycle(tester, AppLifecycleState.resumed);
+    await tester.tap(find.text('Send'));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(sent, ['send']);
+  });
+
+  testWidgets(
       'CM drop requires a separate local click for exactly this request',
       (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -242,6 +415,7 @@ void main() {
     Future<void> render() => tester.pumpWidget(MaterialApp(
           navigatorKey: globalKey,
           theme: MyTheme.lightTheme,
+          builder: BotToastInit(),
           home: Scaffold(
               body: Center(
             child: SessionDropTarget(key: ObjectKey(client), session: session),
@@ -257,6 +431,7 @@ void main() {
       bridge.inputTime =
           input ?? DateTime.now().millisecondsSinceEpoch.toDouble();
       await tester.pump(guard);
+      await tester.pump(const Duration(milliseconds: 121));
       await tester.pumpAndSettle();
       expect(sent, isEmpty);
       expect(send, input == null ? findsOneWidget : findsNothing);
@@ -328,6 +503,9 @@ void main() {
     expect(checks.last, cutoff);
     expect(cutoff, lessThanOrEqualTo(shownAt));
     expect(send, findsNothing);
+    expect(find.textContaining('Remote input detected.'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
 
     for (final state in [
       AppLifecycleState.inactive,
@@ -355,10 +533,37 @@ void main() {
   });
 
   testWidgets(
+      'showing the remote bar requests no files and reports refusal',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      builder: BotToastInit(),
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    final sent = <List>[];
+    final session = SessionDrop(
+      peer: 'A',
+      dialogs: OverlayDialogManager(),
+      enabled: () => true,
+      onAction: (action, offer, paths) async => sent.add([action, offer, paths]),
+    );
+    await session.showRemoteSendBar();
+    await tester.pumpAndSettle();
+    expect(sent, [
+      ['show', '', []]
+    ]);
+    expect(find.textContaining('Someone there must confirm.'), findsOneWidget);
+    session.update({'id': '7', 'state': 'unavailable', 'offer': '0'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('The remote send bar is unavailable.'),
+        findsOneWidget);
+    await tester.pump(const Duration(seconds: 7));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
       'CM checks fresh input against the original file and folder gestures',
       (tester) async {
-    await tester.pumpWidget(
-        MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
     final sent = <String>[];
     final starts = <int>[];
     int picks = 0;
@@ -381,16 +586,29 @@ void main() {
       },
       onAction: (action, _, __) async => sent.add(action),
     );
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      builder: BotToastInit(),
+      home: Scaffold(body: SessionDropTarget(session: session)),
+    ));
     Future<void> checkInput() async {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
     }
 
+    bridge.inputTime = DateTime.now().millisecondsSinceEpoch.toDouble();
+    await tester.tap(find.text('Drop files to send to 123'));
+    await checkInput();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Remote clicks cannot send files.'), findsOneWidget);
+    expect(picks, 0);
     for (final time in [-1.0, double.nan, double.infinity, double.maxFinite]) {
       bridge.inputTime = time;
       session.pickFiles();
       await checkInput();
     }
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
     expect(picks, 0);
     for (final noReply in [false, true]) {
       bridge.inputTime = 0;

@@ -405,6 +405,10 @@ pub enum Data {
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDropReady { reverse: bool },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropShow,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropUnavailable,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDropInput { request: u64, time: i64 },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     #[serde(skip)]

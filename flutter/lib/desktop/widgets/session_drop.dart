@@ -13,13 +13,20 @@ import '../../models/platform_model.dart';
 
 enum CmDropGesture { invalid, remote, local }
 
+const _gestureMargin = Duration(milliseconds: 120);
+const remoteSendBarTip =
+    'Drop files on the send bar in the remote connection manager. Someone there must confirm. If no one is there, use File Transfer instead.';
+const _sendBarUnavailable =
+    'The remote send bar is unavailable. Check file permissions or use File Transfer.';
+const _confirmLocally =
+    'Confirm on this computer. Remote clicks cannot send files.';
+
 Future<CmDropGesture> checkCmDropGesture(int connId, int startedAt,
     {required bool Function() blocked}) async {
   if (blocked()) return CmDropGesture.invalid;
-  const margin = Duration(milliseconds: 120);
   // Query this connection after the guard interval. Both sides of the picker
   // use the original gesture's cutoff, not the time the picker closed.
-  await Future<void>.delayed(margin);
+  await Future<void>.delayed(_gestureMargin);
   final inputTime = await bind.cmDropInputTime(connId: connId);
   if (blocked() ||
       !inputTime.isFinite ||
@@ -27,7 +34,7 @@ Future<CmDropGesture> checkCmDropGesture(int connId, int startedAt,
       inputTime > DateTime.now().millisecondsSinceEpoch) {
     return CmDropGesture.invalid;
   }
-  return inputTime < startedAt - margin.inMilliseconds
+  return inputTime < startedAt - _gestureMargin.inMilliseconds
       ? CmDropGesture.local
       : CmDropGesture.remote;
 }
@@ -64,6 +71,21 @@ class SessionDrop {
   void send(List<String> paths) => unawaited(_send(paths));
   void pickFiles() => unawaited(_send(null));
 
+  void explainLocalConfirmation() {
+    if (canSend) _notify(_confirmLocally);
+  }
+
+  Future<void> showRemoteSendBar() async {
+    if (!canReceive) return;
+    _notify(remoteSendBarTip);
+    try {
+      await onAction('show', '', const []);
+    } catch (e) {
+      debugPrint('Could not show the remote send bar: $e');
+      _notify(_sendBarUnavailable);
+    }
+  }
+
   Future<void> _send(List<String>? paths) async {
     if (!canSend) return;
     final start = DateTime.now().millisecondsSinceEpoch;
@@ -71,7 +93,10 @@ class SessionDrop {
     try {
       if (paths == null) {
         if (checkGesture != null &&
-            await checkGesture!(start) != CmDropGesture.local) return;
+            await checkGesture!(start) != CmDropGesture.local) {
+          if (round == recoveryRound?.call()) explainLocalConfirmation();
+          return;
+        }
         if (!canSend || round != recoveryRound?.call()) return;
         final files = await (chooseFiles?.call() ??
             FilePicker.platform.pickFiles(
@@ -109,13 +134,18 @@ class SessionDrop {
   void _notify(String key, [String folder = '']) {
     BotToast.showText(
       text: '${translate(key)} · $peer${folder.isEmpty ? '' : '\n$folder'}',
-      duration: Duration(seconds: folder.isEmpty ? 3 : 6),
+      duration:
+          Duration(seconds: folder.isEmpty && key != remoteSendBarTip ? 3 : 6),
       onlyOne: true,
       clickClose: true,
     );
   }
 
   void update(Map<String, dynamic> event) {
+    if (event['state'] == 'unavailable') {
+      _notify(_sendBarUnavailable);
+      return;
+    }
     final String offer = event['offer'];
     final round = recoveryRound?.call();
     final tag = 'session-drop-${event['id']}-$round-$offer';
@@ -213,11 +243,15 @@ class SessionDropTarget extends StatefulWidget {
     required this.session,
     this.canvas,
     this.isCanvasPoint,
+    this.blockedPage,
+    this.checkProposal,
   });
 
   final SessionDrop session;
   final Widget? canvas;
   final bool Function(Offset)? isCanvasPoint;
+  final RenderObject? Function()? blockedPage;
+  final Future<CmDropGesture> Function(int startedAt)? checkProposal;
 
   @override
   State<SessionDropTarget> createState() => _SessionDropTargetState();
@@ -250,10 +284,16 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
     final dialogs = session.dialogs;
     Timer? expiry;
     try {
-      final source = await check(DateTime.now().millisecondsSinceEpoch);
-      if (source == CmDropGesture.invalid || !mounted || !session.canSend) {
-        return;
+      final source = await (widget.checkProposal ?? check)(
+          DateTime.now().millisecondsSinceEpoch);
+      if (source == CmDropGesture.invalid) return;
+      if (source == CmDropGesture.remote) {
+        // The release that requested consent is not a click on the dialog.
+        // Let it clear the guard *before* displaying a fresh Send button.
+        await Future<void>.delayed(
+            _gestureMargin + const Duration(milliseconds: 1));
       }
+      if (!mounted || !session.canSend) return;
 
       // A late button callback or an IPC retry must not age remote input out
       // of this confirmation's guard interval.
@@ -271,6 +311,11 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
               return;
             }
             close();
+            if (gesture == CmDropGesture.remote) {
+              session._notify(
+                  'Remote input detected. Stop using the remote mouse, then try again on this computer.');
+              return;
+            }
             if (gesture == CmDropGesture.local &&
                 mounted &&
                 session.canSend &&
@@ -291,6 +336,8 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Text(translate(_confirmLocally)),
+              const SizedBox(height: 8),
               Text('${translate('Total')}: ${names.length}',
                   style: Theme.of(context).textTheme.titleSmall),
               for (final name in names)
@@ -323,7 +370,12 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
     WidgetsBinding.instance
         .hitTestInView(hit, position, View.of(context).viewId);
     final target = context.findRenderObject();
-    return hit.path.any((entry) => entry.target == target);
+    if (hit.path.any((entry) => entry.target == target)) return true;
+    // desktop_drop already restricts events to the bar's bounds. A remote
+    // drag can hit the CM's pointer guard instead of the bar, but not a modal
+    // or another window surface. Only a proposal can use this exception.
+    final guard = widget.canvas == null ? widget.blockedPage?.call() : null;
+    return guard != null && hit.path.any((entry) => entry.target == guard);
   }
 
   void _hover(DropEventDetails event) {
@@ -352,6 +404,9 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
         }
       },
       child: Listener(
+        behavior: canvas == null
+            ? HitTestBehavior.opaque
+            : HitTestBehavior.deferToChild,
         child: canvas == null
             ? _bar(context, session)
             : DecoratedBox(
@@ -370,11 +425,12 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
   Widget _bar(BuildContext context, SessionDrop session) {
     final scheme = Theme.of(context).colorScheme;
     final label = translate('Drop files to send to {${session.peer}}');
+    final consent = translate('Local confirmation required');
     return Tooltip(
-      message: '${translate('Upload files')}…',
+      message: '${translate('Upload files')}…\n$consent',
       child: OutlinedButton(
         style: OutlinedButton.styleFrom(
-          minimumSize: const Size.fromHeight(34),
+          minimumSize: const Size.fromHeight(44),
           visualDensity: VisualDensity.standard,
           textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
           padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -390,11 +446,23 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Icon(Icons.upload_file_rounded, size: 17),
-            const SizedBox(width: 6),
+            const Icon(Icons.upload_file_rounded, size: 20),
+            const SizedBox(width: 8),
             Flexible(
-                child:
-                    Text(label, maxLines: 2, overflow: TextOverflow.ellipsis)),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  Text(consent,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 11,
+                          color: _over ? Colors.white : scheme.onSurfaceVariant)),
+                ],
+              ),
+            ),
           ],
         ),
       ),

@@ -451,9 +451,7 @@ pub fn cm_drop_input_time(conn_id: i32) -> f64 {
 #[allow(unused_variables)]
 pub fn cm_drop(conn_id: i32, action: String, offer: String, paths: Vec<String>) {
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
-    if let Some(action) = crate::session_drop::Action::from_ui(&action, &offer, paths) {
-        crate::ui_cm_interface::session_drop(conn_id, action);
-    }
+    crate::ui_cm_interface::session_drop(conn_id, &action, &offer, paths);
 }
 
 pub fn session_toggle_option(session_id: SessionID, value: String) {

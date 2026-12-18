@@ -1099,6 +1099,10 @@ impl Connection<'_> {
                         ipc::Data::SessionDropFrame { frame } => {
                             if !conn.route_session_drop(frame, false).await { break; }
                         }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        ipc::Data::SessionDropUnavailable => {
+                            if conn.supports_session_drop() && !conn.session_drop_unavailable().await { break; }
+                        }
                         #[cfg(windows)]
                         ipc::Data::FileDragFrame { frame } => conn.handle_file_drag(frame, false).await,
                         ipc::Data::RawMessage(bytes) => {
@@ -2435,6 +2439,9 @@ impl Connection<'_> {
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         if self.supports_session_drop() {
             platform_additions.insert("session_drop".into(), json!(true));
+            if self.supports_session_drop_show() {
+                platform_additions.insert("session_drop_show".into(), json!(true));
+            }
         }
         #[cfg(target_os = "macos")]
         if camera::is_camera_supported() {
@@ -3895,6 +3902,10 @@ impl Connection<'_> {
                 }
                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                 Some(message::Union::SessionDrop(frame)) => return self.route_session_drop(frame, true).await,
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                Some(message::Union::SessionDropShow(true)) if self.supports_session_drop() => {
+                    return self.show_session_drop().await;
+                }
                 #[cfg(windows)]
                 Some(message::Union::FileDrag(f)) => self.handle_file_drag(f, true).await,
                 #[allow(unused_mut)]
@@ -7374,6 +7385,11 @@ async fn start_ipc(
                                 let frame = stream.next_session_drop().await?;
                                 tx_from_cm.send(ipc::Data::SessionDropFrame { frame })?;
                             }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            Data::SessionDropUnavailable => {
+                                if !file_cm { bail!("Unverified session drop CM"); }
+                                tx_from_cm.send(Data::SessionDropUnavailable)?;
+                            }
                             #[cfg(windows)]
                             ipc::Data::FileDragFrame { .. } => {
                                 if !file_cm { bail!("Unverified file drag CM"); }
@@ -7423,6 +7439,11 @@ async fn start_ipc(
                         if !file_cm && matches!(data, Data::SessionDropReady { .. }) {
                             file_cm = ipc::verified_file_cm(&stream);
                             if !file_cm { continue; }
+                        }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if !file_cm && matches!(data, Data::SessionDropShow) {
+                            tx_from_cm.send(Data::SessionDropUnavailable)?;
+                            continue;
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if let Data::SessionDropFrame { frame } = data {

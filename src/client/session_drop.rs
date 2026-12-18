@@ -17,6 +17,13 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    pub(super) fn session_drop_unavailable(&self) {
+        self.notify_session_drop(Some(vec![
+            ("state", "unavailable".into()),
+            ("offer", "0".into()),
+        ]));
+    }
+
     async fn send_session_drop(&mut self, peer: &mut Stream, output: Output) -> bool {
         if let Some(frame) = output.frame {
             let mut msg = Message::new();
@@ -55,6 +62,19 @@ impl<T: InvokeUiSession> Remote<T> {
             && *self.handler.server_keyboard_enabled.read().unwrap()
             && *self.handler.server_file_transfer_enabled.read().unwrap()
             && !self.handler.lc.read().unwrap().view_only.v;
+        if matches!(action, Action::Show) {
+            if ui.is_none() || !allowed || !self.peer_info.session_drop_show {
+                self.session_drop_unavailable();
+                return true;
+            }
+            let mut message = Message::new();
+            message.set_session_drop_show(true);
+            if peer.send(&message).await.is_err() {
+                self.file_drag_send_failed();
+                return false;
+            }
+            return true;
+        }
         if let Action::Incoming(frame) = &action {
             if !allowed || frame.compute_size() > MAX_FRAME as u64 {
                 if matches!(frame.union, Some(Union::Begin(_))) {

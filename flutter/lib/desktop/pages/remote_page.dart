@@ -171,6 +171,7 @@ class _RemotePageState extends State<RemotePage>
     _ffi = FFI(widget.sessionId);
     if (!isWeb && (isLinux || isWindows)) {
       _ffi.ffiModel.onSessionDrop = (event) {
+        if (event['state'] == 'unavailable' && !_isSelectedTab) return;
         // All displays share one transfer. An inactive copy must not decline
         // the offer that another window is presenting to the user.
         if (event['state'] == 'offer' &&
@@ -789,6 +790,9 @@ class _RemotePageState extends State<RemotePage>
           id: widget.id,
           ffi: _ffi,
           state: widget.toolbarState,
+          showRemoteSendBar: !isWeb && (isLinux || isWindows)
+              ? _sessionDrop.showRemoteSendBar
+              : null,
           onEnterOrLeaveImageSetter: (id, func) {
             _instanceIdOnEnterOrLeaveImage4Toolbar = id;
             _onEnterOrLeaveImage4Toolbar = func;

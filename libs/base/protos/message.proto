@@ -1152,5 +1152,7 @@ message Message {
     LanRoute lan_route = 37;
     // Explicitly dropped selection, not the live Windows Explorer hover protocol.
     FileDrag session_drop = 38;
+    // true requests the remote send bar; false reports it was unavailable.
+    bool session_drop_show = 39;
   }
 }

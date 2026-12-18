@@ -52,9 +52,17 @@ pub(super) fn drain_before_exit(tx: &super::UnboundedSender<Data>) {
     }
 }
 
-pub(crate) fn session_drop(conn_id: i32, action: Action) {
+pub(crate) fn session_drop(conn_id: i32, action: &str, offer: &str, paths: Vec<String>) {
+    let data = if action == "unavailable" && offer.is_empty() && paths.is_empty() {
+        Data::SessionDropUnavailable
+    } else {
+        match Action::from_ui(action, offer, paths) {
+            None | Some(Action::Show) => return,
+            Some(action) => Data::SessionDropLocal(action),
+        }
+    };
     if let Some(client) = CLIENTS.read().unwrap().get(&conn_id).filter(|c| c.session_drop && c.authorized && !c.disconnected) {
-        if client.tx.send(Data::SessionDropLocal(action)).is_err() {
+        if client.tx.send(data).is_err() {
             log::trace!("Session file transfer ended before local selection");
         }
     }
@@ -85,6 +93,28 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             client.clone()
         };
         self.cm.ui_handler.add_connection(&client);
+    }
+
+    pub(super) fn show_session_drop(&self) -> bool {
+        if self.conn_id <= 0
+            || !ipc::verified_drop_server(&self.stream)
+            || crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
+        {
+            return false;
+        }
+        let allowed = CLIENTS.read().unwrap().get(&self.conn_id).is_some_and(|c| {
+            self.our_client(c) && c.session_drop && c.session_drop_send && c.file && c.keyboard
+        });
+        if !allowed {
+            return false;
+        }
+        let event = serde_json::json!({
+            "name": "session_drop",
+            "state": "show",
+            "offer": "0",
+            "id": self.conn_id.to_string(),
+        });
+        flutter::push_global_event(flutter::APP_TYPE_CM, event.to_string()) == Some(true)
     }
 
     pub(super) fn close_session_drop(&mut self) {
