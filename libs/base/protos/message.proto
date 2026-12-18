@@ -657,6 +657,7 @@ message TogglePrivacyMode {
   string impl_key = 1;
   bool on = 2;
   bool image_pending = 3;
+  uint64 request_id = 4;
 }
 
 message PermissionInfo {
@@ -819,6 +820,8 @@ message BackNotification {
   string details = 3;
   // The key of the implementation
   string impl_key = 4;
+  // Echoed only for a transient opening failure after a verified rollback.
+  uint64 privacy_request_id = 5;
 }
 
 message ElevationRequestWithLogon {

@@ -5580,7 +5580,7 @@ impl Connection<'_> {
 
     async fn toggle_privacy_mode(&mut self, t: TogglePrivacyMode) {
         if t.on {
-            self.turn_on_privacy_with_image(t.impl_key, t.image_pending)
+            self.turn_on_privacy_with_image(t.impl_key, t.image_pending, t.request_id)
                 .await;
         } else {
             self.turn_off_privacy(t.impl_key).await;
@@ -6015,10 +6015,10 @@ impl Connection<'_> {
     }
 
     async fn turn_on_privacy(&mut self, impl_key: String) {
-        self.turn_on_privacy_with_image(impl_key, false).await;
+        self.turn_on_privacy_with_image(impl_key, false, 0).await;
     }
 
-    async fn turn_on_privacy_with_image(&mut self, impl_key: String, _image_pending: bool) {
+    async fn turn_on_privacy_with_image(&mut self, impl_key: String, _image_pending: bool, _request_id: u64) {
         #[cfg(windows)]
         {
             self.privacy_image = Default::default();
@@ -6131,7 +6131,20 @@ impl Connection<'_> {
                     }
                 }
                 Some(Err(e)) => {
-                    log::error!("Failed to turn on privacy mode. {}", e);
+                    hbb_common::throttled_log!(Duration::from_secs(5), error, "Failed to turn on privacy mode. {}", e);
+                    #[cfg(windows)]
+                    if _request_id != 0 && !is_pre_privacy_on && !privacy_mode::is_in_privacy_mode()
+                        && privacy_mode::win_topmost_window::retryable_open_error(&e)
+                    {
+                        let mut reply = crate::common::make_privacy_mode_msg_with_details(
+                            back_notification::PrivacyModeState::PrvOnFailed,
+                            "The remote desktop is still getting ready. Please try privacy mode again.".into(),
+                            impl_key,
+                        );
+                        reply.mut_misc().mut_back_notification().privacy_request_id = _request_id;
+                        self.send(reply).await;
+                        return;
+                    }
                     if privacy_mode::is_in_privacy_mode() {
                         // Use this connection's ID so a failed request cannot disable another
                         // connection's privacy mode: INVALID_PRIVACY_MODE_CONN_ID would bypass

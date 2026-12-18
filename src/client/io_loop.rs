@@ -80,6 +80,9 @@ mod session_drop;
 #[cfg(feature = "flutter")]
 #[path = "privacy_screen.rs"]
 mod privacy_screen;
+#[cfg(any(all(target_os = "android", feature = "flutter"), test))]
+#[path = "privacy_retry.rs"]
+mod privacy_retry;
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
@@ -127,6 +130,8 @@ pub struct Remote<T: InvokeUiSession> {
     session_drop: crate::session_drop::Transfer,
     #[cfg(feature = "flutter")]
     privacy_screen: privacy_screen::State,
+    #[cfg(all(target_os = "android", feature = "flutter"))]
+    privacy_retry: privacy_retry::State,
 }
 
 #[derive(Default)]
@@ -198,6 +203,8 @@ impl<T: InvokeUiSession> Remote<T> {
             session_drop: Default::default(),
             #[cfg(feature = "flutter")]
             privacy_screen: Default::default(),
+            #[cfg(all(target_os = "android", feature = "flutter"))]
+            privacy_retry: Default::default(),
         }
     }
 
@@ -414,6 +421,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                     break;
                                 }
                             }
+                        }
+                        _ = async {
+                            #[cfg(all(target_os = "android", feature = "flutter"))]
+                            self.privacy_retry.due().await;
+                            #[cfg(not(all(target_os = "android", feature = "flutter")))]
+                            std::future::pending::<()>().await;
+                        }, if cfg!(all(target_os = "android", feature = "flutter")) && self.receiver.is_empty() => {
+                            #[cfg(all(target_os = "android", feature = "flutter"))]
+                            if !self.retry_privacy_mode(&mut peer).await { break; }
                         }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -1046,6 +1062,8 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::GetPrivacyScreenImage(result) => self.fetch_privacy_screen(peer, result).await,
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
+                #[cfg(all(target_os = "android", feature = "flutter"))]
+                let msg = self.track_privacy_toggle(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -1091,6 +1109,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::Option(ref option)) => {
+                            #[cfg(all(target_os = "android", feature = "flutter"))]
+                            if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes) {
+                                self.stop_privacy_retries();
+                            }
                             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                             if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes)
                                 && !self.cancel_session_drop(peer).await
@@ -1781,7 +1803,67 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn send_toggle_privacy_mode_msg(&self, peer: &mut Stream) {
+    #[cfg(all(target_os = "android", feature = "flutter"))]
+    fn track_privacy_toggle(&mut self, mut message: Message) -> Message {
+        if let Some(message::Union::Misc(misc)) = &mut message.union {
+            if let Some(misc::Union::TogglePrivacyMode(toggle)) = &mut misc.union {
+                if toggle.on && self.is_connected && self.handler.is_default() && self.peer_info.platform == "Windows" {
+                    toggle.request_id = hbb_common::rand::random::<u64>().max(1);
+                }
+                self.privacy_retry.sent(toggle);
+            }
+        }
+        message
+    }
+
+    #[cfg(all(target_os = "android", feature = "flutter"))]
+    fn can_retry_privacy_mode(&self) -> bool {
+        // Restore starts on the first received frame, before Flutter reports it rendered.
+        self.is_connected
+            && !self.sent_close_reason
+            && !self.receiver.is_closed()
+            && self.handler.sender.read().unwrap().is_some()
+            && *self.handler.server_keyboard_enabled.read().unwrap()
+            && !self.handler.lc.read().unwrap().view_only.v
+            && self.handler.recovery.as_ref().is_some_and(|r| r.can_retry())
+    }
+
+    #[cfg(all(target_os = "android", feature = "flutter"))]
+    fn stop_privacy_retries(&mut self) {
+        if let Some(key) = self.privacy_retry.stop_retries() {
+            self.handler.msgbox("custom-error", "Privacy mode", "Failed", "");
+            self.update_privacy_mode(key, false);
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "flutter"))]
+    async fn retry_privacy_mode(&mut self, peer: &mut Stream) -> bool {
+        if !self.can_retry_privacy_mode() {
+            self.stop_privacy_retries();
+            return true;
+        }
+        let toggle = match self.privacy_retry.take() {
+            Ok(Some(toggle)) => toggle,
+            Ok(None) => return true,
+            Err(key) => return self.handle_back_msg_privacy_mode(
+                back_notification::PrivacyModeState::PrvOnFailed,
+                "The remote desktop is still getting ready. Please try privacy mode again.".into(),
+                key,
+            ).await,
+        };
+        let mut msg = Message::new();
+        msg.mut_misc().set_toggle_privacy_mode(toggle);
+        if let Err(err) = peer.send(&msg).await {
+            self.sent_close_reason = true;
+            if !self.recover_transport(Some("network")) {
+                self.handler.on_establish_connection_error(err.to_string());
+            }
+            return false;
+        }
+        true
+    }
+
+    async fn send_toggle_privacy_mode_msg(&mut self, peer: &mut Stream) {
         if self.handler.is_view_camera() {
             return;
         }
@@ -1803,8 +1885,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 on: true,
                 ..Default::default()
             });
+            drop(lc);
             let mut msg_out = Message::new();
             msg_out.set_misc(misc);
+            #[cfg(all(target_os = "android", feature = "flutter"))]
+            let msg_out = self.track_privacy_toggle(msg_out);
             allow_err!(peer.send(&msg_out).await);
         }
     }
@@ -2653,6 +2738,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         {
                             self.privacy_screen.finish("Permission denied");
                             self.privacy_screen.cancel_fetch();
+                            #[cfg(target_os = "android")]
+                            self.stop_privacy_retries();
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !p.enabled && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
@@ -3068,6 +3155,23 @@ impl<T: InvokeUiSession> Remote<T> {
                 .await;
             }
             Some(back_notification::Union::PrivacyModeState(state)) => {
+                #[cfg(all(target_os = "android", feature = "flutter"))]
+                {
+                    if state.enum_value() == Ok(back_notification::PrivacyModeState::PrvOnFailed)
+                        && notification.privacy_request_id != 0
+                    {
+                        if !self.privacy_retry.matching(notification.privacy_request_id) {
+                            return true;
+                        }
+                        if self.can_retry_privacy_mode()
+                            && self.privacy_retry.retry(&notification.impl_key, notification.privacy_request_id)
+                        {
+                            self.handler.msgbox("custom-nocancel", "Privacy mode", "Retrying privacy mode…", "");
+                            return true;
+                        }
+                    }
+                    self.privacy_retry.cancel();
+                }
                 if !self
                     .handle_back_msg_privacy_mode(
                         state.enum_value_or(back_notification::PrivacyModeState::PrvStateUnknown),

@@ -1022,7 +1022,8 @@ class FfiModel with ChangeNotifier {
     // entry remains the durable state; failures still use their original dialog.
     if (type == 'custom-nocancel' &&
         title == 'Privacy mode' &&
-        (text == 'Enter privacy mode' || text == 'Exit privacy mode')) {
+        (text == 'Enter privacy mode' || text == 'Exit privacy mode' ||
+            text == 'Retrying privacy mode…')) {
       showToast(translate(text));
       return;
     }
