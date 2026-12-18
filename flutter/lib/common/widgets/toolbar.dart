@@ -691,19 +691,28 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   if (isDefaultConn &&
       ffi.ffiModel.keyboard &&
       ffi.ffiModel.permissions['block_input'] != false &&
-      pi.platform == kPeerPlatformWindows) // privacy-mode != true ??
-  {
-    v.add(TTextMenu(
-        child: Obx(() => Text(translate(
-            '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
-        onPressed: () {
-          RxBool blockInput = BlockInputState.find(id);
-          bind.sessionToggleOption(
-              sessionId: sessionId,
-              value: '${blockInput.value ? 'un' : ''}block-input');
-          blockInput.value = !blockInput.value;
-        },
-        actionId: kShortcutActionToggleBlockInput));
+      pi.platform == kPeerPlatformWindows) {
+    if (ffiModel.privacyInputGuarded) {
+      v.add(TTextMenu(
+          child: Semantics(
+              checked: true, child: Text(translate('Block user input'))),
+          trailingIcon: const Icon(Icons.check, size: 18),
+          onPressed: null));
+    } else {
+      v.add(TTextMenu(
+          child: Obx(() => Text(translate(
+              '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
+          onPressed: () {
+            // A menu or shortcut can outlive the privacy transition.
+            if (ffiModel.privacyInputGuarded) return;
+            RxBool blockInput = BlockInputState.find(id);
+            bind.sessionToggleOption(
+                sessionId: sessionId,
+                value: '${blockInput.value ? 'un' : ''}block-input');
+            blockInput.value = !blockInput.value;
+          },
+          actionId: kShortcutActionToggleBlockInput));
+    }
   }
   // switchSides
   if (isDefaultConn &&

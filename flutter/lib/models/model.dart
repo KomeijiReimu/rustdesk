@@ -167,6 +167,12 @@ class FfiModel with ChangeNotifier {
   PeerInfo get pi => _pi;
 
   bool get inputBlocked => _inputBlocked;
+  bool get privacyInputGuarded {
+    final mode = cachedPeerData.updatePrivacyMode['inherited'];
+    return !recovery.obscured &&
+        _pi.platformAdditions['privacy_input_guard'] == true &&
+        mode is String && mode.isNotEmpty;
+  }
 
   bool get touchMode => _touchMode;
 

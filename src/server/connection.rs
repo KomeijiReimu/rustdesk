@@ -2401,6 +2401,9 @@ impl Connection<'_> {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
             }
             let modes = privacy_mode::get_supported_privacy_mode_impl();
+            if self.is_authed_remote_conn() && !modes.is_empty() {
+                platform_additions.insert("privacy_input_guard".into(), json!(true));
+            }
             if self.is_authed_remote_conn()
                 && modes.iter().any(|&(key, _)| {
                     matches!(
