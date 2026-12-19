@@ -14,6 +14,7 @@ enum CmDropGesture { invalid, remote, local }
 
 const _gestureMargin = Duration(milliseconds: 120);
 const _sendBarUnavailable = 'The remote send bar is unavailable.';
+const dropTargetUnavailable = 'This location does not accept file drops.';
 
 String _remoteSendBarTip(bool automatic) => automatic
     ? 'Drag files on the remote desktop. Drop them on the send bar that appears, '
@@ -431,10 +432,21 @@ class SessionDrop {
       return;
     }
     final offer = event['offer'];
-    if (offer is! String || !RegExp(r'^[1-9][0-9]*$').hasMatch(offer)) return;
+    if (offer is! String) return;
     final round = recoveryRound?.call();
     final tag = 'session-drop-${event['id']}-$round-$offer';
     final controller = checkGesture == null;
+    if (event['state'] == 'target_unavailable') {
+      if (!controller) return;
+      // A refusal before the offer starts owns no progress card.
+      if (offer != '0') {
+        if (_progress.value?.tag != tag) return;
+        _progress.value = null;
+      }
+      if (canSend) _notify(dropTargetUnavailable);
+      return;
+    }
+    if (!RegExp(r'^[1-9][0-9]*$').hasMatch(offer)) return;
     if (event['state'] != 'offer') {
       if (!controller) dialogs.dismissByTag(tag);
       if (_folderTag == tag) {
@@ -541,6 +553,7 @@ class SessionDropTarget extends StatefulWidget {
     super.key,
     required this.session,
     this.canvas,
+    this.canvasDropAllowed,
     this.isCanvasPoint,
     this.onCanvasDrop,
     this.dragToken,
@@ -548,6 +561,7 @@ class SessionDropTarget extends StatefulWidget {
 
   final SessionDrop session;
   final Widget? canvas;
+  final bool Function()? canvasDropAllowed;
   final bool Function(Offset)? isCanvasPoint;
   final void Function(Offset global, List<String> paths)? onCanvasDrop;
   final String? dragToken;
@@ -574,7 +588,8 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
   }
 
   void _hover(DropEventDetails event) {
-    final over = _hit(event.globalPosition);
+    final over = _hit(event.globalPosition) &&
+        widget.canvasDropAllowed?.call() != false;
     if (over != _over) setState(() => _over = over);
   }
 
@@ -599,6 +614,8 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
               !paths.every(path.isAbsolute)) return;
           _deliveredToken = token;
           unawaited(session._post('drag', token, paths));
+        } else if (widget.canvasDropAllowed?.call() == false) {
+          if (paths.isNotEmpty) session._notify(dropTargetUnavailable);
         } else if (widget.onCanvasDrop != null) {
           widget.onCanvasDrop!(event.globalPosition, paths);
         } else {

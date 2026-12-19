@@ -2494,6 +2494,10 @@ impl Connection<'_> {
             platform_additions.insert("session_drop".into(), json!(true));
             if self.lr.desktop_drop {
                 platform_additions.insert("desktop_drop".into(), json!(true));
+                #[cfg(target_os = "linux")]
+                if crate::session_drop::supports_placement() {
+                    platform_additions.insert("desktop_drop_target".into(), json!(true));
+                }
             }
             if self.supports_session_drop_show() {
                 platform_additions.insert("session_drop_show".into(), json!(true));

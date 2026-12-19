@@ -10,13 +10,21 @@ mod ipc_tests;
 #[cfg(feature = "flutter")]
 pub(crate) use desktop::{cancel, Action};
 
+pub(crate) const TARGET_UNAVAILABLE: &str = "target_unavailable";
+
+#[cfg(all(feature = "flutter", target_os = "linux"))]
+pub(crate) fn supports_placement() -> bool {
+    // An XWayland root may point to an obscured X11 window, not the visible target.
+    crate::platform::linux::is_x11()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var("XDG_SESSION_TYPE").map_or(true, |s| s == "x11")
+}
+
 #[cfg(all(feature = "flutter", target_os = "linux"))]
 pub(crate) async fn destination(x: i32, y: i32) -> Option<String> {
     use hbb_common::{log, tokio::task};
 
-    // An XWayland root does not tell us whether a native Wayland window
-    // obscures the target. Never send to an invisible X11 window behind it.
-    if !crate::platform::linux::is_x11() {
+    if !supports_placement() {
         return None;
     }
     match task::spawn_blocking(move || linux_target::resolve(x, y)).await {
@@ -122,6 +130,17 @@ impl Transfer {
         self.stop("cancelled", Some(Union::Cancel(true)))
     }
 
+    #[cfg(all(feature = "flutter", any(target_os = "linux", test)))]
+    pub(crate) fn reject_target(&mut self, id: u64) -> Output {
+        if id != self.offer || !matches!(self.step, Some(Step::Offered(_))) {
+            return Output::default();
+        }
+        self.stop(
+            TARGET_UNAVAILABLE,
+            Some(Union::End(TARGET_UNAVAILABLE.into())),
+        )
+    }
+
     pub(crate) fn local(&mut self, action: &str, offer: u64, paths: Vec<String>) -> Output {
         if self.offer != offer {
             return Output::default();
@@ -189,6 +208,9 @@ impl Transfer {
         }
         match (self.step.take(), incoming.union) {
             (_, Some(Union::Cancel(true))) => return self.stop("cancelled", None),
+            (Some(Step::Sending(_)), Some(Union::End(end))) if end == TARGET_UNAVAILABLE => {
+                return self.stop(TARGET_UNAVAILABLE, None);
+            }
             (Some(Step::Sending(mut sender)), Some(Union::Read(read))) => {
                 if let Ok(chunk) = sender.read(read) {
                     self.transferred += chunk.data.len() as u128;
@@ -338,6 +360,30 @@ mod tests {
         assert_eq!(fs::read(saved.join("source/photo")).unwrap(), bytes);
         assert!(fs::read(saved.join("source/zero")).unwrap().is_empty());
         assert_eq!(value(&a.peer(response.frame.unwrap()), "state"), "done");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "flutter")]
+    #[tokio::test]
+    async fn unsupported_location_ends_the_drop_without_a_read_or_user_cancellation() {
+        let dir = fixture();
+        let file = dir.join("source/data");
+        fs::write(&file, b"test").unwrap();
+        let mut route = route::Route::default();
+        let (mut sender, mut receiver) = (Transfer::default(), Transfer::default());
+        let send = Action::Place(10, 20, vec![file.to_str().unwrap().into()]);
+        let begin = sender.process(send).await.unwrap().frame.unwrap();
+        let id = begin.offer_id;
+        assert_eq!(route.accept(&begin, true, true), Ok(true));
+        assert!(receiver.peer(begin).frame.is_none());
+        assert!(receiver.reject_target(id ^ 1).frame.is_none());
+        let failure = receiver.reject_target(id).frame.unwrap();
+        assert!(route.accept(&failure, true, true).is_err());
+        assert_eq!(route.accept(&failure, false, true), Ok(true));
+        let result = sender.peer(failure);
+        assert_eq!(value(&result, "state"), "target_unavailable");
+        assert!(result.frame.is_none());
+        assert!(route.active().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

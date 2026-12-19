@@ -153,18 +153,23 @@ void main() {
     model.pi.displays.add(Display());
     model.pi.isSet.value = true;
     model.pi.platformAdditions['session_drop'] = true;
+    final files = [path.absolute('local file.txt')];
     final session = SessionDrop(
       peer: 'canvas',
       dialogs: OverlayDialogManager(),
       enabled: () => model.acceptsSessionDrop,
+      chooseFiles: () async => FilePickerResult(
+          [PlatformFile(name: 'local file.txt', path: files.single, size: 1)]),
       onAction: (action, _, paths) async => sent.add([action, paths]),
     );
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetDevicePixelRatio);
     Future<void> render(bool forward) => tester.pumpWidget(MaterialApp(
+          builder: BotToastInit(),
           home: Scaffold(body: Stack(fit: StackFit.expand, children: [
             SessionDropTarget(
               session: session,
+              canvasDropAllowed: () => model.acceptsSessionCanvasDrop,
               onCanvasDrop: forward ? (p, paths) => sent.add([p, paths]) : null,
               isCanvasPoint: (p) =>
                   remote.inputModel.windowsFileDropPoint(p) != null,
@@ -184,14 +189,31 @@ void main() {
           ])),
         ));
     const point = Offset(120, 120);
-    final files = [path.absolute('local file.txt')];
     await render(true);
     await _drop(tester, point, files);
     model.waitForFirstImage.value = false;
     await _drop(tester, const Offset(10, 10), files);
     await _drop(tester, tester.getCenter(find.byType(Center).last), files);
     expect(sent, isEmpty);
+    model.pi.platformAdditions['desktop_drop'] = true;
+    await _drop(tester, point, files);
+    await tester.pumpAndSettle();
+    expect(sent, isEmpty);
+    expect(find.textContaining('This location does not accept file drops.'),
+        findsOneWidget);
+    session.pickFiles();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(sent.single, ['send', files]);
+    sent.clear();
+    model.pi.platformAdditions['desktop_drop_target'] = true;
     await _drop(tester, point, files, onHover: () => expect(sent, isEmpty));
+    model.pi.platformAdditions.remove('desktop_drop_target');
+    model.pi.platform = 'Windows';
+    model.pi.platformAdditions['windows_file_drop_v1'] = true;
+    expect(model.acceptsSessionCanvasDrop, isTrue);
+    model.pi.platform = 'Linux';
+    model.pi.platformAdditions.remove('desktop_drop');
     await render(false);
     await _drop(tester, point, files);
     expect(sent, [
@@ -487,6 +509,7 @@ void main() {
     session.update({..._offer, 'offer': '4', 'state': 'cancelled'});
     choice.complete(folder);
     await tester.pumpAndSettle();
+    expect(find.textContaining('File transfer cancelled'), findsOneWidget);
     choice = Completer<String?>();
     session.update({..._offer, 'offer': '5'});
     round++;
@@ -543,6 +566,51 @@ void main() {
     session.dispose();
     await tester.pump();
     expect(progress, findsNothing);
+  });
+
+  testWidgets('a refused target clears only its own transfer, even off tab',
+      (tester) async {
+    var active = true;
+    final session = SessionDrop(
+      peer: 'A',
+      dialogs: OverlayDialogManager(),
+      enabled: () => active,
+      onAction: (_, __, ___) async => fail('Unexpected session action'),
+    );
+    await tester.pumpWidget(MaterialApp(
+      builder: BotToastInit(),
+      home: Scaffold(body: session.buildProgress()),
+    ));
+    final progress = find.byType(LinearProgressIndicator);
+    final message = find.textContaining(dropTargetUnavailable);
+    final sending = {..._offer, 'state': 'sending', 'transferred': '0'};
+    final refused = {..._offer, 'state': 'target_unavailable'};
+    session.update(sending);
+    session.update({...refused, 'offer': '1'});
+    session.update({...refused, 'id': '8'});
+    await tester.pumpAndSettle();
+    expect(progress, findsOneWidget);
+    expect(message, findsNothing);
+    session.update({...refused, 'offer': '0'});
+    await tester.pumpAndSettle();
+    expect(progress, findsOneWidget);
+    expect(message, findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    active = false;
+    session.update(refused);
+    await tester.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(message, findsNothing);
+    active = true;
+    session.update(sending);
+    session.update(refused);
+    await tester.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(message, findsOneWidget);
+    expect(find.textContaining('File transfer cancelled'), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    session.dispose();
   });
 
   testWidgets('OLE hover and early end stay separate from transfer progress',
@@ -872,11 +940,13 @@ void main() {
     messenger.setMockMethodCallHandler(channel, (_) async => null);
     final sent = <List>[];
     var selected = 0;
+    var targetAvailable = false;
     final tabs = List.generate(
         2,
         (i) => WindowsFileDrop(
               enabled: () => false,
               sessionDropEnabled: () => selected == i,
+              canvasDropAllowed: () => targetAvailable,
               sendSessionDrop: (x, y, paths) => sent.add([i, x, y, paths]),
               mapPoint: (p) => Point(p.dx + 100, p.dy + 200),
               send: (_, __, ___, ____, _____) =>
@@ -892,8 +962,10 @@ void main() {
     Future<void> showTab(int index) {
       selected = index;
       return tester.pumpWidget(MaterialApp(
-        home: Listener(
-            key: tabs[index].canvasKey, behavior: HitTestBehavior.opaque),
+        home: Scaffold(body: Stack(fit: StackFit.expand, children: [
+          Listener(key: tabs[index].canvasKey, behavior: HitTestBehavior.opaque),
+          tabs[index].buildAdvisory(dropTargetUnavailable),
+        ])),
       ));
     }
 
@@ -912,6 +984,15 @@ void main() {
     }
 
     await showTab(0);
+    expect(await event('enter', 10, 10), isFalse);
+    await tester.pump();
+    expect(find.text(dropTargetUnavailable), findsOneWidget);
+    expect(await event('probe', 10, 11), isFalse);
+    await event('commit', 10, 11);
+    await tester.pump();
+    expect(find.text(dropTargetUnavailable), findsNothing);
+    expect(sent, isEmpty);
+    targetAvailable = true;
     expect(await event('enter', 1, 1), isTrue);
     await showTab(1);
     expect(await event('probe', 1, 2), isFalse);

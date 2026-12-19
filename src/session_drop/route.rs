@@ -120,6 +120,15 @@ impl Route {
             Some(Union::End(end)) if !sender && end.is_empty() && self.files.is_empty() => {
                 self.finish();
             }
+            Some(Union::End(end))
+                if !peer
+                    && !self.reverse
+                    && end == super::TARGET_UNAVAILABLE
+                    && self.request_id == 1
+                    && self.pending == 0 =>
+            {
+                self.finish();
+            }
             _ => return Err("Unexpected drop frame"),
         }
         Ok(true)

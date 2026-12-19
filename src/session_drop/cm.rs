@@ -236,11 +236,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 let current = CLIENTS.read().unwrap().get(&self.conn_id).is_some_and(|client| {
                     self.our_client(client) && client.session_drop && client.file && client.keyboard
                 });
-                let selection = match folder {
-                    Some(path) if current && ipc::verified_drop_server(&self.stream) => Action::Save(offer, path),
-                    _ => Action::Cancel(offer),
+                output = if !current || !ipc::verified_drop_server(&self.stream) {
+                    self.drop_transfer.cancel()
+                } else if let Some(path) = folder {
+                    self.drop_transfer.process(Action::Save(offer, path)).await?
+                } else {
+                    self.drop_transfer.reject_target(offer)
                 };
-                output = self.drop_transfer.process(selection).await?;
             }
         }
         if let Some(frame) = output.frame.take() { self.stream.send_session_drop(frame).await?; }

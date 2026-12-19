@@ -18,6 +18,7 @@ class WindowsFileDrop {
   final void Function(int, String, int, int, List<String>) send;
   final void Function(String) showError;
   final bool Function()? sessionDropEnabled;
+  final bool Function()? canvasDropAllowed;
   final void Function(int x, int y, List<String> paths)? sendSessionDrop;
 
   int _gesture = 0, _pointId = 0, _offer = 0;
@@ -32,6 +33,7 @@ class WindowsFileDrop {
       required this.send,
       required this.showError,
       this.sessionDropEnabled,
+      this.canvasDropAllowed,
       this.sendSessionDrop})
       : assert(sessionDropEnabled == null || sendSessionDrop != null);
 
@@ -149,7 +151,12 @@ class WindowsFileDrop {
       owner._end();
       return false;
     }
-    final point = owner._hit(a[2], a[3]);
+    var point = owner._hit(a[2], a[3]);
+    if (owner._sessionOnly) {
+      owner._remoteRejected.value =
+          point != null && owner.canvasDropAllowed?.call() == false;
+      if (owner._remoteRejected.value) point = null;
+    }
     if (call.method == 'commit') {
       if (owner._sessionOnly) {
         if (point != null && pointId > 0 && owner._pointId == pointId) {

@@ -191,6 +191,12 @@ class FfiModel with ChangeNotifier {
       keyboard &&
       permissions['file'] != false &&
       !viewOnly;
+  // A modern peer's reverse send bar does not imply it can accept a drop.
+  bool get acceptsSessionCanvasDrop =>
+      acceptsSessionDrop &&
+      (pi.platformAdditions['desktop_drop'] != true ||
+          (isPeerLinux && pi.platformAdditions['desktop_drop_target'] == true) ||
+          acceptsWindowsFileDrop);
   bool get acceptsWindowsFileDrop =>
       pi.isSet.isTrue &&
       waitForFirstImage.isFalse &&

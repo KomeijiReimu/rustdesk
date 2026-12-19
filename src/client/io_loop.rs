@@ -143,7 +143,7 @@ struct ParsedPeerInfo {
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     session_drop_show: bool,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
-    desktop_drop: bool,
+    desktop_drop_target: bool,
     platform: String,
     is_installed: bool,
     idd_impl: String,
@@ -3182,7 +3182,7 @@ impl<T: InvokeUiSession> Remote<T> {
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         {
             self.file_drag.advertised = false;
-            self.peer_info.desktop_drop = false;
+            self.peer_info.desktop_drop_target = false;
         }
 
         // Check features field for terminal support
@@ -3198,8 +3198,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.peer_info.session_drop = platform_additions.get("session_drop").and_then(|v| v.as_bool()) == Some(true);
                 self.peer_info.session_drop_show = self.peer_info.session_drop
                     && platform_additions.get("session_drop_show").and_then(|v| v.as_bool()) == Some(true);
-                self.peer_info.desktop_drop = self.peer_info.session_drop
-                    && platform_additions.get("desktop_drop").and_then(|v| v.as_bool()) == Some(true);
+                self.peer_info.desktop_drop_target = self.peer_info.session_drop
+                    && platform_additions.get("desktop_drop").and_then(|v| v.as_bool()) == Some(true)
+                    && platform_additions.get("desktop_drop_target").and_then(|v| v.as_bool()) == Some(true);
             }
             self.peer_info.is_installed = platform_additions
                 .get("is_installed")

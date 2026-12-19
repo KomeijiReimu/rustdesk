@@ -75,8 +75,11 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             return true;
         }
-        if matches!(action, Action::Place(..)) && (ui.is_none() || !self.peer_info.desktop_drop || self.peer_info.platform != "Linux") {
-            self.session_drop_unavailable();
+        if matches!(action, Action::Place(..)) && (ui.is_none() || !self.peer_info.desktop_drop_target || self.peer_info.platform != "Linux") {
+            self.notify_session_drop(Some(vec![
+                ("state", crate::session_drop::TARGET_UNAVAILABLE.into()),
+                ("offer", "0".into()),
+            ]));
             return true;
         }
         if let Action::Incoming(frame) = &action {

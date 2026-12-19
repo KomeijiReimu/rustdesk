@@ -929,5 +929,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("TCP RTT", "TCP 往返延迟"),
         ("Local ↔ relay RTT", "主控端 ↔ 中继往返延迟"),
         ("Host ↔ relay RTT", "被控端 ↔ 中继往返延迟"),
+        ("This location does not accept file drops.", "无法将文件拖放到此位置。"),
     ].iter().cloned().collect();
 }

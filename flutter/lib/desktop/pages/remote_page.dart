@@ -161,6 +161,7 @@ class _RemotePageState extends State<RemotePage>
       return;
     }
     final model = _ffi.ffiModel;
+    if (!model.acceptsSessionCanvasDrop) return;
     if (model.isPeerWindows && model.acceptsWindowsFileDrop) {
       // GTK delivers paths on release, not at hover like OLE.
       final offer = DateTime.now().microsecondsSinceEpoch;
@@ -230,6 +231,7 @@ class _RemotePageState extends State<RemotePage>
             model.isPeerLinux &&
             _sessionDrop.canSend &&
             _blockableOverlayState.middleBlocked.isFalse,
+        canvasDropAllowed: () => model.acceptsSessionCanvasDrop,
         sendSessionDrop: _dropOnDesktop,
         mapPoint: _ffi.inputModel.windowsFileDropPoint,
         send: (id, action, x, y, paths) => bind.sessionWindowsFileDrag(
@@ -1121,6 +1123,8 @@ class _RemotePageState extends State<RemotePage>
                             return SessionDropTarget(
                               session: _sessionDrop,
                               canvas: region,
+                              canvasDropAllowed: () =>
+                                  _ffi.ffiModel.acceptsSessionCanvasDrop,
                               onCanvasDrop: (position, paths) {
                                 final point = _ffi.inputModel
                                     .windowsFileDropPoint(position);
@@ -1169,8 +1173,9 @@ class _RemotePageState extends State<RemotePage>
     );
     final drop = _fileDrop;
     if (drop != null) {
-      paints.add(drop.buildAdvisory(
-          '${translate('Transfer file')}: ${translate('Not available')}'));
+      paints.add(drop.buildAdvisory(_ffi.ffiModel.isPeerLinux
+          ? translate(dropTargetUnavailable)
+          : '${translate('Transfer file')}: ${translate('Not available')}'));
     }
     return Stack(
       children: paints,

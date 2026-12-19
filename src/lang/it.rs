@@ -929,5 +929,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("TCP RTT", ""),
         ("Local ↔ relay RTT", ""),
         ("Host ↔ relay RTT", ""),
+        ("This location does not accept file drops.", ""),
    ].iter().cloned().collect();
 }
