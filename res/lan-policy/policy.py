@@ -1,4 +1,4 @@
-"""LAN authorization for stock OSS hbbs 1.1.16 and the fixed WAN pilot."""
+"""LAN authorization for stock OSS hbbs 1.1.16 and the pilot and AUTO builds."""
 
 import base64
 from ctypes import CDLL, c_void_p
@@ -29,6 +29,7 @@ PER_IP_PENDING = 8
 MAX_SOURCES = 8192
 WINDOW = 60
 BAN_SECONDS = 600
+STOCK, PILOT, AUTO = range(3)
 SERVICE_ENV = frozenset(b'''
     PATH HOME USER LOGNAME SHELL LANG LANGUAGE TZ TERM TMPDIR
     LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES LC_PAPER
@@ -40,16 +41,18 @@ SERVICE_ENV = frozenset(b'''
 '''.split())
 
 
-def check_environment(env, pilot):
+def check_environment(env, profile):
     if not env.endswith(b'\0'):
         raise ValueError('incomplete hbbs environment')
-    if not pilot:
+    if profile == STOCK:
         if any(item.partition(b'=')[0].upper().replace(b'-', b'_') in (
                 b'MASK', b'PORT', b'KEY', b'CONFIG', b'BIND',
                 b'SECURE_SIGNAL', b'SIGNAL_BUILDS', b'SIGNAL_DEVICES')
                 for item in env.split(b'\0')):
             raise ValueError('unexpected hbbs environment')
         return
+    if profile not in (PILOT, AUTO):
+        raise ValueError('unsupported hbbs profile')
     signal = {}
     for item in env[:-1].split(b'\0'):
         name, sep, value = item.partition(b'=')
@@ -61,6 +64,8 @@ def check_environment(env, pilot):
             raise ValueError('unexpected hbbs environment')
         signal[name] = value
     if not signal:
+        return
+    if profile == AUTO and signal == {b'SECURE_SIGNAL': b'AUTO'}:
         return
     if signal.get(b'SECURE_SIGNAL') != b'Y' or signal.get(b'SIGNAL_BUILDS') != b'1.5.5-8':
         raise ValueError('unsupported pilot flags')
@@ -115,7 +120,7 @@ def check_startup(started, public):
         meta = path.lstat()
         if meta.st_uid != 0 or not kind(meta.st_mode) or meta.st_mode & 0o022:
             raise ValueError('unsafe startup evidence')
-    expected = (
+    stock = (
         rb'common\.rs:(?:121\] Private key comes from id_ed25519|'
         rb'147\] Private/public key written to id_ed25519/id_ed25519\.pub)',
         rb'rendezvous_server\.rs:1243\] Key: ' + re.escape(public),
@@ -147,6 +152,14 @@ def check_startup(started, public):
         rb'rendezvous_server\.rs:1824\] SECURE_TCP=Y',
         rb'rendezvous_server\.rs:288\] Start',
     )
+    auto = (
+        pilot[0],
+        rb'rendezvous_server\.rs:1728\] Key: ' + re.escape(public),
+        *pilot[2:-2],
+        rb'rendezvous_server\.rs:1834\] SECURE_TCP=Y',
+        pilot[-1],
+    )
+    profiles = {STOCK: stock, PILOT: pilot, AUTO: auto}
     previous = started
     index = 0
     with LOG.open('rb') as log:
@@ -157,15 +170,17 @@ def check_startup(started, public):
             logged = datetime.strptime(record[1].decode('ascii'), '%Y-%m-%d %H:%M:%S.%f %z')
             if not index and logged < started:
                 continue
-            if not index and re.fullmatch(rb'INFO \[src/' + pilot[0], record[2]):
-                expected = pilot
-            if (logged < previous or (logged - started).total_seconds() >= 2
-                    or not re.fullmatch(rb'INFO \[src/' + expected[index], record[2])):
+            if logged < previous or (logged - started).total_seconds() >= 2:
+                break
+            profiles = {name: lines for name, lines in profiles.items()
+                        if re.fullmatch(rb'INFO \[src/' + lines[index], record[2])}
+            if not profiles:
                 break
             previous = logged
             index += 1
-            if index == len(expected):
-                return expected is pilot
+            for name, lines in profiles.items():
+                if index == len(lines):
+                    return name
     raise ValueError('unverified hbbs startup')
 
 
@@ -182,8 +197,8 @@ def issue():
             raise ValueError('unsafe identity')
     encoded = public.read_bytes().strip()
     pub = base64.b64decode(encoded, validate=True)
-    pilot = check_startup(started, encoded)
-    check_environment(env, pilot)
+    profile = check_startup(started, encoded)
+    check_environment(env, profile)
     raw = base64.b64decode(private.read_bytes().strip(), validate=True)
     root = Ed25519PrivateKey.from_private_bytes(raw[:32])
     if (len(raw) != 64 or raw[32:] != pub
