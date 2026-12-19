@@ -20,6 +20,8 @@ class _Canvas extends Fake implements CanvasModel {
 class _Peer extends FfiModel {
   _Peer(super.parent);
   @override
+  bool secure = true;
+  @override
   bool viewOnly = false;
   @override
   Rect get rect => displaysRect()!;
@@ -118,6 +120,9 @@ void main() {
     model.permissions['file'] = false;
     expect(await event('enter', 2, 2, 10), isFalse);
     model.permissions.clear();
+    model.secure = false;
+    expect(await event('enter', 3, 3, 10), isFalse);
+    model.secure = true;
     expect(await event('enter', 3, 3, 10), isTrue);
     expect(await event('over', 3, 4, 40), isFalse); // Covered by toolbar.
     expect(await event('over', 3, 5, 80), isTrue);
