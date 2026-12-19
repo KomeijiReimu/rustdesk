@@ -635,8 +635,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let sp = vs.sp;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
     #[cfg(all(target_os = "linux", feature = "flutter"))]
-    let public_x11 =
-        vs.source.is_monitor() && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID && is_x11();
+    let public_desktop = vs.source.is_monitor() && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        && (is_x11() || crate::privacy_mode::linux::guest_desktop());
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     let private_owner =
         (vs.source.is_monitor() && c.privacy_mode_id > 0).then_some(c.privacy_mode_id);
@@ -830,7 +830,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let captured = {
             #[cfg(all(target_os = "linux", feature = "flutter"))]
-            let _root = if public_x11 {
+            let _root = if public_desktop {
                 let Some(permit) = crate::privacy_mode::linux::try_root_capture() else {
                     std::thread::sleep(spf);
                     continue;

@@ -10,7 +10,7 @@ use std::time::Duration;
 use tracing::{debug, error, trace, warn};
 
 use dbus::{
-    arg::{OwnedFd, PropMap, RefArg, Variant},
+    arg::{cast, prop_cast, ArgType, OwnedFd, PropMap, RefArg, Variant},
     blocking::{Proxy, SyncConnection},
     message::{MatchRule, MessageType},
     Message,
@@ -105,7 +105,36 @@ pub struct RdpSessionInfo {
     pub session: dbus::Path<'static>,
     pub is_support_restore_token: bool,
     pub resolution: Arc<Mutex<Option<(usize, usize)>>>,
+    grant: RemoteDesktopGrant,
+    input_ready: bool,
 }
+
+#[derive(Default)]
+struct RemoteDesktopGrant {
+    sender: Option<String>,
+    devices: u32,
+    single_monitor: bool,
+}
+
+impl RdpSessionInfo {
+    pub fn set_input_ready(&mut self, ready: bool) {
+        self.input_ready = ready;
+    }
+
+    pub fn privacy_grant(&self) -> Option<&str> {
+        const KEYBOARD_AND_POINTER: u32 = 1 | 2;
+        if self.input_ready
+            && self.grant.single_monitor
+            && self.streams.len() == 1
+            && self.grant.devices & KEYBOARD_AND_POINTER == KEYBOARD_AND_POINTER
+        {
+            self.grant.sender.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PwStreamInfo {
     pub path: u64,
@@ -846,6 +875,7 @@ fn dbus_stage_err(stage: &str, err: &dbus::Error) -> String {
 
 #[derive(Clone)]
 struct PortalTrace {
+    grant: Option<Arc<Mutex<RemoteDesktopGrant>>>,
     failed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     // The stage whose `Response` we are still waiting for, so the polling loop can tell a
@@ -854,8 +884,9 @@ struct PortalTrace {
 }
 
 impl PortalTrace {
-    fn new() -> Self {
+    fn new(grant: Option<Arc<Mutex<RemoteDesktopGrant>>>) -> Self {
         Self {
+            grant,
             failed: Arc::new(AtomicBool::new(false)),
             reason: Arc::new(Mutex::new(None)),
             waiting_for: Arc::new(AtomicU8::new(PortalStage::CreateSession as u8)),
@@ -969,6 +1000,30 @@ pub fn get_portal(conn: &SyncConnection) -> Proxy<&SyncConnection> {
     )
 }
 
+// Check the original array: streams_from_response drops malformed entries and casts sizes to usize.
+fn single_monitor_size(results: &PropMap) -> Option<(i32, i32)> {
+    let streams = &results.get("streams")?.0;
+    if streams.arg_type() != ArgType::Array || streams.as_static_inner(1).is_some() {
+        return None;
+    }
+    let stream = streams.as_static_inner(0)?;
+    if &*streams.signature() != "a(ua{sv})" {
+        return None;
+    }
+    let props = cast::<PropMap>(stream.as_static_inner(1)?)?;
+    if prop_cast::<u32>(props, "source_type") != Some(&1) {
+        return None;
+    }
+    let size = &props.get("size")?.0;
+    if size.arg_type() != ArgType::Struct || size.as_static_inner(2).is_some() {
+        return None;
+    }
+    Some((
+        *cast::<i32>(size.as_static_inner(0)?)?,
+        *cast::<i32>(size.as_static_inner(1)?)?,
+    ))
+}
+
 fn streams_from_response(response: OrgFreedesktopPortalRequestResponse) -> Vec<PwStreamInfo> {
     (move || {
         Some(
@@ -1073,6 +1128,19 @@ pub fn request_remote_desktop(
     dbus::Path<'static>,
     bool,
 )> {
+    request_remote_desktop_inner(capture_cursor, None)
+}
+
+fn request_remote_desktop_inner(
+    capture_cursor: bool,
+    grant: Option<Arc<Mutex<RemoteDesktopGrant>>>,
+) -> ResultType<(
+    SyncConnection,
+    OwnedFd,
+    Vec<PwStreamInfo>,
+    dbus::Path<'static>,
+    bool,
+)> {
     unsafe {
         if !INIT {
             gstreamer::init()?;
@@ -1087,7 +1155,7 @@ pub fn request_remote_desktop(
     let fd_res = fd.clone();
     let streams: Arc<Mutex<Vec<PwStreamInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let streams_res = streams.clone();
-    let trace = PortalTrace::new();
+    let trace = PortalTrace::new(grant);
     let trace_res = trace.clone();
     let session: Arc<Mutex<Option<dbus::Path>>> = Arc::new(Mutex::new(None));
     let session_res = session.clone();
@@ -1361,6 +1429,7 @@ fn on_select_sources_response(
             Variant(Box::new(start_handle_token.to_string())),
         );
         trace.waiting(PortalStage::Start);
+        let screencast = is_server_running();
         handle_response(
             c,
             get_request_path(c, start_handle_token)?,
@@ -1370,11 +1439,12 @@ fn on_select_sources_response(
                 session.clone(),
                 trace.clone(),
                 is_support_restore_token,
+                screencast,
             ),
             trace.clone(),
             PortalStage::Start,
         )?;
-        if is_server_running() {
+        if screencast {
             let _ = screencast_portal::start(&portal, session.clone(), "", args)
                 .map_err(|e| DBusError(dbus_stage_err("start", &e)))?;
         } else {
@@ -1392,15 +1462,16 @@ fn on_start_response(
     session: dbus::Path<'static>,
     trace: PortalTrace,
     is_support_restore_token: bool,
+    screencast: bool,
 ) -> impl Fn(
     OrgFreedesktopPortalRequestResponse,
     &SyncConnection,
     &dbus::Message,
 ) -> Result<(), Box<dyn Error>> {
-    move |r: OrgFreedesktopPortalRequestResponse, c, _| {
+    move |r: OrgFreedesktopPortalRequestResponse, c, message| {
         let portal = get_portal(c);
         // See `is_server_running()` to understand the following code.
-        if is_server_running() {
+        if screencast {
             if is_support_restore_token {
                 if let Some(restore_token) = r.results.get(RESTORE_TOKEN) {
                     if let Some(restore_token) = restore_token.as_str() {
@@ -1411,6 +1482,20 @@ fn on_start_response(
                     }
                 }
             }
+        } else if let Some(grant) = &trace.grant {
+            *grant.lock().unwrap() = RemoteDesktopGrant {
+                sender: message
+                    .sender()
+                    .filter(|name| {
+                        name.starts_with(':') && message.member().as_deref() == Some("Response")
+                    })
+                    .map(|name| name.to_string()),
+                devices: prop_cast::<u32>(&r.results, "devices")
+                    .copied()
+                    .unwrap_or_default(),
+                single_monitor: single_monitor_size(&r.results)
+                    .is_some_and(|(w, h)| w > 0 && h > 0),
+            };
         }
 
         streams
@@ -1438,7 +1523,9 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
     };
 
     if rdp_connection.is_none() {
-        let (conn, fd, streams, session, is_support_restore_token) = request_remote_desktop(false)?;
+        let grant = Arc::new(Mutex::new(RemoteDesktopGrant::default()));
+        let (conn, fd, streams, session, is_support_restore_token) =
+            request_remote_desktop_inner(false, Some(grant.clone()))?;
         let conn = Arc::new(conn);
 
         let rdp_info = RdpSessionInfo {
@@ -1448,6 +1535,8 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
             session,
             is_support_restore_token,
             resolution: Arc::new(Mutex::new(None)),
+            grant: std::mem::take(&mut *grant.lock().unwrap()),
+            input_ready: false,
         };
         *rdp_connection = Some(rdp_info);
     }
@@ -1459,18 +1548,28 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
         }
     };
 
-    Ok(rdp_info
+    // The resolution probe can take hundreds of milliseconds. Keep the portal
+    // available to input and privacy checks while the stream starts.
+    let conn = rdp_info.conn.clone();
+    let resolution = rdp_info.resolution.clone();
+    let sources: Vec<_> = rdp_info
         .streams
         .iter()
-        .map(|s| {
-            PipeWireCapturable::new(
-                rdp_info.conn.clone(),
-                rdp_info.fd.clone(),
-                rdp_info.resolution.clone(),
-                s,
-            )
-        })
-        .collect())
+        .map(|s| (rdp_info.fd.clone(), *s))
+        .collect();
+    drop(rdp_connection);
+    let capturables = sources
+        .into_iter()
+        .map(|(fd, s)| PipeWireCapturable::new(conn.clone(), fd, resolution.clone(), &s))
+        .collect();
+    if !RDP_SESSION_INFO
+        .lock()?
+        .as_ref()
+        .is_some_and(|info| Arc::ptr_eq(&info.conn, &conn))
+    {
+        return Err(Box::new(DBusError("Portal session changed".into())));
+    }
+    Ok(capturables)
 }
 
 // If `is_server_running()` is true, then `screencast_portal::start` is called.

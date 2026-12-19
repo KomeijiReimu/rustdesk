@@ -1,9 +1,11 @@
+mod guest;
 mod image;
 mod input;
 mod screen;
 
 use super::{PrivacyMode, PrivacyModeState, PRIVACY_MODE, PRIVACY_MODE_IMPL_LINUX};
 use crate::{ipc::Data, server::AUTHED_CONNS};
+pub(crate) use guest::configured as guest_desktop;
 use hbb_common::{
     anyhow::{anyhow, ensure},
     log, tokio, ResultType,
@@ -13,7 +15,7 @@ use std::{
     io,
     sync::{Arc, Mutex, Weak},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) struct PrivacyModeImpl;
@@ -50,12 +52,16 @@ struct Lease {
 struct Display {
     screen: Mutex<screen::Screen>,
     input: Mutex<input::Input>,
+    guest: Option<guest::Guest>,
     size: (usize, usize),
     // Last to drop, even if setup finishes after its caller timed out.
     _root: tokio::sync::SemaphorePermit<'static>,
 }
 
 pub(super) fn supported() -> bool {
+    if guest_desktop() {
+        return guest::supported();
+    }
     scrap::is_x11()
         && crate::platform::is_x11()
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -89,10 +95,17 @@ impl Display {
         cancelled: &tokio::sync::oneshot::Sender<ResultType<Self>>,
         root: tokio::sync::SemaphorePermit<'static>,
     ) -> ResultType<Self> {
-        ensure!(supported(), "Privacy mode requires a local X11 desktop");
+        ensure!(supported(), "Unsupported privacy desktop");
+        let guest = guest_desktop().then(guest::Guest::open).transpose()?;
         let local = local_picture();
         ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
-        let mut screen = screen::Screen::open()?;
+        let (mut screen, parent) = match &guest {
+            Some(guest) => {
+                let (screen, pid) = screen::Screen::shield(guest)?;
+                (screen, Some((guest.parent.as_str(), pid)))
+            }
+            None => (screen::Screen::open()?, None),
+        };
         let size = screen.size();
         if let Some((fit, jpeg)) = local {
             match image::render(fit, &jpeg, size) {
@@ -101,24 +114,57 @@ impl Display {
             }
         }
         ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
-        let mut input = input::Input::open()?;
+        let mut input = match &guest {
+            Some(guest) => {
+                let input = input::Input::open_on(parent)?;
+                screen.check_guest(guest)?;
+                guest.check_portal()?;
+                input
+            }
+            None => input::Input::open()?,
+        };
         screen.check()?;
         ensure!(!input.check()?, "Privacy mode cancelled locally");
         Ok(Self {
             screen: Mutex::new(screen),
             input: Mutex::new(input),
+            guest,
             size,
             _root: root,
         })
     }
 
-    fn check(&self) -> ResultType<bool> {
+    fn check(&self, last_portal_check: &mut Instant) -> ResultType<bool> {
         if self.input.lock().unwrap().check()? {
             return Ok(true);
         }
-        self.screen.lock().unwrap().check()?;
+        let mut screen = self.screen.lock().unwrap();
+        screen.check()?;
+        if let Some(guest) = &self.guest {
+            screen.check_guest(guest)?;
+            drop(screen);
+            if last_portal_check.elapsed() >= Duration::from_millis(500) {
+                guest.check_portal()?;
+                *last_portal_check = Instant::now();
+            }
+        }
         Ok(false)
     }
+}
+
+fn check_guest_controller(owner: i32) -> ResultType<()> {
+    ensure!(
+        guest::supported()
+            && AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.conn_type == crate::server::AuthConnType::Remote)
+                .map(|c| c.conn_id)
+                .eq([owner]),
+        "A dedicated guest needs one controller"
+    );
+    Ok(())
 }
 
 // Setup can wait on the desktop. Only the still-live async caller may publish
@@ -127,6 +173,9 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
     ensure!(owner > 0, "Missing privacy owner");
     if super::check_on_conn_id(owner).transpose()?.unwrap_or(false) {
         return Ok(true);
+    }
+    if guest_desktop() {
+        check_guest_controller(owner)?;
     }
     let root = tokio::time::timeout(
         Duration::from_millis(500),
@@ -148,6 +197,11 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
     if mode.check_on_conn_id(owner)? {
         return Ok(true);
     }
+    if display.guest.is_some() {
+        // No portal stream may be inherited from a second controller. Admission
+        // uses the same privacy lock, including for subscriptions in progress.
+        check_guest_controller(owner)?;
+    }
     let weak = Arc::downgrade(&display);
     *ACTIVE.lock().unwrap() = Some(Lease { owner, display });
     if let Err(error) = thread::Builder::new()
@@ -161,12 +215,13 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
 }
 
 fn watch(weak: Weak<Display>) {
+    let mut last_portal_check = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(40));
         let Some(display) = weak.upgrade() else {
             return;
         };
-        let state = match display.check() {
+        let state = match display.check(&mut last_portal_check) {
             Ok(false) => continue,
             Ok(true) => PrivacyModeState::OffByPeer,
             Err(error) => {
@@ -294,6 +349,10 @@ struct Capture {
 
 pub(crate) fn capturer(owner: i32, display: &scrap::Display) -> ResultType<Box<dyn TraitCapturer>> {
     let (guard, (w, h)) = session(owner)?;
+    ensure!(
+        guard.upgrade().is_some_and(|d| d.guest.is_none()),
+        "Guest capture requires PipeWire"
+    );
     let (x, y) = display.origin();
     let (width, height) = (display.width(), display.height());
     ensure!(

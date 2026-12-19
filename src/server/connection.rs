@@ -2304,6 +2304,11 @@ impl Connection<'_> {
         if self.lr.union.is_none() && privacy_mode::is_in_privacy_mode()
             && privacy_mode::get_privacy_mode_conn_id() != Some(self.inner.id)
         {
+            #[cfg(all(target_os = "linux", feature = "flutter"))]
+            if privacy_mode::linux::guest_desktop() {
+                self.send_login_error_before_close("Someone turns on privacy mode, exit").await;
+                return false;
+            }
             if !self.supports_control() {
                 return self.check_privacy_mode_on().await;
             }
@@ -2326,6 +2331,15 @@ impl Connection<'_> {
     }
 
     async fn finish_authorization(&mut self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        if self.lr.union.is_none() && privacy_mode::linux::guest_desktop()
+            && (self.requires_desktop_admission() || self.options_in_login.as_ref().is_some_and(|o| {
+                o.lock_after_session_end.enum_value() == Ok(BoolOption::Yes)
+            }))
+        {
+            self.send_login_error_before_close("Could not confirm that the remote device is locked").await;
+            return false;
+        }
         self.lr.trusted_device_v2_token.clear();
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
@@ -2408,6 +2422,10 @@ impl Connection<'_> {
         {
             if crate::platform::current_is_wayland() {
                 platform_additions.insert("is_wayland".into(), json!(true));
+            }
+            #[cfg(feature = "flutter")]
+            if privacy_mode::linux::guest_desktop() {
+                platform_additions.insert("lock_after_session_end".into(), json!(false));
             }
             #[cfg(feature = "flutter")]
             if self.is_authed_remote_conn() && privacy_mode::is_privacy_mode_supported() {
@@ -5810,6 +5828,18 @@ impl Connection<'_> {
         if let Ok(q) = o.lock_after_session_end.enum_value() {
             if q != BoolOption::NotSet {
                 self.lock_after_session_end = q == BoolOption::Yes;
+                #[cfg(all(target_os = "linux", feature = "flutter"))]
+                if self.lock_after_session_end && privacy_mode::linux::guest_desktop() {
+                    self.lock_after_session_end = false;
+                    let mut msg = Message::new();
+                    msg.set_message_box(MessageBox {
+                        msgtype: "nook-nocancel-hasclose".into(),
+                        title: "Lock after session end".into(),
+                        text: "Unsupported".into(),
+                        ..Default::default()
+                    });
+                    self.send(msg).await;
+                }
             }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -6129,6 +6159,15 @@ impl Connection<'_> {
         #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
         {
             self.privacy_image = Default::default();
+        }
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        if privacy_mode::linux::guest_desktop()
+            && (!self.services_subed || !self.peer_keyboard_enabled() || self.lock_after_session_end)
+        {
+            self.send(crate::common::make_privacy_mode_msg(
+                back_notification::PrivacyModeState::PrvOnFailedDenied, impl_key,
+            )).await;
+            return;
         }
         if !self.is_authed_remote_conn() || !self.privacy_mode {
             #[cfg(windows)]

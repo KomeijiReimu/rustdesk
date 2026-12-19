@@ -84,6 +84,8 @@ pub(crate) use ipc_auth::{
     ensure_peer_executable_matches_current_by_fd, is_allowed_service_peer_uid,
     log_rejected_uinput_connection, peer_uid_from_fd,
 };
+#[cfg(all(target_os = "linux", feature = "flutter"))]
+pub(crate) use ipc_auth::peer_cred_from_fd;
 #[cfg(target_os = "linux")]
 use ipc_fs::terminal_count_candidate_uids;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

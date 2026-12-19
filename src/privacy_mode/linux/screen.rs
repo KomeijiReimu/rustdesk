@@ -42,15 +42,12 @@ impl Drop for Screen {
     }
 }
 
-fn connect() -> ResultType<RustConnection> {
-    let display = env::var("DISPLAY")?;
+fn connect(display: &str) -> ResultType<RustConnection> {
     let (host, number) = display
         .split_once(':')
         .ok_or_else(|| anyhow!("Missing X display"))?;
     ensure!(
-        matches!(host, "" | "unix" | "unix/")
-            && env::var_os("WAYLAND_DISPLAY").is_none()
-            && env::var("XDG_SESSION_TYPE").map_or(true, |s| s == "x11"),
+        matches!(host, "" | "unix" | "unix/"),
         "Privacy requires a local native X11 session"
     );
     let number = number.strip_suffix(".0").unwrap_or(number).parse::<u16>()?;
@@ -215,7 +212,26 @@ impl Screen {
     }
 
     pub(super) fn open() -> ResultType<Self> {
-        let conn = connect()?;
+        ensure!(
+            env::var_os("WAYLAND_DISPLAY").is_none()
+                && env::var("XDG_SESSION_TYPE").map_or(true, |s| s == "x11"),
+            "Privacy requires a local native X11 session"
+        );
+        Self::install(connect(&env::var("DISPLAY")?)?, true)
+    }
+
+    pub(super) fn shield(guest: &super::guest::Guest) -> ResultType<(Self, i32)> {
+        let conn = connect(&guest.parent)?;
+        let pid = super::guest::xorg_pid(&conn)?;
+        guest.check_window(&conn)?;
+        Ok((Self::install(conn, false)?, pid))
+    }
+
+    pub(super) fn check_guest(&self, guest: &super::guest::Guest) -> ResultType<()> {
+        guest.check_window(&self.conn)
+    }
+
+    fn install(conn: RustConnection, capture: bool) -> ResultType<Self> {
         let screen = &conn.setup().roots[0];
         let root = screen.root;
         let selection = conn.intern_atom(false, b"_NET_WM_CM_S0")?.reply()?.atom;
@@ -322,8 +338,10 @@ impl Screen {
         damage::subtract(conn, damage, NONE, NONE)?.check()?;
         conn.ungrab_server()?.check()?;
         this.check()?;
-        this.frame((0, 0), width.into(), height.into())?;
-        this.check()?;
+        if capture {
+            this.frame((0, 0), width.into(), height.into())?;
+            this.check()?;
+        }
         Ok(this)
     }
 

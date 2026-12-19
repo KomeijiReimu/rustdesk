@@ -1179,7 +1179,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         child: Text(translate('Disable clipboard'))));
   }
   // lock after session end
-  if (isDefaultConn && ffiModel.keyboard && !ffiModel.isPeerAndroid) {
+  if (isDefaultConn &&
+      ffiModel.keyboard &&
+      !ffiModel.isPeerAndroid &&
+      pi.platformAdditions['lock_after_session_end'] != false) {
     final enabled = !ffiModel.viewOnly;
     final option = 'lock-after-session-end';
     final value =

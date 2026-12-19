@@ -23,7 +23,14 @@ pub(super) struct Input {
 
 impl Input {
     pub(super) fn open() -> ResultType<Self> {
-        let (conn, screen) = RustConnection::connect(None)?;
+        Self::open_on(None)
+    }
+
+    pub(super) fn open_on(parent: Option<(&str, i32)>) -> ResultType<Self> {
+        let (conn, screen) = RustConnection::connect(parent.map(|(display, _)| display))?;
+        if let Some((_, pid)) = parent {
+            ensure!(super::guest::xorg_pid(&conn)? == pid, "X server changed");
+        }
         let root = conn.setup().roots[screen].root;
         let version = conn.xinput_xi_query_version(2, 2)?.reply()?;
         ensure!(
