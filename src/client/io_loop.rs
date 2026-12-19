@@ -71,7 +71,7 @@ use std::{
     },
 };
 
-#[cfg(all(windows, feature = "flutter"))]
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
 #[path = "windows_file_drag/connection.rs"]
 pub mod file_drag;
 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -126,7 +126,7 @@ pub struct Remote<T: InvokeUiSession> {
     diagnostics: crate::session_diagnostics::Controller,
     #[cfg(feature = "flutter")]
     pub(super) recovery_reason: Option<&'static str>,
-    #[cfg(all(windows, feature = "flutter"))]
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     file_drag: file_drag::State,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     session_drop: crate::session_drop::Transfer,
@@ -142,6 +142,8 @@ struct ParsedPeerInfo {
     session_drop: bool,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     session_drop_show: bool,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    desktop_drop: bool,
     platform: String,
     is_installed: bool,
     idd_impl: String,
@@ -201,7 +203,7 @@ impl<T: InvokeUiSession> Remote<T> {
             diagnostics: Default::default(),
             #[cfg(feature = "flutter")]
             recovery_reason: None,
-            #[cfg(all(windows, feature = "flutter"))]
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             file_drag: Default::default(),
             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             session_drop: Default::default(),
@@ -213,7 +215,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
-        #[cfg(all(windows, feature = "flutter"))]
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         {
             self.file_drag.round = round;
         }
@@ -697,7 +699,7 @@ impl<T: InvokeUiSession> Remote<T> {
             let output = self.session_drop.cancel();
             self.notify_session_drop(output.event);
         }
-        #[cfg(all(windows, feature = "flutter"))]
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         self.file_drag.finish("Connection closed");
         #[cfg(feature = "flutter")]
         self.privacy_screen.finish("Connection closed");
@@ -1030,7 +1032,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Close => {
-                #[cfg(all(windows, feature = "flutter"))]
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                 self.file_drag.finish("Connection closed");
                 self.send_close_reason(peer, "").await;
                 if peer.is_webrtc() {
@@ -1098,7 +1100,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return false;
                 }
             }
-            #[cfg(all(windows, feature = "flutter"))]
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             Data::WindowsFileDrag(event) => {
                 if !self.file_drag_event(event, peer).await {
                     self.file_drag_send_failed();
@@ -1174,7 +1176,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             {
                                 return false;
                             }
-                            #[cfg(all(windows, feature = "flutter"))]
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                             if option.disable_keyboard.enum_value() == Ok(option_message::BoolOption::Yes)
                                 && !self.cancel_file_drag(peer, "Control disabled").await
                             {
@@ -2183,7 +2185,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                 Some(message::Union::SessionDropShow(false)) if self.is_connected
                     && peer.is_secured() && self.peer_info.session_drop_show => self.session_drop_unavailable(),
-                #[cfg(all(windows, feature = "flutter"))]
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                 Some(message::Union::FileDrag(drag)) => {
                     if !self.file_drag_peer(drag, peer).await {
                         self.file_drag_send_failed();
@@ -2832,7 +2834,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         {
                             return false;
                         }
-                        #[cfg(all(windows, feature = "flutter"))]
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !p.enabled
                             && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
                             && !self.cancel_file_drag(peer, "Permission revoked").await
@@ -3177,9 +3179,10 @@ impl<T: InvokeUiSession> Remote<T> {
             self.privacy_screen.supported = false;
             self.privacy_screen.preview_supported = false;
         }
-        #[cfg(all(windows, feature = "flutter"))]
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         {
             self.file_drag.advertised = false;
+            self.peer_info.desktop_drop = false;
         }
 
         // Check features field for terminal support
@@ -3195,6 +3198,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.peer_info.session_drop = platform_additions.get("session_drop").and_then(|v| v.as_bool()) == Some(true);
                 self.peer_info.session_drop_show = self.peer_info.session_drop
                     && platform_additions.get("session_drop_show").and_then(|v| v.as_bool()) == Some(true);
+                self.peer_info.desktop_drop = self.peer_info.session_drop
+                    && platform_additions.get("desktop_drop").and_then(|v| v.as_bool()) == Some(true);
             }
             self.peer_info.is_installed = platform_additions
                 .get("is_installed")
@@ -3210,7 +3215,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.privacy_screen.preview_supported = self.privacy_screen.supported
                     && platform_additions.get("privacy_screen_preview").and_then(|v| v.as_bool()) == Some(true);
             }
-            #[cfg(all(windows, feature = "flutter"))]
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             {
                 self.file_drag.advertised = platform_additions
                     .get("windows_file_drop_v1")

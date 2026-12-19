@@ -6,7 +6,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as path;
-import 'package:uuid/uuid.dart';
 
 import '../../common.dart';
 import '../../models/platform_model.dart';
@@ -14,12 +13,18 @@ import '../../models/platform_model.dart';
 enum CmDropGesture { invalid, remote, local }
 
 const _gestureMargin = Duration(milliseconds: 120);
-const remoteSendBarTip =
-    'Drop files on the send bar in the remote connection manager. Someone there must confirm. If no one is there, use File Transfer instead.';
-const _sendBarUnavailable =
-    'The remote send bar is unavailable. Check file permissions or use File Transfer.';
-const _confirmLocally =
-    'Confirm on this computer. Remote clicks cannot send files.';
+const _sendBarUnavailable = 'The remote send bar is unavailable.';
+
+String _remoteSendBarTip(bool automatic) => automatic
+    ? 'Drag files on the remote desktop. Drop them on the send bar that appears, '
+        'then choose a folder on this device.'
+    : 'Drop files on the send bar in the remote connection manager. '
+        'Someone there must confirm. If no one is there, use File Transfer instead.';
+
+String remoteSendBarTooltip({required bool automatic}) {
+  final title = automatic ? 'How to receive files' : 'Show remote send bar';
+  return '${translate(title)}\n${translate(_remoteSendBarTip(automatic))}';
+}
 
 Future<CmDropGesture> checkCmDropGesture(int connId, int startedAt,
     {required bool Function() blocked}) async {
@@ -39,6 +44,15 @@ Future<CmDropGesture> checkCmDropGesture(int connId, int startedAt,
       : CmDropGesture.remote;
 }
 
+typedef _DropProgress = ({
+  String tag,
+  int? round,
+  String title,
+  double? fraction,
+  String? sizes,
+  VoidCallback cancel,
+});
+
 /// Bound to one remote page or one CM connection, including while a native
 /// picker or the CM's local-click check is pending.
 class SessionDrop {
@@ -48,6 +62,7 @@ class SessionDrop {
     required this.enabled,
     required this.onAction,
     this.sendAllowed,
+    this.windowsDropEnabled,
     this.recoveryRound,
     this.checkGesture,
     this.chooseFiles,
@@ -58,6 +73,7 @@ class SessionDrop {
   final OverlayDialogManager dialogs;
   final bool Function() enabled;
   final bool Function()? sendAllowed;
+  final bool Function()? windowsDropEnabled;
   final int Function()? recoveryRound;
   final Future<void> Function(String action, String offer, List<String> paths)
       onAction;
@@ -65,24 +81,141 @@ class SessionDrop {
   final Future<FilePickerResult?> Function()? chooseFiles;
   final Future<String?> Function()? chooseDirectory;
 
-  bool get canReceive => enabled() && !dialogs.hasOpenDialogs.value;
+  bool _disposed = false;
+  String? _folderTag;
+  Timer? _folderExpiry;
+  final _progress = ValueNotifier<_DropProgress?>(null);
+  final _windowsProgress = ValueNotifier<_DropProgress?>(null);
+
+  bool get canReceive => !_disposed && enabled() && !dialogs.hasOpenDialogs.value;
   bool get canSend => canReceive && (sendAllowed?.call() ?? true);
 
   void send(List<String> paths) => unawaited(_send(paths));
   void pickFiles() => unawaited(_send(null));
 
-  void explainLocalConfirmation() {
-    if (canSend) _notify(_confirmLocally);
+  void dispose() {
+    _disposed = true;
+    _folderExpiry?.cancel();
+    for (final slot in [_progress, _windowsProgress]) {
+      slot.value = null;
+      slot.dispose();
+    }
   }
 
-  Future<void> showRemoteSendBar() async {
+  Future<void> showRemoteSendBar({bool automatic = false}) async {
     if (!canReceive) return;
-    _notify(remoteSendBarTip);
+    _notify(_remoteSendBarTip(automatic));
+    if (automatic) return;
     try {
       await onAction('show', '', const []);
     } catch (e) {
       debugPrint('Could not show the remote send bar: $e');
       _notify(_sendBarUnavailable);
+    }
+  }
+
+  // A legacy drop can propose files, but only a separate local gesture sends them.
+  Future<void> showLegacyBar(String tag) async {
+    final check = checkGesture;
+    if (!canSend || check == null) {
+      await _post('unavailable', '', const []);
+      return;
+    }
+    final expiry = Timer(const Duration(minutes: 1), () => dialogs.dismissByTag(tag));
+    final target = GlobalKey();
+    List<String>? selection;
+    late int confirmationStart;
+    var checking = false;
+    bool active() => !_disposed && dialogs.existing(tag) && enabled() &&
+        (sendAllowed?.call() ?? false);
+    try {
+      await dialogs.show((update, close, context) {
+        Future<void> propose(DropDoneDetails event) async {
+          if (checking || selection != null || !active()) return;
+          final hit = HitTestResult();
+          WidgetsBinding.instance.hitTestInView(
+              hit, event.globalPosition, View.of(context).viewId);
+          final bar = target.currentContext?.findRenderObject();
+          if (bar == null || !hit.path.any((entry) => entry.target == bar)) return;
+          final paths = event.files.map((file) => file.path).toList();
+          if (paths.isEmpty || !paths.every(path.isAbsolute) || paths.any((p) =>
+              path.basename(p).isEmpty || path.isAbsolute(path.basename(p)))) return;
+          checking = true;
+          try {
+            final source = await check(DateTime.now().millisecondsSinceEpoch);
+            if (source == CmDropGesture.invalid) return;
+            if (source == CmDropGesture.remote) {
+              await Future<void>.delayed(_gestureMargin + const Duration(milliseconds: 1));
+            }
+            if (!active()) return;
+            // Anchor to first display, not a late button callback or IPC retry.
+            confirmationStart = DateTime.now().millisecondsSinceEpoch;
+            update(() => selection = paths);
+          } catch (e) {
+            _failed(e);
+          } finally {
+            checking = false;
+          }
+        }
+
+        final files = selection;
+        Future<void> approve() async {
+          if (checking || files == null || !active()) return;
+          checking = true;
+          try {
+            final gesture = await check(confirmationStart);
+            if (!active() || gesture == CmDropGesture.invalid) return;
+            close();
+            if (gesture == CmDropGesture.local && canSend &&
+                WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+              await _post('send', '', files);
+            }
+          } catch (e) {
+            _failed(e);
+          } finally {
+            checking = false;
+          }
+        }
+
+        return CustomAlertDialog(
+          title: Text(translate(files == null
+              ? 'Local confirmation required' : 'Send files to {$peer}?')),
+          content: files == null
+              ? DropTarget(
+                  onDragDone: propose,
+                  child: Listener(
+                    key: target,
+                    behavior: HitTestBehavior.opaque,
+                    child: Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: MyTheme.accent.withOpacity(.1),
+                        border: Border.all(color: MyTheme.accent, width: 2),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(translate('Drop files to send to {$peer}'),
+                          textAlign: TextAlign.center),
+                    ),
+                  ),
+                )
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('${translate('Total')}: ${files.length}'),
+                    for (final file in files) Text(path.basename(file)),
+                  ],
+                ),
+          actions: [
+            dialogButton('Cancel', onPressed: close, isOutline: true),
+            if (files != null)
+              ExcludeFocus(child: dialogButton('Send', onPressed: approve)),
+          ],
+          onCancel: close,
+        );
+      }, tag: tag);
+    } finally {
+      expiry.cancel();
     }
   }
 
@@ -94,7 +227,6 @@ class SessionDrop {
       if (paths == null) {
         if (checkGesture != null &&
             await checkGesture!(start) != CmDropGesture.local) {
-          if (round == recoveryRound?.call()) explainLocalConfirmation();
           return;
         }
         if (!canSend || round != recoveryRound?.call()) return;
@@ -132,30 +264,197 @@ class SessionDrop {
   }
 
   void _notify(String key, [String folder = '']) {
+    if (_disposed) return;
     BotToast.showText(
       text: '${translate(key)} · $peer${folder.isEmpty ? '' : '\n$folder'}',
-      duration:
-          Duration(seconds: folder.isEmpty && key != remoteSendBarTip ? 3 : 6),
+      duration: Duration(seconds: folder.isEmpty ? 3 : 6),
       onlyOne: true,
       clickClose: true,
     );
   }
 
+  Future<String?> _chooseDirectory() =>
+      chooseDirectory?.call() ??
+      FilePicker.platform.getDirectoryPath(
+        dialogTitle: translate('Choose folder'),
+        lockParentWindow: true,
+      );
+
+  Future<void> _save(String offer, String tag, int? round) async {
+    if (_folderTag == tag) return;
+    _folderTag = tag;
+    _folderExpiry?.cancel();
+    _folderExpiry = null;
+    if (!canReceive) {
+      await _post('cancel', offer, const []);
+      return;
+    }
+
+    // A native picker can outlive a cancellation, reconnect or newer offer.
+    late final Timer expiry;
+    void finish(String? folder) {
+      if (_disposed || _folderExpiry != expiry) return;
+      expiry.cancel();
+      _folderExpiry = null;
+      if (round != recoveryRound?.call()) return;
+      if (folder != null && path.isAbsolute(folder) && canReceive) {
+        unawaited(_post('save', offer, [folder]));
+      } else {
+        unawaited(_post('cancel', offer, const []));
+      }
+    }
+
+    expiry = Timer(const Duration(minutes: 2), () => finish(null));
+    _folderExpiry = expiry;
+    try {
+      finish(await _chooseDirectory());
+    } catch (e) {
+      if (_folderExpiry != expiry) return;
+      finish(null);
+      _failed(e);
+    }
+  }
+
+  void updateWindowsFileDrag(
+      SessionID sessionId, int offerId, Map<String, dynamic> event) {
+    if (_disposed || checkGesture != null) return;
+    final tag = '$sessionId-$offerId';
+    if (event['state'] == 'end') {
+      if (_windowsProgress.value?.tag == tag) _windowsProgress.value = null;
+      return;
+    }
+    _showProgress(_windowsProgress, tag, event, () {
+      bind.sessionWindowsFileDrag(
+          sessionId: sessionId, offerId: offerId, action: 'cancel',
+          x: 0, y: 0, paths: const []);
+    });
+  }
+
+  void _showProgress(ValueNotifier<_DropProgress?> slot, String tag,
+      Map<String, dynamic> event, VoidCallback cancel) {
+    final round = recoveryRound?.call();
+    final previous = slot.value;
+    final update = event['state'] == 'progress';
+    if (update && (previous?.tag != tag || previous?.round != round)) return;
+    final total = double.tryParse(event['bytes'] ?? '');
+    final transferred = double.tryParse(event['transferred'] ?? '');
+    final known = event['indeterminate'] != 'true' &&
+        total != null && total.isFinite && total > 0 &&
+        transferred != null && transferred.isFinite && transferred >= 0;
+    slot.value = (
+      tag: tag,
+      round: round,
+      title: update ? previous!.title : event['state'] == 'sending'
+          ? 'Sending files…' : 'Receiving files…',
+      fraction: known ? (transferred / total).clamp(0.0, 1.0) : null,
+      sizes: known ? '${readableFileSize(transferred)} / ${readableFileSize(total)}' : null,
+      cancel: cancel,
+    );
+  }
+
+  // Keep both transfers inside their originating tab, below its modal overlay.
+  Widget buildProgress() => SafeArea(
+        child: Align(
+          alignment: Alignment.bottomRight,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            _progressCard(_windowsProgress),
+            _progressCard(_progress),
+          ]),
+        ),
+      );
+
+  Widget _progressCard(ValueNotifier<_DropProgress?> slot) =>
+      ValueListenableBuilder<_DropProgress?>(
+        valueListenable: slot,
+        builder: (context, item, _) {
+          if (item == null || item.round != recoveryRound?.call()) {
+            return const SizedBox.shrink();
+          }
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: Material(
+              borderRadius: BorderRadius.circular(10),
+              elevation: 6,
+              child: SizedBox(
+                width: 316,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+                  child: Row(children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('${translate(item.title)} · $peer',
+                              style: Theme.of(context).textTheme.titleSmall,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          const SizedBox(height: 8),
+                          LinearProgressIndicator(value: item.fraction),
+                          if (item.sizes != null) ...[
+                            const SizedBox(height: 5),
+                            Text(item.sizes!,
+                                style: Theme.of(context).textTheme.bodySmall),
+                          ],
+                        ],
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        if (_disposed || slot.value?.tag != item.tag ||
+                            item.round != recoveryRound?.call() ||
+                            dialogs.hasOpenDialogs.value) return;
+                        final allowed = slot == _windowsProgress
+                            ? windowsDropEnabled ?? enabled : enabled;
+                        if (!allowed()) return;
+                        // A synchronous cancel can deliver end or detach the tab.
+                        slot.value = null;
+                        try {
+                          item.cancel();
+                        } catch (e) {
+                          _failed(e);
+                        }
+                      },
+                      child: Text(translate('Cancel')),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+
   void update(Map<String, dynamic> event) {
+    if (_disposed) return;
     if (event['state'] == 'unavailable') {
       _notify(_sendBarUnavailable);
       return;
     }
-    final String offer = event['offer'];
+    final offer = event['offer'];
+    if (offer is! String || !RegExp(r'^[1-9][0-9]*$').hasMatch(offer)) return;
     final round = recoveryRound?.call();
     final tag = 'session-drop-${event['id']}-$round-$offer';
+    final controller = checkGesture == null;
     if (event['state'] != 'offer') {
-      dialogs.dismissByTag(tag);
+      if (!controller) dialogs.dismissByTag(tag);
+      if (_folderTag == tag) {
+        _folderExpiry?.cancel();
+        _folderExpiry = null;
+      }
+      if (_progress.value?.tag == tag &&
+          const ['done', 'cancelled', 'error'].contains(event['state'])) {
+        _progress.value = null;
+      }
       switch (event['state']) {
         case 'sending':
-          _notify('Sending files…');
         case 'receiving':
-          _notify('Receiving files…');
+        case 'progress':
+          if (controller) {
+            _showProgress(_progress, tag, event,
+                () => unawaited(_post('cancel', offer, const [])));
+          } else if (event['state'] != 'progress') {
+            _notify(event['state'] == 'sending' ? 'Sending files…' : 'Receiving files…');
+          }
         case 'done':
           _notify('File transfer complete', event['folder'] ?? '');
         case 'cancelled':
@@ -163,6 +462,10 @@ class SessionDrop {
         case 'error':
           _notify('File transfer failed');
       }
+      return;
+    }
+    if (controller) {
+      unawaited(_save(offer, tag, round));
       return;
     }
     if (dialogs.existing(tag)) return;
@@ -184,11 +487,7 @@ class SessionDrop {
           if (!dialogs.existing(tag)) return;
           String? folder;
           if (accept && enabled() && round == recoveryRound?.call()) {
-            folder = await (chooseDirectory?.call() ??
-                FilePicker.platform.getDirectoryPath(
-                  dialogTitle: translate('Choose folder'),
-                  lockParentWindow: true,
-                ));
+            folder = await _chooseDirectory();
             if (folder != null &&
                 checkGesture != null &&
                 await checkGesture!(start) != CmDropGesture.local) {
@@ -243,15 +542,15 @@ class SessionDropTarget extends StatefulWidget {
     required this.session,
     this.canvas,
     this.isCanvasPoint,
-    this.blockedPage,
-    this.checkProposal,
+    this.onCanvasDrop,
+    this.dragToken,
   });
 
   final SessionDrop session;
   final Widget? canvas;
   final bool Function(Offset)? isCanvasPoint;
-  final RenderObject? Function()? blockedPage;
-  final Future<CmDropGesture> Function(int startedAt)? checkProposal;
+  final void Function(Offset global, List<String> paths)? onCanvasDrop;
+  final String? dragToken;
 
   @override
   State<SessionDropTarget> createState() => _SessionDropTargetState();
@@ -259,106 +558,7 @@ class SessionDropTarget extends StatefulWidget {
 
 class _SessionDropTargetState extends State<SessionDropTarget> {
   bool _over = false;
-  String? _requestTag;
-
-  @override
-  void dispose() {
-    final tag = _requestTag;
-    if (tag != null) widget.session.dialogs.dismissByTag(tag);
-    super.dispose();
-  }
-
-  // A native drop on the CM may come from the remote mouse. It can request
-  // consent but never substitutes for a separate local click on Send.
-  Future<void> _requestDrop(List<String> paths) async {
-    final session = widget.session;
-    final check = session.checkGesture;
-    if (_requestTag != null ||
-        check == null ||
-        paths.isEmpty ||
-        !paths.every(path.isAbsolute)) return;
-    final names = paths.map(path.basename).toList();
-    if (names.any((name) => name.isEmpty || path.isAbsolute(name))) return;
-
-    final tag = _requestTag = 'cm-drop-${const Uuid().v4()}';
-    final dialogs = session.dialogs;
-    Timer? expiry;
-    try {
-      final source = await (widget.checkProposal ?? check)(
-          DateTime.now().millisecondsSinceEpoch);
-      if (source == CmDropGesture.invalid) return;
-      if (source == CmDropGesture.remote) {
-        // The release that requested consent is not a click on the dialog.
-        // Let it clear the guard *before* displaying a fresh Send button.
-        await Future<void>.delayed(
-            _gestureMargin + const Duration(milliseconds: 1));
-      }
-      if (!mounted || !session.canSend) return;
-
-      // A late button callback or an IPC retry must not age remote input out
-      // of this confirmation's guard interval.
-      final confirmationStart = DateTime.now().millisecondsSinceEpoch;
-      var checking = false;
-      expiry =
-          Timer(const Duration(minutes: 1), () => dialogs.dismissByTag(tag));
-      await dialogs.show((_, close, context) {
-        Future<void> approve() async {
-          if (checking || !dialogs.existing(tag)) return;
-          checking = true;
-          try {
-            final gesture = await check(confirmationStart);
-            if (gesture == CmDropGesture.invalid || !dialogs.existing(tag)) {
-              return;
-            }
-            close();
-            if (gesture == CmDropGesture.remote) {
-              session._notify(
-                  'Remote input detected. Stop using the remote mouse, then try again on this computer.');
-              return;
-            }
-            if (gesture == CmDropGesture.local &&
-                mounted &&
-                session.canSend &&
-                WidgetsBinding.instance.lifecycleState ==
-                    AppLifecycleState.resumed) {
-              await session._post('send', '', paths);
-            }
-          } catch (e) {
-            session._failed(e);
-          } finally {
-            checking = false;
-          }
-        }
-
-        return CustomAlertDialog(
-          title: Text(translate('Send files to {${session.peer}}?')),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(translate(_confirmLocally)),
-              const SizedBox(height: 8),
-              Text('${translate('Total')}: ${names.length}',
-                  style: Theme.of(context).textTheme.titleSmall),
-              for (final name in names)
-                Padding(
-                    padding: const EdgeInsets.only(top: 8), child: Text(name)),
-            ],
-          ),
-          actions: [
-            dialogButton('Cancel', onPressed: close, isOutline: true),
-            ExcludeFocus(child: dialogButton('Send', onPressed: approve)),
-          ],
-          onCancel: close,
-        );
-      }, tag: tag);
-    } catch (e) {
-      session._failed(e);
-    } finally {
-      expiry?.cancel();
-      _requestTag = null;
-    }
-  }
+  String? _deliveredToken;
 
   bool _hit(Offset position) {
     if (!widget.session.canSend ||
@@ -370,12 +570,7 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
     WidgetsBinding.instance
         .hitTestInView(hit, position, View.of(context).viewId);
     final target = context.findRenderObject();
-    if (hit.path.any((entry) => entry.target == target)) return true;
-    // desktop_drop already restricts events to the bar's bounds. A remote
-    // drag can hit the CM's pointer guard instead of the bar, but not a modal
-    // or another window surface. Only a proposal can use this exception.
-    final guard = widget.canvas == null ? widget.blockedPage?.call() : null;
-    return guard != null && hit.path.any((entry) => entry.target == guard);
+    return hit.path.any((entry) => entry.target == target);
   }
 
   void _hover(DropEventDetails event) {
@@ -398,7 +593,14 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
         if (!_hit(event.globalPosition)) return;
         final paths = event.files.map((file) => file.path).toList();
         if (canvas == null) {
-          unawaited(_requestDrop(paths));
+          final token = widget.dragToken;
+          if (token == null || !RegExp(r'^[1-9][0-9]*$').hasMatch(token) ||
+              token == _deliveredToken || paths.isEmpty ||
+              !paths.every(path.isAbsolute)) return;
+          _deliveredToken = token;
+          unawaited(session._post('drag', token, paths));
+        } else if (widget.onCanvasDrop != null) {
+          widget.onCanvasDrop!(event.globalPosition, paths);
         } else {
           session.send(paths);
         }
@@ -425,47 +627,28 @@ class _SessionDropTargetState extends State<SessionDropTarget> {
   Widget _bar(BuildContext context, SessionDrop session) {
     final scheme = Theme.of(context).colorScheme;
     final label = translate('Drop files to send to {${session.peer}}');
-    final consent = translate('Local confirmation required');
-    return Tooltip(
-      message: '${translate('Upload files')}…\n$consent',
-      child: OutlinedButton(
-        style: OutlinedButton.styleFrom(
-          minimumSize: const Size.fromHeight(44),
-          visualDensity: VisualDensity.standard,
-          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          backgroundColor:
-              _over ? MyTheme.accent : MyTheme.accent.withOpacity(.08),
-          foregroundColor: _over ? Colors.white : scheme.onSurface,
-          side: BorderSide(color: _over ? MyTheme.accent : MyTheme.accent50),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        ),
-        onPressed: session.pickFiles,
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Icons.upload_file_rounded, size: 20),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(label, maxLines: 2, overflow: TextOverflow.ellipsis),
-                  Text(consent,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontSize: 11,
-                          color: _over ? Colors.white : scheme.onSurfaceVariant)),
-                ],
-              ),
-            ),
-          ],
-        ),
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 100),
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        color: _over ? MyTheme.accent : MyTheme.accent.withOpacity(.10),
+        border: Border.all(color: MyTheme.accent, width: 2),
+        borderRadius: BorderRadius.circular(8),
       ),
+      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        Icon(Icons.upload_file_rounded,
+            size: 26, color: _over ? Colors.white : MyTheme.accent),
+        const SizedBox(width: 10),
+        Flexible(
+          child: Text(label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  color: _over ? Colors.white : scheme.onSurface,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600)),
+        ),
+      ]),
     );
   }
 }

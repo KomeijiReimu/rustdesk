@@ -132,6 +132,8 @@ class _RemotePageState extends State<RemotePage>
         _isSelectedTab &&
         !_recoveryLayer.desktopInputBlocked &&
         _ffi.ffiModel.acceptsSessionDrop,
+    windowsDropEnabled: () => mounted && !_ffi.closed &&
+        _windowsCanFocusRemoteInput && _ffi.ffiModel.acceptsWindowsFileDrop,
     onAction: (action, offer, paths) => bind.sessionDrop(
         sessionId: sessionId, action: action, offer: offer, paths: paths),
   );
@@ -153,6 +155,32 @@ class _RemotePageState extends State<RemotePage>
   bool _waylandKeyboardModeNormalizing = false;
 
   SessionID get sessionId => _ffi.sessionId;
+
+  void _dropOnDesktop(int x, int y, List<String> paths) {
+    if (!_sessionDrop.canSend || !_windowsCanFocusRemoteInput || paths.isEmpty) {
+      return;
+    }
+    final model = _ffi.ffiModel;
+    if (model.isPeerWindows && model.acceptsWindowsFileDrop) {
+      // GTK delivers paths on release, not at hover like OLE.
+      final offer = DateTime.now().microsecondsSinceEpoch;
+      for (final action in const ['begin', 'commit']) {
+        bind.sessionWindowsFileDrag(
+            sessionId: sessionId,
+            offerId: offer,
+            action: action,
+            x: x,
+            y: y,
+            paths: action == 'begin' ? paths : const []);
+      }
+    } else if (model.isPeerLinux &&
+        model.pi.platformAdditions['desktop_drop'] == true) {
+      bind.sessionDrop(
+          sessionId: sessionId, action: 'place', offer: '$x,$y', paths: paths);
+    } else {
+      _sessionDrop.send(paths);
+    }
+  }
 
   _RemotePageState(String id) {
     _initStates(id);
@@ -184,6 +212,14 @@ class _RemotePageState extends State<RemotePage>
         _sessionDrop.update(event);
       };
       _ffi.ffiModel.pickSessionDropFiles = _sessionDrop.pickFiles;
+      _ffi.ffiModel.onWindowsFileProgress = _sessionDrop.updateWindowsFileDrag;
+      if (isLinux) {
+        _ffi.ffiModel.onWindowsFileDrag = (_, state, error) {
+          if (mounted && _isSelectedTab && state == 'end' && error.isNotEmpty) {
+            showToast(error);
+          }
+        };
+      }
     }
     if (isWindows && !isWeb) {
       final model = _ffi.ffiModel;
@@ -194,7 +230,7 @@ class _RemotePageState extends State<RemotePage>
             model.isPeerLinux &&
             _sessionDrop.canSend &&
             _blockableOverlayState.middleBlocked.isFalse,
-        sendSessionDrop: _sessionDrop.send,
+        sendSessionDrop: _dropOnDesktop,
         mapPoint: _ffi.inputModel.windowsFileDropPoint,
         send: (id, action, x, y, paths) => bind.sessionWindowsFileDrag(
             sessionId: sessionId,
@@ -203,7 +239,9 @@ class _RemotePageState extends State<RemotePage>
             x: x,
             y: y,
             paths: paths),
-        showError: (error) => showToast(error),
+        showError: (error) {
+          if (mounted && _isSelectedTab) showToast(error);
+        },
       );
       _fileDrop = drop;
       model.onWindowsFileDrag = drop.feedback;
@@ -720,11 +758,15 @@ class _RemotePageState extends State<RemotePage>
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
     _ffi.ffiModel.onSessionDrop = null;
     _ffi.ffiModel.pickSessionDropFiles = null;
+    if (!isWeb && (isLinux || isWindows)) {
+      _ffi.ffiModel.onWindowsFileProgress = null;
+      _ffi.ffiModel.onWindowsFileDrag = null;
+      _sessionDrop.dispose();
+    }
     final drop = _fileDrop;
     if (drop != null) {
       _tabStateSubscription?.cancel();
       _ffi.ffiModel.removeListener(drop.checkEnabled);
-      _ffi.ffiModel.onWindowsFileDrag = null;
       drop.dispose();
     }
 
@@ -791,7 +833,9 @@ class _RemotePageState extends State<RemotePage>
           ffi: _ffi,
           state: widget.toolbarState,
           showRemoteSendBar: !isWeb && (isLinux || isWindows)
-              ? _sessionDrop.showRemoteSendBar
+              ? () => _sessionDrop.showRemoteSendBar(
+                  automatic: _ffi.ffiModel.pi.platformAdditions['desktop_drop'] ==
+                      true)
               : null,
           onEnterOrLeaveImageSetter: (id, func) {
             _instanceIdOnEnterOrLeaveImage4Toolbar = id;
@@ -837,6 +881,10 @@ class _RemotePageState extends State<RemotePage>
                   },
                   inputModel: _ffi.inputModel,
                   child: getBodyForDesktop(context)))),
+          if (!isWeb && (isWindows || isLinux))
+            Obx(() => _ffi.ffiModel.pi.isSet.isTrue && _isSelectedTab
+                ? _sessionDrop.buildProgress()
+                : const SizedBox.shrink()),
           Stack(
             children: [
               _ffi.ffiModel.pi.isSet.isTrue &&
@@ -1073,6 +1121,14 @@ class _RemotePageState extends State<RemotePage>
                             return SessionDropTarget(
                               session: _sessionDrop,
                               canvas: region,
+                              onCanvasDrop: (position, paths) {
+                                final point = _ffi.inputModel
+                                    .windowsFileDropPoint(position);
+                                if (point != null) {
+                                  _dropOnDesktop(point.x.toInt(),
+                                      point.y.toInt(), paths);
+                                }
+                              },
                               // GTK can keep focus on the source until after drop.
                               isCanvasPoint: (point) =>
                                   _blockableOverlayState.middleBlocked.isFalse &&

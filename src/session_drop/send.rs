@@ -12,7 +12,7 @@ use std::{
 // Enumerate through pinned directories. Never resolve the selected names again
 // in response to peer reads, even if a path has since been replaced.
 #[cfg(target_os = "linux")]
-fn pin(path: &Path) -> Result<(File, Metadata, PathBuf), &'static str> {
+pub(crate) fn pin(path: &Path) -> Result<(File, Metadata, PathBuf), &'static str> {
     use hbb_common::libc::{O_NOFOLLOW, O_PATH};
     use std::os::{
         fd::AsRawFd,
@@ -38,7 +38,7 @@ fn pin(path: &Path) -> Result<(File, Metadata, PathBuf), &'static str> {
 }
 
 #[cfg(windows)]
-fn pin(path: &Path) -> Result<(File, Metadata, PathBuf), &'static str> {
+pub(super) fn pin(path: &Path) -> Result<(File, Metadata, PathBuf), &'static str> {
     use std::{
         mem::MaybeUninit,
         os::windows::{
@@ -75,7 +75,7 @@ fn pin(path: &Path) -> Result<(File, Metadata, PathBuf), &'static str> {
     Ok((file, meta, path.to_owned()))
 }
 
-pub(super) fn pin_folder(path: &Path) -> Result<(PathBuf, Vec<File>), &'static str> {
+pub(crate) fn pin_folder(path: &Path) -> Result<(PathBuf, Vec<File>), &'static str> {
     if !path.is_absolute() {
         return Err("Expected absolute selection");
     }

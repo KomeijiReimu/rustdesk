@@ -1,12 +1,19 @@
 use super::{Data, InvokeUiSession, Remote, Stream};
-use crate::{client::windows_file_drag::Source, flutter::sessions, flutter_ffi::SessionID};
+use crate::{
+    client::{windows_file_drag::Source, LoginConfigHandler},
+    flutter::sessions,
+    flutter_ffi::SessionID,
+};
 use base::message_proto::{
     file_drag::Union, FileDrag, FileDragBegin, FileDragChunk, FileDragPoint, Message,
 };
 use hbb_common::tokio;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock, Weak,
+    },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -22,7 +29,7 @@ pub enum Event {
     Local(SessionID, u64, i32, i32, Action),
     WindowClosed(SessionID),
     Prepared(Arc<AtomicBool>, Result<Arc<Source>, &'static str>),
-    Chunk(Arc<AtomicBool>, FileDragChunk),
+    Chunk(Arc<AtomicBool>, u32, u64, FileDragChunk),
 }
 
 #[derive(Default)]
@@ -34,21 +41,102 @@ pub(super) struct State {
 
 struct Offer {
     ui: SessionID,
+    owner: Weak<RwLock<LoginConfigHandler>>,
     id: u64,
     origin: FileDragPoint,
     over: Option<FileDragPoint>,
     commit: Option<FileDragPoint>,
     source: Option<Arc<Source>>,
     committed: bool,
+    progress: Option<Progress>,
     reading: bool,
     cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Progress {
+    bytes: u128,
+    transferred: u128,
+    prefixes: Vec<u64>,
+    indeterminate: bool,
+    last_update: Option<Instant>,
+}
+
+impl Progress {
+    fn record(&mut self, index: u32, offset: u64, len: usize, now: Instant) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(prefix) = self.prefixes.get_mut(index as usize) else {
+            return false;
+        };
+        // OLE can seek and reread. Track only contiguous prefixes, not a growing range map.
+        if offset > *prefix {
+            self.indeterminate = true;
+        } else {
+            let end = offset + len as u64;
+            self.transferred += u128::from(end.saturating_sub(*prefix));
+            *prefix = (*prefix).max(end);
+        }
+        if self
+            .last_update
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(200))
+        {
+            return false;
+        }
+        self.last_update = Some(now);
+        true
+    }
+}
+
+impl Offer {
+    async fn send_commit(&mut self, peer: &mut Stream, point: FileDragPoint) -> bool {
+        let Some(source) = &self.source else {
+            self.commit = Some(point);
+            return true;
+        };
+        if !send(peer, self.id, Union::Commit(point)).await {
+            return false;
+        }
+        self.progress = Some(Progress {
+            bytes: source.entries.iter().map(|e| u128::from(e.size)).sum(),
+            prefixes: vec![0; source.entries.len()],
+            ..Default::default()
+        });
+        self.notify("sending", "");
+        true
+    }
+
+    fn notify(&self, state: &str, error: &str) {
+        let Some(progress) = &self.progress else {
+            return notify(self.ui, self.id, state, error);
+        };
+        let Some(session) = sessions::get_session_by_session_id(&self.ui) else {
+            return;
+        };
+        if !self.owner.ptr_eq(&Arc::downgrade(&session.lc)) {
+            return;
+        }
+        session.push_event_to(
+            "file_drag",
+            &[
+                ("offer_id", self.id.to_string().as_str()),
+                ("state", state),
+                ("error", error),
+                ("bytes", progress.bytes.to_string().as_str()),
+                ("transferred", progress.transferred.to_string().as_str()),
+                ("indeterminate", progress.indeterminate.to_string().as_str()),
+            ],
+            &[&self.ui],
+        );
+    }
 }
 
 impl State {
     pub(super) fn finish(&mut self, error: &str) {
         if let Some(offer) = self.offer.take() {
             offer.cancelled.store(true, Ordering::Release);
-            notify(offer.ui, offer.id, "end", error);
+            offer.notify("end", error);
             if let Some(source) = offer.source {
                 tokio::task::spawn_blocking(move || drop(source));
             }
@@ -121,6 +209,12 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub(super) async fn file_drag_event(&mut self, event: Event, peer: &mut Stream) -> bool {
+        if !peer.is_secured() {
+            if let Event::Local(ui, id, _, _, Action::Begin(_)) = event {
+                notify(ui, id, "end", "File drag is not available");
+            }
+            return true;
+        }
         if let Some(offer) = self.file_drag.offer.as_ref() {
             if !self.drag_allowed(offer.ui)
                 && !self
@@ -143,6 +237,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 self.file_drag.offer = Some(Offer {
                     ui,
+                    owner: Arc::downgrade(&self.handler.lc),
                     id,
                     origin: FileDragPoint {
                         x,
@@ -153,6 +248,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     commit: None,
                     source: None,
                     committed: false,
+                    progress: None,
                     reading: false,
                     cancelled: cancelled.clone(),
                 });
@@ -193,10 +289,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Action::Commit if !offer.committed => {
                         offer.committed = true;
-                        if offer.source.is_some() {
-                            return send(peer, id, Union::Commit(point)).await;
-                        }
-                        offer.commit = Some(point);
+                        return offer.send_commit(peer, point).await;
                     }
                     _ => (),
                 }
@@ -233,10 +326,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 if let Some(point) = offer.commit.take() {
-                    return send(peer, offer.id, Union::Commit(point)).await;
+                    return offer.send_commit(peer, point).await;
                 }
             }
-            Event::Chunk(token, chunk) => {
+            Event::Chunk(token, index, offset, chunk) => {
                 if let Some(offer) = self
                     .file_drag
                     .offer
@@ -244,7 +337,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     .filter(|o| Arc::ptr_eq(&o.cancelled, &token))
                 {
                     offer.reading = false;
-                    return send(peer, offer.id, Union::Chunk(chunk)).await;
+                    let len = chunk.data.len();
+                    if !send(peer, offer.id, Union::Chunk(chunk)).await {
+                        return false;
+                    }
+                    if let Some(progress) = &mut offer.progress {
+                        if progress.record(index, offset, len, Instant::now()) {
+                            offer.notify("progress", "");
+                        }
+                    }
                 }
             }
         }
@@ -304,12 +405,37 @@ impl<T: InvokeUiSession> Remote<T> {
                         Err(error) => chunk.error = error.into(),
                     }
                     if !token.load(Ordering::Acquire) {
-                        let _ = tx.send(Data::WindowsFileDrag(Event::Chunk(token, chunk)));
+                        let _ = tx.send(Data::WindowsFileDrag(Event::Chunk(
+                            token, req.index, req.offset, chunk,
+                        )));
                     }
                 });
             }
             _ => (),
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ole_progress_counts_overlaps_once_and_marks_skipped_ranges() {
+        let mut progress = Progress {
+            prefixes: vec![0; 2],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert!(progress.record(0, 0, 8, now));
+        assert!(!progress.record(0, 0, 8, now));
+        assert!(!progress.record(0, 4, 8, now));
+        assert!(!progress.record(1, 0, 4, now + Duration::from_millis(199)));
+        assert_eq!(progress.transferred, 16);
+        assert!(!progress.indeterminate);
+        assert!(progress.record(1, 8, 4, now + Duration::from_millis(200)));
+        assert!(progress.indeterminate);
+        assert_eq!(progress.transferred, 16);
     }
 }

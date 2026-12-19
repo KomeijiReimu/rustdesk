@@ -5,11 +5,11 @@ use base::{
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::HashMap,
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -17,6 +17,64 @@ struct Created {
     path: PathBuf,
     parent: Option<usize>,
     metadata: Metadata,
+    pin: Option<File>,
+}
+
+impl Created {
+    fn child_path(&self, leaf: &str) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(pin) = &self.pin {
+            use std::os::fd::AsRawFd;
+            return PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd())).join(leaf);
+        }
+        self.path.join(leaf)
+    }
+
+    fn pin_directory(&mut self) -> Result<(), &'static str> {
+        let (pin, metadata, _) = super::send::pin(&self.path)?;
+        if !self.matches(&metadata) {
+            return Err("Invalid drop folder");
+        }
+        self.pin = Some(pin);
+        Ok(())
+    }
+
+    fn matches(&self, now: &Metadata) -> bool {
+        if now.file_type() != self.metadata.file_type() {
+            return false;
+        }
+        #[cfg(unix)]
+        if now.dev() != self.metadata.dev() || now.ino() != self.metadata.ino() {
+            return false;
+        }
+        #[cfg(windows)]
+        if now.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || now.creation_time() != self.metadata.creation_time()
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn available_path(parent: &Created, leaf: &str, directory: bool) -> Result<PathBuf, &'static str> {
+    let (stem, suffix) = match leaf.rfind('.') {
+        Some(i) if i > 0 && !directory => leaf.split_at(i),
+        _ => (leaf, ""),
+    };
+    let mut path = parent.child_path(leaf);
+    // Include dangling links as collisions. The actual create is still exclusive.
+    for n in 0..1000 {
+        if n != 0 {
+            path.set_file_name(format!("{stem} ({n}){suffix}"));
+        }
+        match path.symlink_metadata() {
+            Ok(_) => continue,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(_) => return Err("Cannot inspect drop destination"),
+        }
+    }
+    Err("Too many items with the same name")
 }
 
 fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, &'static str> {
@@ -36,6 +94,7 @@ fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, &'static 
         path,
         parent,
         metadata,
+        pin: None,
     })
 }
 
@@ -43,6 +102,8 @@ pub(crate) struct Receiver {
     entries: Vec<FileDragEntry>,
     folders: HashMap<String, usize>,
     created: Vec<Created>,
+    // In direct mode created[0] is borrowed; retain its pinned ancestors too.
+    direct_guards: Option<Vec<File>>,
     file: Option<File>,
     read: FileDragRead,
 }
@@ -59,6 +120,33 @@ impl Receiver {
             entries,
             folders: HashMap::new(),
             created: vec![create_dir(parent.join(name), None)?],
+            direct_guards: None,
+            file: None,
+            read: FileDragRead {
+                request_id: 1,
+                ..Default::default()
+            },
+        };
+        receiver.advance()?;
+        Ok(receiver)
+    }
+
+    pub(crate) fn direct(parent: &Path, entries: Vec<FileDragEntry>) -> Result<Self, &'static str> {
+        base::file_drag::validate_entries(&entries)?;
+        let (pinned, mut guards) = super::send::pin_folder(parent)?;
+        let metadata = pinned
+            .metadata()
+            .map_err(|_| "Cannot inspect drop folder")?;
+        let mut receiver = Self {
+            entries,
+            folders: HashMap::new(),
+            created: vec![Created {
+                path: parent.to_owned(),
+                parent: None,
+                metadata,
+                pin: guards.pop(),
+            }],
+            direct_guards: Some(guards),
             file: None,
             read: FileDragRead {
                 request_id: 1,
@@ -76,17 +164,7 @@ impl Receiver {
             let Ok(now) = item.path.symlink_metadata() else {
                 return false;
             };
-            if now.file_type() != item.metadata.file_type() {
-                return false;
-            }
-            #[cfg(unix)]
-            if now.dev() != item.metadata.dev() || now.ino() != item.metadata.ino() {
-                return false;
-            }
-            #[cfg(windows)]
-            if now.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT != 0
-                || now.creation_time() != item.metadata.creation_time()
-            {
+            if !item.matches(&now) {
                 return false;
             }
             let Some(parent) = item.parent else {
@@ -111,17 +189,28 @@ impl Receiver {
             if !self.in_place(parent) || Path::new(leaf).file_name() != Some(leaf.as_ref()) {
                 return Err("Invalid drop destination");
             }
-            let path = self.created[parent].path.join(leaf);
+            let direct = self.direct_guards.is_some();
+            let path = if direct && parent == 0 {
+                available_path(&self.created[parent], leaf, entry.directory)?
+            } else {
+                self.created[parent].child_path(leaf)
+            };
             if entry.directory {
-                let folder = create_dir(path, Some(parent))?;
-                self.folders
-                    .insert(entry.name.to_lowercase(), self.created.len());
-                self.created.push(folder);
+                let index = self.created.len();
+                self.created.push(create_dir(path, Some(parent))?);
+                if direct {
+                    self.created[index].pin_directory()?;
+                }
+                self.folders.insert(entry.name.to_lowercase(), index);
             } else {
                 let mut options = OpenOptions::new();
                 options.write(true).create_new(true);
                 #[cfg(unix)]
                 options.mode(0o600);
+                #[cfg(windows)]
+                if direct {
+                    options.share_mode(winapi::um::winnt::FILE_SHARE_READ);
+                }
                 let file = options
                     .open(&path)
                     .map_err(|_| "Cannot create dropped file")?;
@@ -129,12 +218,16 @@ impl Receiver {
                     path,
                     parent: Some(parent),
                     metadata: file.metadata().map_err(|_| "Cannot inspect dropped file")?,
+                    pin: None,
                 });
                 if entry.size != 0 {
                     self.file = Some(file);
                     self.read.offset = 0;
                     self.read.length = entry.size.min(MAX_READ as u64) as u32;
                     return Ok(());
+                }
+                if direct {
+                    self.created.last_mut().ok_or("Missing dropped file")?.pin = Some(file);
                 }
             }
             self.read.index += 1;
@@ -165,7 +258,12 @@ impl Receiver {
             return Ok(());
         }
         file.sync_data().map_err(|_| "Cannot save dropped file")?;
-        drop(file);
+        if self.direct_guards.is_some() {
+            // Keep the inode alive so a replacement cannot reuse its identity during cleanup.
+            self.created.last_mut().ok_or("Missing dropped file")?.pin = Some(file);
+        } else {
+            drop(file);
+        }
         self.read.index += 1;
         self.advance()
     }
@@ -186,11 +284,13 @@ impl Drop for Receiver {
     fn drop(&mut self) {
         self.file.take();
         // Never recursively delete a folder: it may also contain a user's own files.
-        for index in (0..self.created.len()).rev() {
+        let first_owned = usize::from(self.direct_guards.is_some());
+        for index in (first_owned..self.created.len()).rev() {
             if !self.in_place(index) {
                 continue;
             }
-            let item = &self.created[index];
+            let item = &mut self.created[index];
+            item.pin.take();
             let result = if item.metadata.is_dir() {
                 fs::remove_dir(&item.path)
             } else {
@@ -208,7 +308,7 @@ mod tests {
     use super::*;
     use base::file_drag::validate_entries;
 
-    fn start(items: &[(&str, Option<u64>)]) -> (PathBuf, Receiver) {
+    fn fixture(items: &[(&str, Option<u64>)]) -> (PathBuf, Vec<FileDragEntry>) {
         let entries: Vec<_> = items
             .iter()
             .map(|&(name, size)| FileDragEntry {
@@ -219,10 +319,97 @@ mod tests {
             })
             .collect();
         validate_entries(&entries).unwrap();
-        let parent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&parent).unwrap();
+        (parent, entries)
+    }
+
+    fn start(items: &[(&str, Option<u64>)]) -> (PathBuf, Receiver) {
+        let (parent, entries) = fixture(items);
         let receiver = Receiver::new(&parent, entries).unwrap();
         (parent, receiver)
+    }
+
+    #[test]
+    fn direct_drop_renames_only_conflicting_roots() {
+        let (parent, entries) = fixture(&[
+            ("Docs.v1", None),
+            ("docs.v1\\empty", None),
+            ("Docs.v1\\report.txt", Some(1)),
+            ("report.txt", Some(0)),
+            ("notes", Some(0)),
+        ]);
+        fs::create_dir(parent.join("Docs.v1")).unwrap();
+        fs::write(parent.join("report.txt"), b"local").unwrap();
+        fs::write(parent.join("report (1).txt"), b"copy").unwrap();
+        let mut receiver = Receiver::direct(&parent, entries).unwrap();
+        let read = receiver.next_read().unwrap();
+        assert_eq!(read.index, 2);
+        receiver
+            .write(FileDragChunk {
+                request_id: read.request_id,
+                data: vec![42].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(receiver.finish().unwrap(), parent);
+        assert!(parent.join("Docs.v1 (1)/empty").is_dir());
+        assert_eq!(
+            fs::read(parent.join("Docs.v1 (1)/report.txt")).unwrap(),
+            [42]
+        );
+        assert_eq!(fs::read_dir(parent.join("Docs.v1")).unwrap().count(), 0);
+        assert_eq!(fs::read(parent.join("report.txt")).unwrap(), b"local");
+        assert_eq!(fs::read(parent.join("report (1).txt")).unwrap(), b"copy");
+        assert!(parent.join("report (2).txt").is_file());
+        assert!(parent.join("notes").is_file());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn cancelling_direct_drop_keeps_destination_and_local_files() {
+        let (parent, entries) = fixture(&[("Docs", None), ("Docs\\partial", Some(1))]);
+        drop(Receiver::direct(&parent, entries.clone()).unwrap());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        let receiver = Receiver::direct(&parent, entries).unwrap();
+        fs::write(parent.join("Docs/local"), b"mine").unwrap();
+        drop(receiver);
+        assert!(!parent.join("Docs/partial").exists());
+        assert_eq!(fs::read(parent.join("Docs/local")).unwrap(), b"mine");
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_drop_refuses_redirected_folders() {
+        use std::os::unix::fs::symlink;
+        let (parent, entries) = fixture(&[("first", Some(1)), ("next", Some(0))]);
+        let dest = parent.join("dest");
+        let other = parent.join("other");
+        fs::create_dir(&other).unwrap();
+        symlink(&other, &dest).unwrap();
+        assert!(Receiver::direct(&dest, entries.clone()).is_err());
+        fs::remove_file(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let mut receiver = Receiver::direct(&dest, entries).unwrap();
+        fs::rename(&dest, parent.join("original")).unwrap();
+        symlink(&other, &dest).unwrap();
+        fs::write(other.join("first"), b"local").unwrap();
+        let read = receiver.next_read().unwrap();
+        assert!(receiver
+            .write(FileDragChunk {
+                request_id: read.request_id,
+                data: vec![42].into(),
+                ..Default::default()
+            })
+            .is_err());
+        drop(receiver);
+        assert_eq!(fs::read(other.join("first")).unwrap(), b"local");
+        assert!(!other.join("next").exists());
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

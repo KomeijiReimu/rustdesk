@@ -187,6 +187,8 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     file_drag_offer: Option<u64>,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     drop_transfer: crate::session_drop::Transfer,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    drop_bar: Option<drop_cm::Bar>,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
 }
@@ -648,6 +650,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropReady { reverse } => self.enable_session_drop(reverse),
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                                Data::SessionDropGesture { token, phase } => {
+                                    if let Err(err) = self.drop_gesture(token, phase).await {
+                                        log::trace!("Session drop bar stopped: {err}");
+                                        break;
+                                    }
+                                }
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropShow => {
                                     if !self.show_session_drop() && self.stream.send(&Data::SessionDropUnavailable).await.is_err() {
                                         break;
@@ -977,6 +986,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             file_drag_offer: None,
             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
             drop_transfer: Default::default(),
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            drop_bar: None,
             read_jobs: Vec::new(),
         };
 

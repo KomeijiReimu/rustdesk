@@ -18,7 +18,7 @@ class WindowsFileDrop {
   final void Function(int, String, int, int, List<String>) send;
   final void Function(String) showError;
   final bool Function()? sessionDropEnabled;
-  final ValueChanged<List<String>>? sendSessionDrop;
+  final void Function(int x, int y, List<String> paths)? sendSessionDrop;
 
   int _gesture = 0, _pointId = 0, _offer = 0;
   bool _sessionOnly = false;
@@ -153,7 +153,7 @@ class WindowsFileDrop {
     if (call.method == 'commit') {
       if (owner._sessionOnly) {
         if (point != null && pointId > 0 && owner._pointId == pointId) {
-          owner.sendSessionDrop!(owner._paths);
+          owner.sendSessionDrop!(point.x.toInt(), point.y.toInt(), owner._paths);
         }
       } else if (point != null &&
           owner._offer != 0 &&

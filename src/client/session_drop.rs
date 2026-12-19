@@ -75,8 +75,14 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             return true;
         }
+        if matches!(action, Action::Place(..)) && (ui.is_none() || !self.peer_info.desktop_drop || self.peer_info.platform != "Linux") {
+            self.session_drop_unavailable();
+            return true;
+        }
         if let Action::Incoming(frame) = &action {
-            if !allowed || frame.compute_size() > MAX_FRAME as u64 {
+            if !allowed || frame.compute_size() > MAX_FRAME as u64
+                || matches!(frame.union.as_ref(), Some(Union::Begin(b)) if b.gesture != 0 || b.destination.is_some())
+            {
                 if matches!(frame.union, Some(Union::Begin(_))) {
                     let output = Output { frame: Some(cancel(frame.offer_id)), event: None };
                     return self.send_session_drop(peer, output).await;

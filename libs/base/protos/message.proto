@@ -93,6 +93,7 @@ message LoginRequest {
   bool session_drop_supported = 23;
   bool suppress_auto_login_supported = 24;
   bool lan_quality = 25;
+  bool desktop_drop = 26;
   SessionRouteHello session_route = 27;
 }
 
@@ -1116,6 +1117,8 @@ message FileDragBegin {
   repeated FileDragEntry entries = 1;
   sint32 x = 2;
   sint32 y = 3;
+  uint64 gesture = 4; // CM -> host only, consumed before forwarding the offer.
+  FileDragPoint destination = 5; // Present only on a negotiated desktop drop.
 }
 message FileDragPoint {
   sint32 x = 1;

@@ -3,18 +3,47 @@ pub(crate) mod route;
 mod send;
 #[cfg(feature = "flutter")]
 mod desktop;
+#[cfg(all(feature = "flutter", target_os = "linux"))]
+mod linux_target;
 #[cfg(all(test, feature = "flutter"))]
 mod ipc_tests;
 #[cfg(feature = "flutter")]
 pub(crate) use desktop::{cancel, Action};
+
+#[cfg(all(feature = "flutter", target_os = "linux"))]
+pub(crate) async fn destination(x: i32, y: i32) -> Option<String> {
+    use hbb_common::{log, tokio::task};
+
+    // An XWayland root does not tell us whether a native Wayland window
+    // obscures the target. Never send to an invisible X11 window behind it.
+    if !crate::platform::linux::is_x11() {
+        return None;
+    }
+    match task::spawn_blocking(move || linux_target::resolve(x, y)).await {
+        Ok(Ok(path)) => path.into_os_string().into_string().ok(),
+        Ok(Err(err)) => {
+            log::trace!("File manager declined drop: {err}");
+            None
+        }
+        Err(err) => {
+            log::trace!("Drop destination worker stopped: {err}");
+            None
+        }
+    }
+}
 
 use base::{
     file_drag::validate_entries,
     message_proto::{file_drag::Union, FileDrag, FileDragBegin, FileDragEntry},
 };
 use receive::Receiver;
+#[cfg(target_os = "linux")]
+pub(crate) use send::{pin, pin_folder};
 use send::Sender;
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(crate) struct Output {
@@ -41,6 +70,8 @@ pub(crate) struct Transfer {
     offer: u64,
     step: Option<Step>,
     summary: Vec<(&'static str, String)>,
+    transferred: u128,
+    last_progress: Option<Instant>,
 }
 
 impl Transfer {
@@ -57,10 +88,27 @@ impl Transfer {
         let mut event = self.summary.clone();
         event.push(("offer", self.offer.to_string()));
         event.push(("state", state.into()));
+        if state == "progress" {
+            event.push(("transferred", self.transferred.to_string()));
+        }
         Output {
             frame: message.map(|m| frame(self.offer, m)),
             event: Some(event),
         }
+    }
+
+    fn progress(&mut self, message: Union) -> Output {
+        if self
+            .last_progress
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(200))
+        {
+            return Output {
+                frame: Some(frame(self.offer, message)),
+                event: None,
+            };
+        }
+        self.last_progress = Some(Instant::now());
+        self.event("progress", Some(message))
     }
 
     fn stop(&mut self, state: &'static str, message: Option<Union>) -> Output {
@@ -95,12 +143,16 @@ impl Transfer {
                 )
             }
             "cancel" | "reject" => self.cancel(),
-            "accept" if offer != 0 => {
+            "accept" | "save" if offer != 0 => {
                 if let (Some(Step::Offered(entries)), [folder]) =
                     (self.step.take(), paths.as_slice())
                 {
                     let parent = Path::new(folder);
-                    if let Ok(_guards) = send::pin_folder(parent) {
+                    if action == "save" {
+                        if let Ok(receiver) = Receiver::direct(parent, entries) {
+                            return self.receive(receiver, true);
+                        }
+                    } else if let Ok(_guards) = send::pin_folder(parent) {
                         if let Ok(receiver) = Receiver::new(parent, entries) {
                             return self.receive(receiver, true);
                         }
@@ -139,11 +191,9 @@ impl Transfer {
             (_, Some(Union::Cancel(true))) => return self.stop("cancelled", None),
             (Some(Step::Sending(mut sender)), Some(Union::Read(read))) => {
                 if let Ok(chunk) = sender.read(read) {
+                    self.transferred += chunk.data.len() as u128;
                     self.step = Some(Step::Sending(sender));
-                    return Output {
-                        frame: Some(frame(id, Union::Chunk(chunk))),
-                        event: None,
-                    };
+                    return self.progress(Union::Chunk(chunk));
                 }
             }
             (Some(Step::Sending(sender)), Some(Union::End(end)))
@@ -152,7 +202,9 @@ impl Transfer {
                 return self.stop("done", None);
             }
             (Some(Step::Receiving(mut receiver)), Some(Union::Chunk(chunk))) => {
+                let len = chunk.data.len();
                 if receiver.write(chunk).is_ok() {
+                    self.transferred += len as u128;
                     return self.receive(receiver, false);
                 }
             }
@@ -167,10 +219,7 @@ impl Transfer {
             return if start {
                 self.event("receiving", Some(Union::Read(read)))
             } else {
-                Output {
-                    frame: Some(frame(self.offer, Union::Read(read))),
-                    event: None,
-                }
+                self.progress(Union::Read(read))
             };
         }
         let Ok(folder) = receiver.finish() else {
@@ -207,6 +256,47 @@ mod tests {
             .find(|(k, _)| *k == key)
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn save_reports_progress_and_writes_directly_into_the_destination() {
+        let dir = fixture();
+        let source = dir.join("source/photo");
+        let destination = dir.join("destination");
+        let bytes = vec![81; MAX_READ as usize + 17];
+        fs::write(&source, &bytes).unwrap();
+        let (mut a, mut b) = (Transfer::default(), Transfer::default());
+        for cancel in [true, false] {
+            let begin = a
+                .local("send", 0, vec![source.to_str().unwrap().into()])
+                .frame
+                .unwrap();
+            let id = begin.offer_id;
+            b.peer(begin);
+            let start = b.local("save", id, vec![destination.to_str().unwrap().into()]);
+            assert_eq!(value(&start, "state"), "receiving");
+            let mut chunk = a.peer(start.frame.unwrap());
+            let next = b.peer(chunk.frame.take().unwrap());
+            for output in [&chunk, &next] {
+                assert_eq!(value(output, "state"), "progress");
+                assert_eq!(value(output, "offer"), id.to_string());
+                assert_eq!(value(output, "bytes"), bytes.len().to_string());
+                assert_eq!(value(output, "transferred"), MAX_READ.to_string());
+            }
+            if cancel {
+                let stop = b.local("cancel", id, vec![]);
+                assert_eq!(value(&a.peer(stop.frame.unwrap()), "state"), "cancelled");
+                assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+                continue;
+            }
+            let last = a.peer(next.frame.unwrap());
+            let done = b.peer(last.frame.unwrap());
+            assert_eq!(value(&done, "state"), "done");
+            assert_eq!(Path::new(value(&done, "folder")), destination.as_path());
+            assert_eq!(fs::read(destination.join("photo")).unwrap(), bytes);
+            assert_eq!(value(&a.peer(done.frame.unwrap()), "state"), "done");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

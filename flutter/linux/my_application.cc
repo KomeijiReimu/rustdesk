@@ -11,6 +11,7 @@
 #endif
 
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -18,6 +19,7 @@ struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   FlMethodChannel* host_channel;
+  FlMethodChannel* cm_drop_bar_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -34,6 +36,132 @@ extern "C" void fl_view_set_background_color(FlView* view,
     __attribute__((weak));
 
 extern bool gIsConnectionManager;
+
+namespace {
+
+struct CmDropBar {
+  explicit CmDropBar(GtkWindow* owner) { g_weak_ref_init(&window, owner); }
+  ~CmDropBar() { g_weak_ref_clear(&window); }
+
+  GWeakRef window;
+  std::string token;
+  gint x, y, width, height, request_width, request_height;
+  gboolean visible, accept_focus, focus_on_map, resizable;
+  GdkWindowState state;
+  gdouble opacity;
+
+  bool Show(GtkWindow* win, const std::string& next) {
+    GtkWidget* widget = GTK_WIDGET(win);
+    GdkWindow* native = gtk_widget_get_window(widget);
+    if (!native) return false;
+    GdkDisplay* display = gtk_widget_get_display(widget);
+    if (gdk_display_is_closed(display)) return false;
+    constexpr gint bar_width = 360, bar_height = 64;
+    // Wayland doesn't expose global pointer coordinates or top-level placement.
+#ifdef GDK_WINDOWING_X11
+    GdkRectangle work{};
+    if (GDK_IS_X11_DISPLAY(display)) {
+#if GTK_CHECK_VERSION(3, 20, 0)
+      GdkSeat* seat = gdk_display_get_default_seat(display);
+      GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
+#else
+      GdkDevice* pointer = gdk_device_manager_get_client_pointer(
+          gdk_display_get_device_manager(display));
+#endif
+      if (!pointer) return false;
+      gint px, py;
+      GdkScreen* screen;
+      gdk_device_get_position(pointer, &screen, &px, &py);
+#if GTK_CHECK_VERSION(3, 22, 0)
+      GdkMonitor* monitor = gdk_display_get_monitor_at_point(display, px, py);
+      if (!monitor) return false;
+      gdk_monitor_get_workarea(monitor, &work);
+#else
+      gdk_screen_get_monitor_workarea(screen,
+          gdk_screen_get_monitor_at_point(screen, px, py), &work);
+#endif
+    }
+#endif
+    if (token.empty()) {
+      state = gdk_window_get_state(native);
+      visible = gtk_widget_get_visible(widget);
+      opacity = gtk_widget_get_opacity(widget);
+      accept_focus = gtk_window_get_accept_focus(win);
+      focus_on_map = gtk_window_get_focus_on_map(win);
+      resizable = gtk_window_get_resizable(win);
+      gtk_widget_get_size_request(widget, &request_width, &request_height);
+      gtk_window_get_size(win, &width, &height);
+#ifdef GDK_WINDOWING_X11
+      if (GDK_IS_X11_DISPLAY(display)) gtk_window_get_position(win, &x, &y);
+#endif
+    }
+    token = next;
+    gtk_window_set_accept_focus(win, FALSE);
+    gtk_window_set_focus_on_map(win, FALSE);
+    gtk_window_set_keep_above(win, TRUE);
+    gtk_window_set_resizable(win, TRUE);
+    gtk_widget_set_size_request(widget, -1, -1);
+    if (state & GDK_WINDOW_STATE_MAXIMIZED) gtk_window_unmaximize(win);
+    gtk_window_resize(win, bar_width, bar_height);
+#ifdef GDK_WINDOWING_X11
+    if (GDK_IS_X11_DISPLAY(display)) {
+      gtk_window_move(win, work.x + (work.width - bar_width) / 2, work.y + 16);
+    }
+#endif
+    gtk_widget_set_opacity(widget, 1.0);
+    gtk_window_deiconify(win);
+    gtk_widget_show(widget);
+    return gtk_widget_get_mapped(widget);
+  }
+
+  void Restore(GtkWindow* win) {
+    GtkWidget* widget = GTK_WIDGET(win);
+    if (!visible) gtk_widget_hide(widget);
+    gtk_widget_set_opacity(widget, opacity);
+    gtk_window_set_keep_above(win, (state & GDK_WINDOW_STATE_ABOVE) != 0);
+    gtk_widget_set_size_request(widget, request_width, request_height);
+    gtk_window_resize(win, width, height);
+    gtk_window_set_resizable(win, resizable);
+#ifdef GDK_WINDOWING_X11
+    if (GDK_IS_X11_DISPLAY(gtk_widget_get_display(widget))) {
+      gtk_window_move(win, x, y);
+    }
+#endif
+    if (state & GDK_WINDOW_STATE_MAXIMIZED) gtk_window_maximize(win);
+    if (state & GDK_WINDOW_STATE_ICONIFIED) gtk_window_iconify(win);
+    gtk_window_set_focus_on_map(win, focus_on_map);
+    gtk_window_set_accept_focus(win, accept_focus);
+    token.clear();
+  }
+};
+
+void cm_drop_bar_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
+  auto* bar = static_cast<CmDropBar*>(data);
+  g_autoptr(GtkWindow) window = GTK_WINDOW(g_weak_ref_get(&bar->window));
+  FlValue* args = fl_method_call_get_args(call);
+  bool ok = false;
+  if (window && args && fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
+    const std::string token = fl_value_get_string(args);
+    const char* method = fl_method_call_get_name(call);
+    if (token.find_first_not_of("0123456789") == std::string::npos &&
+        token.find_first_not_of('0') != std::string::npos) {
+      if (strcmp(method, "show") == 0) {
+        ok = bar->Show(window, token);
+        if (!ok && !bar->token.empty()) bar->Restore(window);
+      } else if (strcmp(method, "hide") == 0 && bar->token == token) {
+        bar->Restore(window);
+        ok = true;
+      }
+    }
+  }
+  g_autoptr(FlValue) value = fl_value_new_bool(ok);
+  g_autoptr(GError) error = nullptr;
+  if (!fl_method_call_respond_success(call, value, &error)) {
+    g_warning("Failed to respond to CM drop bar call: %s", error->message);
+  }
+}
+
+}  // namespace
 
 // --- Side mouse button support (back/forward) ---
 // Flutter's Linux embedder doesn't deliver X11 button 8/9 events to Dart.
@@ -186,6 +314,15 @@ static void my_application_activate(GApplication* application) {
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  if (gIsConnectionManager &&
+      g_strcmp0(self->dart_entrypoint_arguments[0], "--cm") == 0) {
+    self->cm_drop_bar_channel = fl_method_channel_new(
+        fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+        "rustdesk/cm-drop-bar", FL_METHOD_CODEC(codec));
+    fl_method_channel_set_method_call_handler(
+        self->cm_drop_bar_channel, cm_drop_bar_call, new CmDropBar(window),
+        [](gpointer data) { delete static_cast<CmDropBar*>(data); });
+  }
   self->host_channel = fl_method_channel_new(
     fl_engine_get_binary_messenger(fl_view_get_engine(view)),
     "org.rustdesk.rustdesk/host",
@@ -228,6 +365,7 @@ static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   g_clear_object(&self->host_channel);
+  g_clear_object(&self->cm_drop_bar_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

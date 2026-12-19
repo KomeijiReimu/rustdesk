@@ -854,8 +854,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
                   child: Icon(Icons.file_download_outlined,
                       size: 21, color: Colors.white),
                 ),
-                tooltip:
-                    '${translate('Show remote send bar')}\n${translate(remoteSendBarTip)}',
+                tooltip: remoteSendBarTooltip(
+                    automatic: model.pi.platformAdditions['desktop_drop'] == true),
                 color: _ToolbarTheme.blueColor,
                 hoverColor: _ToolbarTheme.hoverBlueColor,
                 onPressed: () {

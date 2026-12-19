@@ -116,6 +116,7 @@ class FfiModel with ChangeNotifier {
   void Function(Map<String, dynamic>)? onSessionDrop;
   void Function()? pickSessionDropFiles;
   void Function(int, String, String)? onWindowsFileDrag;
+  void Function(SessionID, int, Map<String, dynamic>)? onWindowsFileProgress;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
   int? lastUserDisplay;
@@ -193,6 +194,7 @@ class FfiModel with ChangeNotifier {
   bool get acceptsWindowsFileDrop =>
       pi.isSet.isTrue &&
       waitForFirstImage.isFalse &&
+      secure == true &&
       isPeerWindows &&
       pi.platformAdditions['windows_file_drop_v1'] == true &&
       keyboard &&
@@ -480,9 +482,18 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'permission') {
         updatePermission(evt, peerId);
       } else if (name == 'file_drag') {
-        final id = int.tryParse(evt['offer_id'] ?? '');
-        if (id != null) {
-          onWindowsFileDrag?.call(id, evt['state'], evt['error'] ?? '');
+        final ffi = parent.target;
+        final offer = evt['offer_id'];
+        if (ffi == null || ffi.closed || ffi.sessionId != sessionId ||
+            offer is! String) return;
+        final id = int.tryParse(offer, radix: 10);
+        if (id == null || id <= 0) return;
+        final state = evt['state'];
+        if (state == 'sending' || state == 'progress' || state == 'end') {
+          onWindowsFileProgress?.call(sessionId, id, evt);
+        }
+        if (state == 'copy' || state == 'none' || state == 'end') {
+          onWindowsFileDrag?.call(id, state, evt['error'] ?? '');
         }
       } else if (name == 'chat_client_mode') {
         parent.target?.chatModel

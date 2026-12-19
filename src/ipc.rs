@@ -349,6 +349,15 @@ pub enum SwitchSidesUuidAction {
     Consume,
 }
 
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum DropGesture {
+    Show,
+    Claim,
+    Grant,
+    End,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -412,6 +421,8 @@ pub enum Data {
     },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDropReady { reverse: bool },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropGesture { token: u64, phase: DropGesture },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDropShow,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]

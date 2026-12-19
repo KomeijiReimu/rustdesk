@@ -133,12 +133,10 @@ class ConnectionManagerState extends State<ConnectionManager>
     with WidgetsBindingObserver {
   final RxBool _controlPageBlock = false.obs;
   final RxBool _sidePageBlock = false.obs;
-  final _protectedPage = GlobalKey();
 
-  Future<CmDropGesture> _checkDropInput(Client client, int start,
-      {bool proposal = false}) async {
-    bool blocked() =>
-        !mounted || gFFI.closed || (!proposal && _controlPageBlock.value);
+  Future<CmDropGesture> _checkDropInput(Client client, int start) async {
+    bool blocked() => !mounted || gFFI.closed || _controlPageBlock.value ||
+        gFFI.serverModel.sessionDropBarActive;
     if (blocked()) return CmDropGesture.invalid;
     // Keep the CM alive for closeAll before validating the gesture, not
     // between the final picker/offer checks and the native submission.
@@ -149,8 +147,8 @@ class ConnectionManagerState extends State<ConnectionManager>
   SessionDrop _sessionDrop(Client client) => SessionDrop(
         peer: client.peerId,
         dialogs: gFFI.dialogManager,
-        enabled: () =>
-            gFFI.serverModel.canUseSessionDrop(client) && mounted && !gFFI.closed,
+        enabled: () => gFFI.serverModel.canUseSessionDrop(client) &&
+            !gFFI.serverModel.sessionDropBarActive && mounted && !gFFI.closed,
         sendAllowed: () => client.sessionDropSend,
         // Permission to operate the CM is not consent to select local files.
         checkGesture: (start) => _checkDropInput(client, start),
@@ -160,13 +158,21 @@ class ConnectionManagerState extends State<ConnectionManager>
 
   void _onSessionDrop(Map<String, dynamic> event) {
     final model = gFFI.serverModel;
+    if (event['state'] == 'drag' || event['state'] == 'drag_end') {
+      model.onSessionDrag(event);
+      return;
+    }
+    if (event['state'] == 'show') {
+      final id = int.tryParse(event['id'] ?? '', radix: 10);
+      if (id != null && id > 0) {
+        unawaited(model.showLegacySendBar(id, (client, tag) =>
+            _sessionDrop(client).showLegacyBar(tag)));
+      }
+      return;
+    }
     final client = model.clients
         .firstWhereOrNull((c) => c.id.toString() == event['id']);
     if (client == null) return;
-    if (event['state'] == 'show') {
-      unawaited(model.showSessionDropBar(client, select: true));
-      return;
-    }
     final session = _sessionDrop(client);
     if (event['state'] == 'offer' && session.canReceive) {
       model.cmHiddenTimer?.cancel();
@@ -222,6 +228,8 @@ class ConnectionManagerState extends State<ConnectionManager>
   @override
   void dispose() {
     gFFI.ffiModel.onSessionDrop = null;
+    gFFI.serverModel.dismissLegacySendBar();
+    gFFI.serverModel.endSessionDrag();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -235,21 +243,9 @@ class ConnectionManagerState extends State<ConnectionManager>
         serverModel.cmHiddenTimer = null;
         debugPrint("CM hidden timer has been canceled");
       }
-      // AbsorbPointer still owns the click. Explain the bar without forwarding
-      // the event to the picker or any other protected CM control.
-      if (e is PointerDownEvent && _controlPageBlock.value) {
-        final client = serverModel.clients.firstWhereOrNull(
-            (c) => c.sessionDropSend && serverModel.canUseSessionDrop(c));
-        if (client == null) return;
-        final bar = GlobalObjectKey(client).currentContext?.findRenderObject();
-        if (bar is RenderBox && bar.hasSize &&
-            bar.paintBounds.contains(bar.globalToLocal(e.position))) {
-          _sessionDrop(client).explainLocalConfirmation();
-        }
-      }
     }
 
-    return serverModel.clients.isEmpty
+    final manager = serverModel.clients.isEmpty
         ? Column(
             children: [
               buildTitleBar(),
@@ -326,13 +322,10 @@ class ConnectionManagerState extends State<ConnectionManager>
                             width: realClosedWidth,
                             child: allowRemoteCMModification()
                                 ? pageView
-                                : KeyedSubtree(
-                                    key: _protectedPage,
-                                    child: buildRemoteBlock(
-                                      child: _buildKeyEventBlock(pageView),
-                                      block: _controlPageBlock,
-                                      mask: false,
-                                    ),
+                                : buildRemoteBlock(
+                                    child: _buildKeyEventBlock(pageView),
+                                    block: _controlPageBlock,
+                                    mask: false,
                                   ))),
                   ]);
                   return Container(
@@ -343,6 +336,8 @@ class ConnectionManagerState extends State<ConnectionManager>
               ),
             ),
           );
+    if (isWeb || !(isLinux || isWindows)) return manager;
+    return CmDropSurface(child: manager);
   }
 
   Widget buildSidePage() {
@@ -426,6 +421,62 @@ class ConnectionManagerState extends State<ConnectionManager>
       }
       return res;
     }
+  }
+}
+
+class CmDropSurface extends StatelessWidget {
+  const CmDropSurface({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final model = Provider.of<ServerModel>(context);
+    final bar = model.sessionDropBar;
+    final ffi = model.parent.target;
+    return LayoutBuilder(builder: (context, constraints) {
+      // Native resize and Flutter frames can arrive in either order. Keep
+      // tabs alive but inaccessible until the full CM window is restored.
+      final compact = constraints.maxHeight < 160;
+      final hidden = compact || bar != null;
+      final size = compact ? kConnectionManagerWindowSizeClosedChat : null;
+      return Stack(fit: StackFit.expand, children: [
+        Offstage(
+          offstage: hidden,
+          child: ExcludeFocus(
+            excluding: hidden,
+            child: OverflowBox(
+              minWidth: size?.width,
+              maxWidth: size?.width,
+              minHeight: size?.height,
+              maxHeight: size?.height,
+              child: child,
+            ),
+          ),
+        ),
+        if (bar != null && ffi != null)
+          Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              width: 360,
+              height: 64,
+              child: SessionDropTarget(
+                key: ObjectKey(bar),
+                dragToken: bar.token,
+                session: SessionDrop(
+                  peer: bar.client.peerId,
+                  dialogs: ffi.dialogManager,
+                  enabled: () => context.mounted && model.canDropOnBar(bar),
+                  onAction: (action, token, paths) {
+                    model.endSessionDrag();
+                    return bind.cmDrop(connId: bar.client.id,
+                        action: action, offer: token, paths: paths);
+                  },
+                ),
+              ),
+            ),
+          ),
+      ]);
+    });
   }
 }
 
@@ -935,19 +986,21 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
     final cm = context.findAncestorStateOfType<ConnectionManagerState>();
     if (cm == null) return board;
     final session = cm._sessionDrop(client);
-    return Column(mainAxisSize: MainAxisSize.min, children: [
+    return Stack(children: [
       board,
-      Obx(() => session.enabled()
-          ? SessionDropTarget(
-              key: GlobalObjectKey(client),
-              session: session,
-              blockedPage: () => cm._controlPageBlock.value
-                  ? cm._protectedPage.currentContext?.findRenderObject()
-                  : null,
-              checkProposal: (start) =>
-                  cm._checkDropInput(client, start, proposal: true),
-            ).marginSymmetric(horizontal: 5)
-          : const SizedBox.shrink()),
+      PositionedDirectional(
+        end: 8,
+        top: 6,
+        child: Obx(() => session.enabled()
+            ? IconButton(
+                tooltip: translate('Upload files'),
+                icon: const Icon(Icons.upload_file_rounded, size: 20),
+                constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                padding: EdgeInsets.zero,
+                onPressed: session.pickFiles,
+              )
+            : const SizedBox.shrink()),
+      ),
     ]);
   }
 }

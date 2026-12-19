@@ -1,8 +1,14 @@
 use super::{Client, Data, InvokeUiCM, IpcTaskRunner, CLIENTS};
-use crate::{flutter, ipc, session_drop::{cancel, Action, Output}};
+use crate::{flutter, ipc::{self, DropGesture}, session_drop::{cancel, Action, Output}};
 use base::config::keys::OPTION_ONE_WAY_FILE_TRANSFER;
 use hbb_common::{log, ResultType};
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{collections::HashMap, sync::mpsc, time::{Duration, Instant}};
+
+pub(super) struct Bar {
+    token: u64,
+    started: Instant,
+    selection: Option<Vec<String>>,
+}
 
 // The general CM timestamps are process-wide caches. A missing or late reply
 // must not count as proof that a file selection had no recent remote input.
@@ -57,7 +63,7 @@ pub(crate) fn session_drop(conn_id: i32, action: &str, offer: &str, paths: Vec<S
         Data::SessionDropUnavailable
     } else {
         match Action::from_ui(action, offer, paths) {
-            None | Some(Action::Show) => return,
+            None | Some(Action::Show | Action::Save(..) | Action::Place(..)) => return,
             Some(action) => Data::SessionDropLocal(action),
         }
     };
@@ -118,7 +124,65 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
     }
 
     pub(super) fn close_session_drop(&mut self) {
+        self.hide_drop_bar();
         notify(self.conn_id, self.drop_transfer.cancel());
+    }
+
+    fn can_drag_out(&self) -> bool {
+        if self.conn_id <= 0 || !ipc::verified_drop_server(&self.stream)
+            || crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
+        {
+            return false;
+        }
+        let clients = CLIENTS.read().unwrap();
+        clients.get(&self.conn_id).is_some_and(|c| self.our_client(c)
+            && c.session_drop && c.session_drop_send && c.file && c.keyboard)
+            && !clients.iter().any(|(&id, c)| id != self.conn_id && c.authorized && !c.disconnected
+                && !c.is_file_transfer && !c.is_terminal && !c.is_view_camera && c.port_forward.is_empty())
+    }
+
+    fn bar_event(&self, token: u64, state: &str) -> bool {
+        let event = serde_json::json!({
+            "name": "session_drop", "state": state, "offer": token.to_string(), "id": self.conn_id.to_string(),
+        });
+        flutter::push_global_event(flutter::APP_TYPE_CM, event.to_string()) == Some(true)
+    }
+
+    fn hide_drop_bar(&mut self) -> Option<Bar> {
+        let bar = self.drop_bar.take()?;
+        if !self.bar_event(bar.token, "drag_end") {
+            log::trace!("CM closed before file drag ended");
+        }
+        Some(bar)
+    }
+
+    pub(super) async fn drop_gesture(&mut self, token: u64, phase: DropGesture) -> ResultType<()> {
+        if token == 0 { return Ok(()); }
+        if phase == DropGesture::Show {
+            if self.can_drag_out() {
+                self.hide_drop_bar();
+                if self.bar_event(token, "drag") {
+                    self.drop_bar = Some(Bar { token, started: Instant::now(), selection: None });
+                }
+            }
+        } else if self.drop_bar.as_ref().is_some_and(|b| b.token == token) {
+            let Some(bar) = self.hide_drop_bar() else { return Ok(()) };
+            if phase == DropGesture::Grant && bar.started.elapsed() < Duration::from_secs(120) && self.can_drag_out() {
+                if let Some(paths) = bar.selection {
+                    let mut output = self.drop_transfer.process(Action::Send(paths)).await?;
+                    if let Some(mut frame) = output.frame.take() {
+                        if !self.can_drag_out() || !frame.has_begin() {
+                            self.close_session_drop();
+                            return Ok(());
+                        }
+                        frame.mut_begin().gesture = token;
+                        self.stream.send_session_drop(frame).await?;
+                    }
+                    notify(self.conn_id, output);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn drop_permission(&mut self, name: &str, enabled: bool) {
@@ -132,6 +196,24 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
     }
 
     pub(super) async fn drop_action(&mut self, action: Action) -> ResultType<()> {
+        if let Action::Drag(token, paths) = action {
+            if self.can_drag_out() {
+                if let Some(bar) = &mut self.drop_bar {
+                    if bar.token == token && bar.selection.is_none() && bar.started.elapsed() < Duration::from_secs(120) {
+                        // Retain only the native selection until this connection confirms release.
+                        bar.selection = Some(paths);
+                        self.stream.send(&Data::SessionDropGesture { token, phase: DropGesture::Claim }).await?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        let placement = match &action {
+            Action::Incoming(frame) if frame.has_begin() => frame.begin().destination.as_ref()
+                .map(|p| (frame.offer_id, p.x, p.y)),
+            _ => None,
+        };
         let allowed = CLIENTS.read().unwrap().get(&self.conn_id).is_some_and(|client| {
             self.our_client(client) && client.session_drop && client.file && client.keyboard
                 && (!matches!(action, Action::Send(_)) || client.session_drop_send)
@@ -145,6 +227,22 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             }
             output
         };
+        #[cfg(target_os = "linux")]
+        if let Some((offer, x, y)) = placement {
+            // Only a newly accepted, validated offer may query the local target.
+            // Keep the destination in the CM; neither peer supplies a path.
+            if output.event.is_some() && output.frame.is_none() {
+                let folder = crate::session_drop::destination(x, y).await;
+                let current = CLIENTS.read().unwrap().get(&self.conn_id).is_some_and(|client| {
+                    self.our_client(client) && client.session_drop && client.file && client.keyboard
+                });
+                let selection = match folder {
+                    Some(path) if current && ipc::verified_drop_server(&self.stream) => Action::Save(offer, path),
+                    _ => Action::Cancel(offer),
+                };
+                output = self.drop_transfer.process(selection).await?;
+            }
+        }
         if let Some(frame) = output.frame.take() { self.stream.send_session_drop(frame).await?; }
         notify(self.conn_id, output);
         Ok(())

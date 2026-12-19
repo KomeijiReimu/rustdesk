@@ -306,7 +306,7 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         use crate::client::{io_loop::file_drag::Event, Data, Interface};
         session.send(Data::WindowsFileDrag(Event::WindowClosed(session_id)));
@@ -338,7 +338,7 @@ pub fn session_windows_file_drag(
     y: i32,
     paths: Vec<String>,
 ) -> SyncReturn<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if offer_id > 0 {
         use crate::client::{
             io_loop::file_drag::{Action, Event},

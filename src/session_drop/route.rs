@@ -64,6 +64,8 @@ impl Route {
                 }
                 if begin.x != 0
                     || begin.y != 0
+                    || begin.gesture != 0
+                    || begin.destination.as_ref().is_some_and(|p| !peer || (p.x, p.y) == (0, 0))
                     || begin.entries.is_empty()
                     || begin.entries.len() > MAX_ENTRIES
                     || begin

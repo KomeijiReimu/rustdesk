@@ -110,7 +110,7 @@ pub mod io_loop;
 pub(crate) mod recovery;
 pub mod screenshot;
 pub(crate) mod wan_route;
-#[cfg(any(all(windows, feature = "flutter"), test))]
+#[cfg(any(all(feature = "flutter", any(windows, target_os = "linux")), test))]
 pub mod windows_file_drag;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
@@ -3954,6 +3954,8 @@ impl LoginConfigHandler {
             lan_video_receipts: !self.lan_challenge.is_empty(),
             session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
                 && self.conn_type == ConnType::DEFAULT_CONN,
+            desktop_drop: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
+                && self.conn_type == ConnType::DEFAULT_CONN,
             suppress_auto_login_supported: self.conn_type == ConnType::DEFAULT_CONN,
             version: crate::VERSION.to_string(),
             os_login,
@@ -5150,7 +5152,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 pub enum Data {
     Close,
     LanVideoConsumed,
-    #[cfg(all(windows, feature = "flutter"))]
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     WindowsFileDrag(io_loop::file_drag::Event),
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDrop(crate::flutter_ffi::SessionID, crate::session_drop::Action),

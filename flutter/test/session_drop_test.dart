@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -7,22 +8,40 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
+import 'package:flutter_hbb/desktop/pages/server_page.dart' show CmDropSurface;
 import 'package:flutter_hbb/desktop/widgets/session_drop.dart';
 import 'package:flutter_hbb/desktop/widgets/windows_file_drop.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:flutter_hbb/main.dart' show hideCmWindow, showCmWindow;
 import 'package:flutter_hbb/models/chat_model.dart' show ChatModel;
 import 'package:flutter_hbb/models/input_model.dart' show InputModel;
 import 'package:flutter_hbb/models/model.dart'
     show CanvasModel, Display, FFI, FfiModel;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart' show Client, ServerModel;
-import 'package:flutter_hbb/models/state_model.dart' show stateGlobal;
 import 'package:flutter_test/flutter_test.dart' hide isLinux;
 import 'package:path/path.dart' as path;
+import 'package:provider/provider.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   double inputTime = 0;
   final cmDrops = <List>[];
+  final fileDrags = <List>[];
+  VoidCallback? onFileDrag;
+
+  @override
+  void sessionWindowsFileDrag({
+    required SessionID sessionId,
+    required int offerId,
+    required String action,
+    required int x,
+    required int y,
+    required List<String> paths,
+    dynamic hint,
+  }) {
+    fileDrags.add([sessionId, action, offerId, x, y, paths]);
+    onFileDrag?.call();
+  }
 
   @override
   Future<void> cmDrop({
@@ -35,6 +54,14 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String mainGetLocalOption({required String key, dynamic hint}) => 'Y';
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) => '';
+  @override
+  bool isDisableAb({dynamic hint}) => true;
+  @override
+  bool isDisableGroupPanel({dynamic hint}) => true;
+  @override
+  bool mainHideDock({dynamic hint}) => true;
   @override
   bool isIncomingOnly({dynamic hint}) => false;
   @override
@@ -109,14 +136,6 @@ Future<void> _drop(WidgetTester tester, Offset point, List<String> files,
   }
 }
 
-Future<void> _lifecycle(WidgetTester tester, AppLifecycleState state) async {
-  await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
-      SystemChannels.lifecycle.name,
-      SystemChannels.lifecycle.codec.encodeMessage(state.toString()),
-      null);
-  expect(tester.binding.lifecycleState, state);
-}
-
 void main() {
   late _Binding bridge;
   setUp(() {
@@ -125,8 +144,7 @@ void main() {
     platformFFI.setBindingForTesting(bridge);
   });
 
-  testWidgets(
-      'visible image accepts an external drag without OS focus; covered or blocked surfaces do not',
+  testWidgets('only a visible canvas forwards the global drop point and paths',
       (tester) async {
     final sent = <List>[];
     final remote = _Connection();
@@ -135,132 +153,80 @@ void main() {
     model.pi.displays.add(Display());
     model.pi.isSet.value = true;
     model.pi.platformAdditions['session_drop'] = true;
-    bool selected = true;
-    var blocked = false;
-    var checking = false;
     final session = SessionDrop(
-      peer: '123456789',
+      peer: 'canvas',
       dialogs: OverlayDialogManager(),
-      enabled: () => selected,
-      checkGesture: (start) {
-        checking = true;
-        return checkCmDropGesture(7, start, blocked: () => blocked);
-      },
-      onAction: (action, offer, paths) async =>
-          sent.add([action, offer, paths]),
+      enabled: () => model.acceptsSessionDrop,
+      onAction: (action, _, paths) async => sent.add([action, paths]),
     );
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(MaterialApp(
-      theme: MyTheme.lightTheme,
-      navigatorKey: globalKey,
-      home: Scaffold(
-          body: Stack(fit: StackFit.expand, children: [
-        SessionDropTarget(
-          session: SessionDrop(
-            peer: 'canvas',
-            dialogs: OverlayDialogManager(),
-            enabled: () => model.acceptsSessionDrop,
-            onAction: (_, __, paths) async => sent.add(['canvas', paths]),
-          ),
-          isCanvasPoint: (p) =>
-              remote.inputModel.windowsFileDropPoint(p) != null,
-          canvas: RawTouchGestureDetectorRegion(
-            ffi: remote,
-            child: RawPointerMouseRegion(
-              inputModel: remote.inputModel,
-              child: const SizedBox.expand(),
+    Future<void> render(bool forward) => tester.pumpWidget(MaterialApp(
+          home: Scaffold(body: Stack(fit: StackFit.expand, children: [
+            SessionDropTarget(
+              session: session,
+              onCanvasDrop: forward ? (p, paths) => sent.add([p, paths]) : null,
+              isCanvasPoint: (p) =>
+                  remote.inputModel.windowsFileDropPoint(p) != null,
+              canvas: RawTouchGestureDetectorRegion(
+                ffi: remote,
+                child: RawPointerMouseRegion(
+                  inputModel: remote.inputModel,
+                  child: const SizedBox.expand(),
+                ),
+              ),
             ),
-          ),
-        ),
-        Center(
-            child: SizedBox(
-                width: 260, child: SessionDropTarget(session: session))),
-      ])),
-    ));
-    final center =
-        tester.getCenter(find.text('Drop files to send to 123456789'));
-    final file = path.absolute('local file.txt');
-    Future<void> release(Offset point) async {
-      checking = false;
-      await _drop(tester, point, [file],
-          onHover: () => expect(checking, isFalse));
-    }
-
-    await release(const Offset(120, 120)); // Still waiting for the first frame.
+            const Center(
+              child: SizedBox.square(
+                  dimension: 100,
+                  child: Listener(behavior: HitTestBehavior.opaque)),
+            ),
+          ])),
+        ));
+    const point = Offset(120, 120);
+    final files = [path.absolute('local file.txt')];
+    await render(true);
+    await _drop(tester, point, files);
     model.waitForFirstImage.value = false;
-    await release(center);
+    await _drop(tester, const Offset(10, 10), files);
+    await _drop(tester, tester.getCenter(find.byType(Center).last), files);
     expect(sent, isEmpty);
-    selected = false;
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(sent, isEmpty);
-    selected = true;
-    await release(center);
-    blocked = true;
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(sent, isEmpty);
-    expect(session.dialogs.hasOpenDialogs.value, isFalse);
-    blocked = false;
-    await release(center);
-    bridge.inputTime = -1; // The CM pipe stopped responding during the guard.
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(sent, isEmpty);
-    bridge.inputTime = 0;
-    await release(center);
-    await tester.pump(const Duration(milliseconds: 120));
-    await tester.pumpAndSettle();
-    expect(sent, isEmpty);
-    expect(find.text('local file.txt'), findsOneWidget);
-    await _lifecycle(tester, AppLifecycleState.resumed);
-    await tester.tap(find.text('Send'));
-    await tester.pump(const Duration(milliseconds: 120));
-    await tester.pumpAndSettle();
-    await _lifecycle(tester, AppLifecycleState.inactive);
-    await release(const Offset(10, 10)); // Outside the image (title bar).
+    await _drop(tester, point, files, onHover: () => expect(sent, isEmpty));
+    await render(false);
+    await _drop(tester, point, files);
     expect(sent, [
-      [
-        'send',
-        '',
-        [file]
-      ]
-    ]);
-    expect(stateGlobal.isFocused.value, isFalse);
-    await release(const Offset(120, 120));
-    expect(sent.last, [
-      'canvas',
-      [file]
+      [point, files],
+      ['send', files],
     ]);
   });
 
-  testWidgets(
-      'only a selected, authorized reverse transfer keeps the CM visible',
+  testWidgets('only an active drag replaces the CM and sends to its own client',
       (tester) async {
-    const channel = MethodChannel('window_manager');
+    const native = MethodChannel('rustdesk/cm-drop-bar');
+    const wm = MethodChannel('window_manager');
     final messenger = tester.binding.defaultBinaryMessenger;
     final previous = desktopType;
     desktopType = DesktopType.cm;
-    final actions = <String>[];
-    var minimized = true;
-    var visible = true;
-    var windowError = false;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      if (windowError) throw PlatformException(code: 'window unavailable');
-      if (call.method == 'isMinimized') return minimized;
-      if (call.method == 'isVisible') return visible;
-      if (call.method == 'getOpacity') return 1.0;
-      actions.add(call.method);
-      if (call.method == 'restore') minimized = false;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(wm, (call) async {
+      calls.add(call.method);
       return null;
     });
-    addTearDown(() {
-      desktopType = previous;
-      messenger.setMockMethodCallHandler(channel, null);
+    messenger.setMockMethodCallHandler(native, (call) async {
+      calls.add('${call.method}:${call.arguments}');
+      return true;
     });
     final cm = _Connection();
     final model = cm.serverModel;
+    addTearDown(() {
+      model.dispose();
+      desktopType = previous;
+      messenger.setMockMethodCallHandler(wm, null);
+      messenger.setMockMethodCallHandler(native, null);
+    });
     void connect(int id, {bool ready = false}) {
       final client = Client(
-          id, true, false, false, 'A', '$id', true, false, false)
+          id, true, false, false, 'A', 'peer$id', true, false, false)
         ..file = true
         ..sessionDrop = ready
         ..sessionDropSend = ready;
@@ -270,270 +236,431 @@ void main() {
     connect(7);
     connect(8);
     await tester.pump();
-    final first = model.clients.first, second = model.clients.last;
-    const refused = [7, 'unavailable', '', []];
-    connect(7, ready: true);
-    await model.showSessionDropBar(first, select: true);
-    expect(actions, isEmpty, reason: 'hide_cm is not resolved yet');
-    expect(bridge.cmDrops, [refused]);
-    bridge.cmDrops.clear();
     model.hideCm = false;
-    expect(model.canUseSessionDrop(first), isFalse);
-    connect(8, ready: true);
-    await tester.pump();
-    expect(actions, ['restore']);
+    connect(7, ready: true);
     connect(8, ready: true);
     await tester.pump(const Duration(seconds: 4));
-    expect(actions, ['restore'], reason: 'no repeated focus or auto-minimize');
+    expect(calls, ['minimize']);
+    final selected = model.clients.last;
+    expect(model.canUseSessionDrop(selected), isTrue);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ChangeNotifierProvider.value(
+          value: model,
+          child: const CmDropSurface(child: Text('Connection controls')),
+        ),
+      ),
+    ));
+    expect(find.byType(SessionDropTarget), findsNothing);
+    final drag = {..._offer, 'state': 'drag'};
+    model.onSessionDrag(drag);
+    await tester.pump();
+    expect(find.text('Connection controls'), findsNothing);
+    expect(model.canUseSessionDrop(selected), isTrue);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 64);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pump();
+    final bar = find.text('Drop files to send to peer7');
+    await tester.tap(bar);
     expect(bridge.cmDrops, isEmpty);
-    first.keyboard = false;
-    await model.showSessionDropBar(first, select: true);
-    first.keyboard = true;
-    cm.dialogManager.hasOpenDialogs.value = true;
-    await model.showSessionDropBar(first, select: true);
-    cm.dialogManager.hasOpenDialogs.value = false;
-    expect(model.canUseSessionDrop(second), isTrue);
-    await model.showSessionDropBar(first, select: true);
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(model.canUseSessionDrop(first), isTrue);
-    expect(actions, ['restore']);
-    expect(bridge.cmDrops, [refused, refused], reason: 'permission and dialog');
-    model.hideCm = true;
-    minimized = true;
-    await model.showSessionDropBar(second, select: true);
-    expect(actions, ['restore']);
-    expect(model.canUseSessionDrop(first), isFalse);
-
-    bridge.cmDrops.clear();
-    model.hideCm = false;
-    minimized = false;
-    visible = false;
-    await model.showSessionDropBar(first, select: true);
-    expect(actions.last, 'show');
-    expect(bridge.cmDrops, [refused], reason: 'show left the window invisible');
-    windowError = true;
-    await model.showSessionDropBar(first);
-    expect(bridge.cmDrops, [refused], reason: 'readiness is not a request');
-    await model.showSessionDropBar(first, select: true);
-    expect(bridge.cmDrops, [refused, refused]);
-    final stale = model.showSessionDropBar(first, select: true);
-    model.clients[0] = Client.fromJson(first.toJson());
-    await stale;
-    expect(bridge.cmDrops, [refused, refused], reason: 'connection ID reused');
+    expect(cm.dialogManager.hasOpenDialogs.value, isFalse);
+    final files = [path.absolute('local file.txt'), path.absolute('folder')];
+    final point = tester.getCenter(bar);
+    await _drop(tester, point, files, onHover: () => expect(bridge.cmDrops, isEmpty));
+    await _drop(tester, point, files);
+    await tester.pump();
+    expect(bridge.cmDrops, [
+      [7, 'drag', _offer['offer'], files]
+    ]);
+    expect(calls, ['minimize', 'show:${_offer['offer']}', 'hide:${_offer['offer']}']);
+    tester.view.physicalSize = const Size(300, 490);
+    await tester.pump();
+    expect(find.text('Connection controls'), findsOneWidget);
+    expect(find.byType(SessionDropTarget), findsNothing);
   });
 
-  testWidgets(
-      'a covered CM bar admits only a proposal through its own pointer guard',
+  testWidgets('legacy show restores the CM and requires a separate local Send',
       (tester) async {
-    final guard = GlobalKey();
-    var blocked = true;
-    final sent = <String>[];
+    const wm = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final previous = desktopType;
+    desktopType = DesktopType.cm;
+    final cm = _Connection();
+    final model = cm.serverModel;
+    var minimized = true;
+    var visible = true;
+    messenger.setMockMethodCallHandler(wm, (call) async {
+      if (call.method == 'isMinimized') return minimized;
+      if (call.method == 'restore') minimized = false;
+      if (call.method == 'isVisible') return visible;
+      if (call.method == 'getOpacity') return 1.0;
+      return null;
+    });
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(300, 490);
+    addTearDown(() {
+      model.dispose();
+      desktopType = previous;
+      messenger.setMockMethodCallHandler(wm, null);
+      tester.view.reset();
+    });
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    for (final id in [7, 8]) {
+      final client = Client(id, true, false, false, 'A', 'peer$id', true, false, false)
+        ..file = true
+        ..sessionDrop = true
+        ..sessionDropSend = true;
+      model.addConnection({'client': jsonEncode(client.toJson())});
+    }
+    await tester.pump();
+    Future<void> show() => model.showLegacySendBar(7, (client, tag) => SessionDrop(
+          peer: client.peerId,
+          dialogs: cm.dialogManager,
+          enabled: () => model.canUseSessionDrop(client),
+          sendAllowed: () => client.sessionDropSend,
+          checkGesture: (start) => checkCmDropGesture(client.id, start,
+              blocked: () => false),
+          onAction: (action, offer, paths) => bridge.cmDrop(
+              connId: client.id, action: action, offer: offer, paths: paths),
+        ).showLegacyBar(tag));
+    await show();
+    expect(bridge.cmDrops.single, [7, 'unavailable', '', []]);
+    expect(minimized, isTrue);
+    model.hideCm = false;
+    visible = false;
+    await show();
+    expect(bridge.cmDrops.last, [7, 'unavailable', '', []]);
+    expect(bridge.cmDrops, hasLength(2));
+    bridge.cmDrops.clear();
+    visible = true;
+    minimized = true;
+    final files = [path.absolute('report.txt')];
+    for (final (local, state) in const [
+      (false, AppLifecycleState.resumed),
+      (true, AppLifecycleState.inactive),
+      (true, AppLifecycleState.resumed),
+    ]) {
+      unawaited(show());
+      await tester.pumpAndSettle();
+      expect(minimized, isFalse);
+      final bar = find.text('Drop files to send to peer7');
+      expect(bar, findsOneWidget);
+      bridge.inputTime = DateTime.now().millisecondsSinceEpoch.toDouble();
+      await _drop(tester, tester.getCenter(bar), files);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump(const Duration(milliseconds: 121));
+      await tester.pumpAndSettle();
+      expect(find.text('Send files to peer7?'), findsOneWidget);
+      expect(find.text('report.txt'), findsOneWidget);
+      expect(bridge.cmDrops, isEmpty);
+      await messenger.handlePlatformMessage(SystemChannels.lifecycle.name,
+          SystemChannels.lifecycle.codec.encodeMessage(state.toString()), null);
+      expect(tester.binding.lifecycleState, state);
+      bridge.inputTime = local ? 0 : DateTime.now().millisecondsSinceEpoch.toDouble();
+      await tester.tap(find.text('Send'));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      if (!local || state != AppLifecycleState.resumed) {
+        expect(bridge.cmDrops, isEmpty);
+      }
+    }
+    expect(bridge.cmDrops.single, [7, 'send', '', files]);
+  });
+
+  testWidgets('late native replies and stale drag ends cannot rebind a drop',
+      (tester) async {
+    const channel = MethodChannel('rustdesk/cm-drop-bar');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final previous = desktopType;
+    desktopType = DesktopType.cm;
+    final cm = _Connection();
+    final model = cm.serverModel;
+    final client = Client(7, true, false, false, 'A', 'peer', true, false, false)
+      ..file = true
+      ..sessionDrop = true
+      ..sessionDropSend = true;
+    model.clients.add(client);
+    final firstShow = Completer<bool>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add('${call.method}:${call.arguments}');
+      if (call.method == 'show' && call.arguments == '1') return firstShow.future;
+      return call.arguments != '4';
+    });
+    addTearDown(() {
+      model.dispose();
+      desktopType = previous;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    void drag(String token, {String state = 'drag', String id = '7'}) =>
+        model.onSessionDrag({'id': id, 'offer': token, 'state': state});
+    drag('1');
+    model.hideCm = false;
+    drag('0');
+    drag('1', id: '8');
+    client.keyboard = false;
+    drag('1');
+    client.keyboard = true;
+    expect(model.sessionDropBarActive, isFalse);
+    drag('1');
+    await tester.pump();
+    final first = model.sessionDropBar!;
+    expect(model.canDropOnBar(first), isFalse);
+    drag('2');
+    drag('1', state: 'drag_end');
+    firstShow.complete(true);
+    await tester.pump();
+    expect(calls, ['show:1', 'hide:1', 'show:2']);
+    expect(model.canDropOnBar(first), isFalse);
+    expect(model.canDropOnBar(model.sessionDropBar!), isTrue);
+    cm.dialogManager.hasOpenDialogs.value = true;
+    await tester.pump();
+    expect(calls.last, 'hide:2');
+    cm.dialogManager.hasOpenDialogs.value = false;
+    drag('3');
+    await tester.pump();
+    model.clients[0] = Client.fromJson(client.toJson());
+    expect(model.canDropOnBar(model.sessionDropBar!), isFalse);
+    drag('3', state: 'drag_end');
+    await tester.pump();
+    expect(calls.last, 'hide:3');
+    drag('4');
+    await tester.pump();
+    expect(model.sessionDropBarActive, isFalse);
+  });
+
+  testWidgets('controller offers open one folder picker and save directly',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      builder: BotToastInit(),
+      home: const Scaffold(),
+    ));
+    final sent = <List>[];
+    final folder = path.absolute('chosen');
+    var choice = Completer<String?>();
+    int picks = 0;
+    int round = 1;
+    var enabled = true;
+    final session = SessionDrop(
+      peer: 'A',
+      dialogs: OverlayDialogManager(),
+      enabled: () => enabled,
+      recoveryRound: () => round,
+      chooseFiles: () async {
+        round++;
+        return FilePickerResult(
+            [PlatformFile(name: 'a', path: path.absolute('a'), size: 1)]);
+      },
+      chooseDirectory: () {
+        picks++;
+        return choice.future;
+      },
+      onAction: (action, offer, paths) async => sent.add([action, offer, paths]),
+    );
+    session.update(_offer);
+    session.update(_offer);
+    expect(picks, 1);
+    expect(session.dialogs.hasOpenDialogs.value, isFalse);
+    choice.complete(folder);
+    await tester.pump();
+    session.update(_offer);
+    expect(picks, 1);
+    for (final answer in [null, 'relative']) {
+      choice = Completer<String?>();
+      session.update({..._offer, 'offer': '$picks'});
+      choice.complete(answer);
+      await tester.pump();
+    }
+    choice = Completer<String?>();
+    session.update({..._offer, 'offer': '3'});
+    await tester.pump(const Duration(minutes: 2));
+    choice.complete(folder);
+    await tester.pump();
+    choice = Completer<String?>();
+    session.update({..._offer, 'offer': '4'});
+    session.update({..._offer, 'offer': '4', 'state': 'cancelled'});
+    choice.complete(folder);
+    await tester.pumpAndSettle();
+    choice = Completer<String?>();
+    session.update({..._offer, 'offer': '5'});
+    round++;
+    choice.complete(folder);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    choice = Completer<String?>();
+    session.update({..._offer, 'offer': '6'});
+    enabled = false;
+    session.update({..._offer, 'offer': '7'});
+    enabled = true;
+    choice.complete(folder);
+    await tester.pump();
+    session.pickFiles();
+    await tester.pump();
+    expect(sent, [
+      ['save', _offer['offer'], [folder]],
+      ['cancel', '1', []],
+      ['cancel', '2', []],
+      ['cancel', '3', []],
+      ['cancel', '7', []],
+    ]);
+    session.dispose();
+  });
+
+  testWidgets('progress and cancel stay bound to the active transfer',
+      (tester) async {
+    final sent = <List>[];
     final session = SessionDrop(
       peer: 'A',
       dialogs: OverlayDialogManager(),
       enabled: () => true,
-      checkGesture: (start) =>
-          checkCmDropGesture(7, start, blocked: () => blocked),
-      onAction: (action, _, __) async => sent.add(action),
+      onAction: (action, offer, paths) async => sent.add([action, offer, paths]),
     );
-    Future<void> render({bool covered = false}) => tester.pumpWidget(MaterialApp(
-          navigatorKey: globalKey,
-          theme: MyTheme.lightTheme,
-          home: Scaffold(body: Stack(fit: StackFit.expand, children: [
-            MouseRegion(
-              key: guard,
-              child: AbsorbPointer(
-                absorbing: blocked,
-                child: Center(
-                  child: SizedBox(
-                    width: 270,
-                    child: SessionDropTarget(
-                      session: session,
-                      blockedPage: () => guard.currentContext?.findRenderObject(),
-                      checkProposal: (_) async => CmDropGesture.remote,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            if (covered) const Listener(behavior: HitTestBehavior.opaque),
-          ])),
-        ));
-    await render(covered: true);
-    final bar = tester.getCenter(find.text('Local confirmation required'));
-    Future<void> drop(Offset point) async {
-      await _drop(tester, point, [path.absolute('report.txt')]);
-      await tester.pump(const Duration(milliseconds: 121));
-      await tester.pumpAndSettle();
-    }
-
-    await drop(bar);
-    expect(find.text('Send'), findsNothing);
-    await render();
-    await drop(const Offset(5, 5));
-    expect(find.text('Send'), findsNothing);
-    await drop(bar);
-    expect(
-        find.text('Confirm on this computer. Remote clicks cannot send files.'),
-        findsOneWidget);
-    await tester.tap(find.text('Send'));
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(sent, isEmpty);
-    blocked = false;
-    await _lifecycle(tester, AppLifecycleState.resumed);
-    await tester.tap(find.text('Send'));
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(sent, ['send']);
-  });
-
-  testWidgets(
-      'CM drop requires a separate local click for exactly this request',
-      (tester) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(300, 490);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    const guard = Duration(milliseconds: 120);
-    final sent = <List>[];
-    final checks = <int>[];
-    final files =
-        List.generate(12, (i) => path.absolute('private dir', 'item $i'));
-    var client = Object();
-    var allowed = true;
-    final session = SessionDrop(
-      peer: '987654321',
-      dialogs: OverlayDialogManager(),
-      enabled: () => true,
-      sendAllowed: () => allowed,
-      checkGesture: (start) {
-        checks.add(start);
-        return checkCmDropGesture(7, start, blocked: () => false);
-      },
-      onAction: (action, offer, paths) async =>
-          sent.add([action, offer, paths]),
-    );
-    Future<void> render() => tester.pumpWidget(MaterialApp(
-          navigatorKey: globalKey,
-          theme: MyTheme.lightTheme,
-          builder: BotToastInit(),
-          home: Scaffold(
-              body: Center(
-            child: SessionDropTarget(key: ObjectKey(client), session: session),
-          )),
-        ));
-    await render();
-    await _lifecycle(tester, AppLifecycleState.resumed);
-    final center =
-        tester.getCenter(find.text('Drop files to send to 987654321'));
-    final send = find.text('Send');
-    Future<void> request({double? input}) async {
-      await _drop(tester, center, files);
-      bridge.inputTime =
-          input ?? DateTime.now().millisecondsSinceEpoch.toDouble();
-      await tester.pump(guard);
-      await tester.pump(const Duration(milliseconds: 121));
-      await tester.pumpAndSettle();
-      expect(sent, isEmpty);
-      expect(send, input == null ? findsOneWidget : findsNothing);
-      bridge.inputTime = 0;
-    }
-
-    for (final time in [-1.0, double.nan, double.infinity, double.maxFinite]) {
-      await request(input: time);
-    }
-    await request();
-    expect(find.text('Send files to 987654321?'), findsOneWidget);
-    expect(find.textContaining('private dir'), findsNothing);
-    await tester.ensureVisible(find.text('item 11'));
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pump(guard);
-    expect(sent, isEmpty);
-    final stale = tester
-        .widget<ElevatedButton>(find.widgetWithText(ElevatedButton, 'Send'))
-        .onPressed!;
-    await tester.tap(send);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: session.buildProgress()),
+    ));
+    session.update({..._offer, 'state': 'receiving'});
+    session.update({..._offer, 'state': 'progress', 'transferred': '1024'});
+    session.update({..._offer, 'state': 'progress', 'offer': '1', 'transferred': '0'});
+    await tester.pump();
+    final progress = find.byType(LinearProgressIndicator);
+    expect(tester.widget<LinearProgressIndicator>(progress).value, 0.5);
+    expect(find.text('1.00 KB / 2.00 KB'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
-    await tester.pump(guard);
-    await tester.pumpAndSettle();
-    expect(send, findsNothing);
-
-    await request();
-    stale(); // A previous request had the same peer and names.
-    await tester.pump(guard);
-    expect(sent, isEmpty);
-    await tester.pump(const Duration(minutes: 1));
-    await tester.pumpAndSettle();
-    expect(send, findsNothing);
-
-    await request();
-    await tester.tap(send);
-    client = Object(); // The selected connection changed during the IPC check.
-    await render();
-    await tester.pump(guard);
-    await tester.pumpAndSettle();
-    expect(send, findsNothing);
-
-    await request();
-    await tester.tap(send);
-    allowed = false;
-    await tester.pump(guard);
-    await tester.pumpAndSettle();
-    allowed = true;
-    await request();
-    final shownAt = DateTime.now().millisecondsSinceEpoch;
-    await tester.tap(send);
-    bridge.inputTime = -1;
-    await tester.pump(guard);
-    expect(send, findsOneWidget);
-    expect(sent, isEmpty);
-    final cutoff = checks.last;
-
-    // The input is after the dialog appeared but older than the guard when
-    // the click callback runs. pump() alone does not advance DateTime.now().
-    bridge.inputTime = (DateTime.now().millisecondsSinceEpoch + 1).toDouble();
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 200)));
-    expect(bridge.inputTime, greaterThan(shownAt));
-    expect(DateTime.now().millisecondsSinceEpoch - bridge.inputTime,
-        greaterThan(guard.inMilliseconds));
-    await tester.tap(send);
-    await tester.pump(guard);
-    await tester.pumpAndSettle();
-    expect(sent.length, 0, reason: 'Delayed remote click must not send');
-    expect(checks.last, cutoff);
-    expect(cutoff, lessThanOrEqualTo(shownAt));
-    expect(send, findsNothing);
-    expect(find.textContaining('Remote input detected.'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 4));
-    await tester.pumpAndSettle();
-
-    for (final state in [
-      AppLifecycleState.inactive,
-      AppLifecycleState.hidden
-    ]) {
-      await request();
-      await tester.tap(send);
-      await _lifecycle(tester, state);
-      await tester.pump(guard);
-      await _lifecycle(tester, AppLifecycleState.resumed);
-      await tester.pumpAndSettle();
-      expect(sent, isEmpty);
-      expect(send, findsNothing);
-    }
-
-    await request();
-    await tester.tap(send);
-    await tester.tap(send);
-    await tester.pump(guard);
-    await tester.pumpAndSettle();
+    await tester.pump();
+    expect(progress, findsNothing);
     expect(sent, [
-      ['send', '', files]
+      ['cancel', _offer['offer'], []]
     ]);
-    expect(send, findsNothing);
+    session.update({..._offer, 'state': 'sending', 'offer': '2'});
+    await tester.pump();
+    expect(progress, findsOneWidget);
+    session.dispose();
+    await tester.pump();
+    expect(progress, findsNothing);
   });
 
-  testWidgets(
-      'showing the remote bar requests no files and reports refusal',
+  testWidgets('OLE hover and early end stay separate from transfer progress',
+      (tester) async {
+    final remote = _Connection();
+    final model = remote.ffiModel;
+    final feedback = <List>[];
+    final session = SessionDrop(
+      peer: 'A',
+      dialogs: remote.dialogManager,
+      enabled: () => true,
+      onAction: (_, __, ___) async => fail('Unexpected session action'),
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: session.buildProgress()),
+    ));
+    model.onWindowsFileDrag =
+        (id, state, error) => feedback.add([id, state, error]);
+    model.onWindowsFileProgress = session.updateWindowsFileDrag;
+    final handle = model.startEventListener(remote.sessionId, 'A');
+    const drag = {'name': 'file_drag', 'offer_id': '42'};
+    for (final state in ['copy', 'none']) {
+      await handle({...drag, 'state': state});
+    }
+    await handle({...drag, 'state': 'end', 'error': 'Rejected'});
+    await handle({...drag, 'state': 'progress', 'bytes': '4', 'transferred': '1'});
+    final other = model.startEventListener(
+        SessionID('00000000-0000-4000-8000-000000000001'), 'A');
+    await other({...drag, 'state': 'sending'});
+    await tester.pump();
+    final progress = find.byType(LinearProgressIndicator);
+    expect(progress, findsNothing);
+    await handle({...drag, 'state': 'sending'});
+    await tester.pump();
+    expect(tester.widget<LinearProgressIndicator>(progress).value, isNull);
+    for (final counters in [
+      {'bytes': '0', 'transferred': '0'},
+      {'bytes': '4', 'transferred': '1', 'indeterminate': 'true'},
+    ]) {
+      await handle({...drag, 'state': 'progress', ...counters});
+      await tester.pump();
+      expect(tester.widget<LinearProgressIndicator>(progress).value, isNull);
+      expect(find.textContaining(' / '), findsNothing);
+    }
+    await handle({...drag, 'state': 'end', 'error': 'Interrupted'});
+    await tester.pump();
+    expect(progress, findsNothing);
+    expect(feedback, [
+      [42, 'copy', ''],
+      [42, 'none', ''],
+      [42, 'end', 'Rejected'],
+      [42, 'end', 'Interrupted'],
+    ]);
+    session.dispose();
+  });
+
+  testWidgets('OLE cancel targets its owner alongside a reverse session drop',
+      (tester) async {
+    final remote = _Connection();
+    final model = remote.ffiModel;
+    final sent = <List>[];
+    var selected = true;
+    final session = SessionDrop(
+      peer: 'A',
+      dialogs: remote.dialogManager,
+      enabled: () => true,
+      windowsDropEnabled: () => selected,
+      onAction: (action, offer, paths) async => sent.add([action, offer, paths]),
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: session.buildProgress()),
+    ));
+    model.onWindowsFileProgress = session.updateWindowsFileDrag;
+    model.onSessionDrop = session.update;
+    final handle = model.startEventListener(remote.sessionId, 'A');
+    const drag = {'name': 'file_drag', 'offer_id': '42', 'bytes': '4096'};
+    final reverse = {..._offer, 'offer': '42'};
+    await handle({...reverse, 'state': 'receiving'});
+    await handle({...reverse, 'state': 'progress', 'transferred': '1024'});
+    await handle({...drag, 'state': 'sending', 'transferred': '0'});
+    await handle({...drag, 'state': 'progress', 'transferred': '1024'});
+    await handle({...drag, 'state': 'end', 'offer_id': '41'});
+    await tester.pump();
+    final progress = find.byType(LinearProgressIndicator);
+    expect(tester.widgetList<LinearProgressIndicator>(progress).map((p) => p.value),
+        [0.25, 0.5]);
+    final cancel = find.widgetWithText(TextButton, 'Cancel');
+    final stale = tester.widget<TextButton>(cancel.first).onPressed!;
+    selected = false;
+    stale();
+    expect(bridge.fileDrags, isEmpty);
+    selected = true;
+    bridge.onFileDrag = () {
+      unawaited(handle({...drag, 'state': 'end'}));
+      unawaited(handle({...drag, 'state': 'sending', 'offer_id': '43'}));
+    };
+    await tester.tap(cancel.first);
+    await tester.pump();
+    stale();
+    expect(progress, findsNWidgets(2));
+    expect(bridge.fileDrags, [
+      [remote.sessionId, 'cancel', 42, 0, 0, []]
+    ]);
+    expect(sent, isEmpty);
+    await tester.tap(cancel.last);
+    await tester.pump();
+    expect(sent, [
+      ['cancel', '42', []]
+    ]);
+    bridge.onFileDrag = session.dispose;
+    await tester.tap(cancel);
+    await handle({...drag, 'state': 'sending'});
+    await tester.pump();
+    expect(progress, findsNothing);
+    expect(bridge.fileDrags.last, [remote.sessionId, 'cancel', 43, 0, 0, []]);
+  });
+
+  testWidgets('send bar guidance and requests match the remote capability',
       (tester) async {
     await tester.pumpWidget(MaterialApp(
       builder: BotToastInit(),
@@ -547,12 +674,23 @@ void main() {
       enabled: () => true,
       onAction: (action, offer, paths) async => sent.add([action, offer, paths]),
     );
+    const automaticTip = 'Drag files on the remote desktop. Drop them on the '
+        'send bar that appears, then choose a folder on this device.';
+    expect(remoteSendBarTooltip(automatic: true),
+        'How to receive files\n$automaticTip');
+    await session.showRemoteSendBar(automatic: true);
+    await tester.pumpAndSettle();
+    expect(sent, isEmpty);
+    expect(find.textContaining(automaticTip), findsOneWidget);
+    expect(find.textContaining('Someone there must confirm'), findsNothing);
+    expect(remoteSendBarTooltip(automatic: false),
+        startsWith('Show remote send bar\nDrop files on the send bar'));
     await session.showRemoteSendBar();
     await tester.pumpAndSettle();
+    expect(find.textContaining('Someone there must confirm'), findsOneWidget);
     expect(sent, [
       ['show', '', []]
     ]);
-    expect(find.textContaining('Someone there must confirm.'), findsOneWidget);
     session.update({'id': '7', 'state': 'unavailable', 'offer': '0'});
     await tester.pumpAndSettle();
     expect(find.textContaining('The remote send bar is unavailable.'),
@@ -589,7 +727,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       navigatorKey: globalKey,
       builder: BotToastInit(),
-      home: Scaffold(body: SessionDropTarget(session: session)),
+      home: const Scaffold(),
     ));
     Future<void> checkInput() async {
       await tester.pump();
@@ -597,18 +735,14 @@ void main() {
     }
 
     bridge.inputTime = DateTime.now().millisecondsSinceEpoch.toDouble();
-    await tester.tap(find.text('Drop files to send to 123'));
+    session.pickFiles();
     await checkInput();
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Remote clicks cannot send files.'), findsOneWidget);
     expect(picks, 0);
     for (final time in [-1.0, double.nan, double.infinity, double.maxFinite]) {
       bridge.inputTime = time;
       session.pickFiles();
       await checkInput();
     }
-    await tester.pump(const Duration(seconds: 4));
-    await tester.pumpAndSettle();
     expect(picks, 0);
     for (final noReply in [false, true]) {
       bridge.inputTime = 0;
@@ -692,6 +826,7 @@ void main() {
       dialogs: cm.dialogManager,
       enabled: () => client.sessionDrop && client.file && client.keyboard,
       sendAllowed: () => client.sessionDropSend,
+      checkGesture: (_) async => CmDropGesture.local,
       chooseDirectory: () async => ++picks == 1 ? null : folder,
       onAction: (action, offer, paths) async =>
           sent.add([action, offer, paths]),
@@ -726,43 +861,13 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('neither local picker can submit into a reconnected session',
-      (tester) async {
-    await tester.pumpWidget(
-        MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
-    var round = 1;
-    final sent = <String>[];
-    final session = SessionDrop(
-      peer: '123',
-      dialogs: OverlayDialogManager(),
-      enabled: () => true,
-      recoveryRound: () => round,
-      chooseFiles: () async {
-        round++;
-        return FilePickerResult(
-            [PlatformFile(name: 'a', path: path.absolute('a'), size: 1)]);
-      },
-      chooseDirectory: () async {
-        round++;
-        return path.absolute('folder');
-      },
-      onAction: (action, _, __) async => sent.add(action),
-    );
-    session.pickFiles();
-    await tester.pump();
-    session.update({..._offer, 'id': ''});
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Accept'));
-    await tester.pumpAndSettle();
-    expect(round, 3);
-    expect(sent, isEmpty);
-  });
-
   testWidgets(
       'Windows to Linux keeps hover local and commits once to the original tab only',
       (tester) async {
     const channel = MethodChannel('rustdesk/remote-file-drop');
     const files = [r'C:\chosen.txt'];
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.resetDevicePixelRatio);
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (_) async => null);
     final sent = <List>[];
@@ -772,8 +877,8 @@ void main() {
         (i) => WindowsFileDrop(
               enabled: () => false,
               sessionDropEnabled: () => selected == i,
-              sendSessionDrop: (paths) => sent.add([i, paths]),
-              mapPoint: (p) => Point(p.dx, p.dy),
+              sendSessionDrop: (x, y, paths) => sent.add([i, x, y, paths]),
+              mapPoint: (p) => Point(p.dx + 100, p.dy + 200),
               send: (_, __, ___, ____, _____) =>
                   fail('Unexpected Explorer offer'),
               showError: fail,
@@ -798,8 +903,8 @@ void main() {
           channel.codec.encodeMethodCall(MethodCall(action, [
             gesture,
             point,
-            20,
-            20,
+            point == 5 ? 44 : 20,
+            point == 5 ? 62 : 20,
             if (action == 'enter') files,
           ])),
           null);
@@ -818,7 +923,34 @@ void main() {
     await event('commit', 3, 5);
     await event('commit', 3, 5);
     expect(sent, [
-      [1, files]
+      [1, 122, 231, files]
     ]);
   });
+
+  testWidgets('Linux CM refresh tolerates only a destroyed window', (tester) async {
+    const channel = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final previous = desktopType;
+    desktopType = DesktopType.cm;
+    addTearDown(() {
+      desktopType = previous;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    await initGlobalFFI();
+    var failAt = '';
+    var code = 'window_destroyed';
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == failAt) throw PlatformException(code: code);
+      if (call.method == 'getOpacity') return 1.0;
+      return false;
+    });
+    await hideCmWindow(isStartup: true);
+    failAt = 'getOpacity';
+    await showCmWindow();
+    await hideCmWindow();
+    failAt = 'setOpacity';
+    await hideCmWindow();
+    code = 'other_error';
+    await expectLater(hideCmWindow(), throwsA(isA<PlatformException>()));
+  }, skip: !isLinux);
 }

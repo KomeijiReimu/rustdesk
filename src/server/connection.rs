@@ -1107,6 +1107,8 @@ impl Connection<'_> {
                             }
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        ipc::Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim } => conn.claim_drop_gesture(token),
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         ipc::Data::SessionDropFrame { frame } => {
                             if !conn.route_session_drop(frame, false).await { break; }
                         }
@@ -2461,6 +2463,9 @@ impl Connection<'_> {
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         if self.supports_session_drop() {
             platform_additions.insert("session_drop".into(), json!(true));
+            if self.lr.desktop_drop {
+                platform_additions.insert("desktop_drop".into(), json!(true));
+            }
             if self.supports_session_drop_show() {
                 platform_additions.insert("session_drop_show".into(), json!(true));
             }
@@ -2970,7 +2975,8 @@ impl Connection<'_> {
 
     #[cfg(windows)]
     fn supports_file_drag(&self) -> bool {
-        self.authorized && self.is_authed_remote_conn() && self.lr.my_platform == "Windows"
+        self.authorized && self.is_authed_remote_conn() && self.stream.is_secured()
+            && (self.lr.my_platform == "Windows" || (self.lr.desktop_drop && self.lr.my_platform == "Linux"))
     }
 
     #[cfg(windows)]
@@ -3993,6 +3999,8 @@ impl Connection<'_> {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        self.drop_mouse(&me);
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -4132,6 +4140,8 @@ impl Connection<'_> {
                         return true;
                     }
                     if self.peer_keyboard_enabled() {
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if me.down || me.press { self.end_drop_gesture(); }
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
 
@@ -6283,6 +6293,8 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+        self.end_drop_gesture();
         #[cfg(windows)]
         {
             self.cancel_file_drag();
@@ -7467,6 +7479,13 @@ async fn start_ipc(
                     Ok(Some(data)) => {
                         match data {
                             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            ipc::Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim } => {
+                                if !file_cm { bail!("Unverified session drop CM"); }
+                                tx_from_cm.send(Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim })?;
+                            }
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                            ipc::Data::SessionDropGesture { .. } => bail!("Invalid session drop direction"),
+                            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                             ipc::Data::SessionDropFrame { .. } => {
                                 if !file_cm { bail!("Unverified session drop CM"); }
                                 let frame = stream.next_session_drop().await?;
@@ -7543,6 +7562,8 @@ async fn start_ipc(
                             file_cm = ipc::verified_file_cm(&stream);
                             if !file_cm { continue; }
                         }
+                        #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                        if !file_cm && matches!(data, Data::SessionDropGesture { .. }) { continue; }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !file_cm && matches!(data, Data::SessionDropShow) {
                             tx_from_cm.send(Data::SessionDropUnavailable)?;
@@ -8011,6 +8032,8 @@ mod raii {
                 sender,
                 printer,
             });
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+            if conn_type == AuthConnType::Remote { session_drop::remote_joined(); }
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();

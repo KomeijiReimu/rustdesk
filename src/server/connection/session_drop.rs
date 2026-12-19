@@ -3,11 +3,15 @@ use crate::session_drop::{cancel, route::Route};
 use base::{config::keys::OPTION_ONE_WAY_FILE_TRANSFER, message_proto::{FileDrag, Message}};
 use std::time::{Duration, Instant};
 
+mod gesture;
+pub(super) use gesture::remote_joined;
+
 #[derive(Default)]
 pub(super) struct State {
     route: Route,
     last_progress: Option<Instant>,
     last_show: Option<Instant>,
+    gestures: gesture::Gestures,
 }
 
 fn one_way() -> bool {
@@ -46,6 +50,7 @@ impl Connection<'_> {
             .session_drop
             .last_show
             .is_some_and(|time| time.elapsed() < Duration::from_secs(3))
+            || self.lr.desktop_drop
             || !self.authorized
             || !self.can_drop()
             || !self.supports_session_drop_show()
@@ -77,8 +82,10 @@ impl Connection<'_> {
             && !self.closed && !self.tx_to_cm.is_closed() && self.supports_session_drop()
     }
 
-    pub(super) fn drop_expired(&self) -> bool {
+    pub(super) fn drop_expired(&mut self) -> bool {
+        self.expire_drop_gesture();
         self.session_drop.route.active().is_some() && (!self.can_drop()
+            || !self.drop_owner_current()
             || self.session_drop.route.reverse() && one_way()
             || self.session_drop.last_progress.is_some_and(|time| time.elapsed() >= Duration::from_secs(120))
             || !interactive())
@@ -95,15 +102,21 @@ impl Connection<'_> {
     }
 
     pub(super) async fn cancel_session_drop(&mut self) -> bool {
+        self.end_drop_gesture();
+        self.session_drop.gestures = Default::default();
         let Some(id) = self.session_drop.route.finish() else { return true };
         self.send_to_cm(Data::SessionDropFrame { frame: cancel(id) });
         self.drop_to_peer(cancel(id)).await
     }
 
-    pub(super) async fn route_session_drop(&mut self, frame: FileDrag, peer: bool) -> bool {
+    pub(super) async fn route_session_drop(&mut self, mut frame: FileDrag, peer: bool) -> bool {
         let id = frame.offer_id;
         if id == 0 || !self.supports_session_drop() { return true; }
-        let valid = self.can_drop() && (!frame.has_begin() || interactive());
+        let valid = self.can_drop() && if frame.has_begin() {
+            self.session_drop.route.active().is_none() && interactive() && self.bind_drop_offer(&mut frame, peer)
+        } else {
+            self.drop_owner_current()
+        };
         if valid {
             match self.session_drop.route.accept(&frame, peer, one_way()) {
                 Ok(true) => {
