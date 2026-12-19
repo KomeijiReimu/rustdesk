@@ -87,6 +87,17 @@ struct Report {
     host: Option<(Host, u32)>,
 }
 
+#[cfg(feature = "flutter")]
+#[derive(Debug, Default)]
+pub(crate) struct Timing {
+    pub tcp_rtt_ms: u32,
+    pub host_tcp_rtt_ms: u32,
+    pub encode_us: u32,
+    pub queue_us: u32,
+    pub decode_us: u32,
+    pub write_us: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Controller {
     route: &'static str,
@@ -140,6 +151,32 @@ impl Controller {
             delay_ms: (previous.is_some() || delay_ms != 0).then_some(delay_ms),
             host,
         });
+    }
+
+    #[cfg(feature = "flutter")]
+    pub fn timing(
+        &self,
+        now: Instant,
+        controller_rtt_ms: Option<u32>,
+        samples: &[Sample],
+    ) -> Timing {
+        let (host, host_tcp_rtt_ms) = self.reports[0]
+            .filter(|r| now - r.received < Duration::from_secs(3))
+            .and_then(|r| r.host)
+            .unwrap_or_default();
+        let mut timing = Timing {
+            tcp_rtt_ms: controller_rtt_ms.unwrap_or_default(),
+            host_tcp_rtt_ms,
+            encode_us: host.encode_us,
+            queue_us: host.queue_us,
+            write_us: host.write_us,
+            ..Default::default()
+        };
+        for sample in samples {
+            timing.encode_us = timing.encode_us.max(sample.encode_us);
+            timing.decode_us = timing.decode_us.max(sample.decode_us);
+        }
+        timing
     }
 
     pub fn incident(
@@ -277,6 +314,34 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn timing_uses_latest_fresh_host_report_and_display_peaks() {
+        let mut c = Controller::default();
+        let mut host = Host::default();
+        host.sent(20, Duration::from_micros(30), Duration::from_micros(40));
+        c.test_delay(200, Some((host, 90)));
+        c.test_delay(100, Some((host, 10)));
+        let now = c.reports[0].unwrap().received;
+        let mut display = Display::default();
+        display.received(15);
+        let first = display.sample(0, 0);
+        display.decoder.decoded(Duration::from_micros(50));
+        let samples = [first, display.sample(1, 0)];
+        let t = c.timing(now, Some(5), &samples);
+        assert_eq!((t.tcp_rtt_ms, t.host_tcp_rtt_ms), (5, 10));
+        assert_eq!(
+            (t.encode_us, t.queue_us, t.write_us, t.decode_us),
+            (20, 30, 40, 50)
+        );
+        let t = c.timing(now + Duration::from_secs(3), None, &samples);
+        assert_eq!(
+            (t.tcp_rtt_ms, t.host_tcp_rtt_ms, t.queue_us, t.write_us),
+            (0, 0, 0, 0)
+        );
+        assert_eq!((t.encode_us, t.decode_us), (15, 50));
+    }
 
     #[test]
     fn only_sustained_network_delay_suggests_a_new_route_once() {

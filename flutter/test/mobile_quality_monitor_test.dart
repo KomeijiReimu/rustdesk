@@ -203,6 +203,34 @@ void main() {
     expect(tester.getRect(badge).right, lessThanOrEqualTo(240));
   });
 
+  testWidgets('mobile separates relay RTT from app delay and detailed peaks',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(240, 520);
+    addTearDown(tester.view.reset);
+    session.ffiModel.direct = false;
+    session.ffiModel.cachedPeerData.streamType = 'Relay/WebSocket';
+    session.qualityMonitorModel.data.fps = '0';
+    session.qualityMonitorModel.updateQualityStatus({
+      'tcp_rtt_ms': '9', 'host_tcp_rtt_ms': '14',
+      'queue_us': '23', 'decode_us': '4500',
+    });
+    await mount(tester);
+    expect(find.textContaining('App delay 18 ms'), findsOneWidget);
+    expect(find.textContaining('Local ↔ relay RTT 9 ms'), findsOneWidget);
+    expect(find.textContaining('Host ↔ relay RTT 14 ms'), findsOneWidget);
+    expect(find.textContaining('Peak'), findsNothing);
+    expect(tester.getRect(badge).right, lessThanOrEqualTo(240));
+    await bind.setLocalFlutterOption(
+        k: 'mobile-quality-monitor', v: 'detailed,35,1,0,,');
+    await mount(tester);
+    expect(find.textContaining('Peak'), findsOneWidget);
+    expect(find.textContaining('Send queue 23 µs'), findsOneWidget);
+    expect(find.textContaining('Decode 4.5 ms'), findsOneWidget);
+    expect(tester.getRect(badge).left, greaterThanOrEqualTo(0));
+    expect(tester.getRect(badge).right, lessThanOrEqualTo(240));
+  });
+
   testWidgets(
       'compact overlay lets canvas receive touch, mouse, long press and drag',
       (tester) async {

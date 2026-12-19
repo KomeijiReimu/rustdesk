@@ -546,13 +546,22 @@ impl<T: InvokeUiSession> Remote<T> {
                             });
                             let active_direct = direct || self.handler.lc.read().unwrap().direct == Some(true);
                             self.fps_control(active_direct, fps.clone(), &mut peer).await;
+                            #[cfg(feature = "flutter")]
+                            let mut timing = Some(Default::default());
                             if !self.video_threads.is_empty() {
                                 let rtt = crate::lan_route::transport_rtt_ms(&peer);
                                 let samples = self.video_threads.iter_mut().map(|(&display, v)| {
                                     v.diagnostics.sample(display, v.video_queue.read().unwrap().len())
                                 });
+                                let now = std::time::Instant::now();
+                                #[cfg(feature = "flutter")]
+                                let samples = {
+                                    let samples = samples.collect::<Vec<_>>();
+                                    timing = Some(self.diagnostics.timing(now, rtt, &samples));
+                                    samples.into_iter()
+                                };
                                 if let Some(line) = self.diagnostics.incident(
-                                    std::time::Instant::now(), rtt, elapsed, samples,
+                                    now, rtt, elapsed, samples,
                                 ) {
                                     log::warn!("{line}");
                                 }
@@ -577,6 +586,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                #[cfg(feature = "flutter")]
+                                timing,
                                 fps,
                                 chroma,
                                 codec_format,

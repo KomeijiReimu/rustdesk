@@ -122,22 +122,15 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
         listenable: model,
         builder: (context, _) {
           if (!model.show) return const SizedBox.shrink();
-          final fields = _fields(model.data, _options.mode);
-          final connection = model.connectionLabels ?? const <String>[];
           final scaler = MediaQuery.textScalerOf(context);
           return _MonitorLayout(
             ffi: ffi,
             canvasHeight: widget.canvasHeight,
             options: _options,
             labels: [
-              for (final values in [
-                fields,
-                if (fields.length > 2) fields.sublist(0, 2)
-              ])
-                (
-                  rows: _Label.rows(values, connection, scaler),
-                  column: _Label([...values, ...connection].join('\n'), scaler)
-                ),
+              _labels(model, _options.mode, scaler),
+              if (_options.mode != _Mode.compact)
+                _labels(model, _Mode.compact, scaler),
             ],
           );
         },
@@ -146,23 +139,48 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
   }
 }
 
-List<String> _fields(QualityMonitorData data, _Mode mode) {
-  final idle = (data.fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
-  final delay = data.delay == null
-      ? '-'
-      : idle
-          ? '0'
-          : data.delay;
-  return [
+({_Label rows, _Label column}) _labels(
+    QualityMonitorModel model, _Mode mode, TextScaler scaler) {
+  final data = model.data;
+  final connection = model.connectionLabels ?? const <String>[];
+  List<String> readings(Map<String, String> values) => [
+        for (final item in values.entries) '${translate(item.key)} ${item.value}',
+      ];
+  final network = readings(model.tcpRtt);
+  final peaks = mode == _Mode.detailed ? readings(model.framePeaks) : <String>[];
+  final app = network.isNotEmpty || peaks.isNotEmpty ? '${translate('App delay')} ' : '';
+  final fields = [
     '${data.fps ?? '-'} FPS',
-    '$delay ms',
+    '$app${data.delay ?? '-'} ms',
     if (mode != _Mode.compact) data.speed ?? '-',
+  ];
+  final video = [
     if (mode == _Mode.detailed) ...[
       '${translate('Target Bitrate')} ${data.targetBitrate ?? '-'} kb',
       data.codecFormat ?? '-',
       data.chroma ?? '-',
     ],
   ];
+  final peakLabel = peaks.isNotEmpty ? translate('Peak') : null;
+  return (
+    rows: _Label([
+      fields.join(' · '),
+      ...network,
+      if (video.isNotEmpty) video.join(' · '),
+      if (peakLabel != null) peakLabel,
+      for (var i = 0; i < peaks.length; i += 2)
+        peaks.skip(i).take(2).join(' · '),
+      if (connection.isNotEmpty) connection.join(' · '),
+    ].join('\n'), scaler),
+    column: _Label([
+      ...fields,
+      ...network,
+      ...video,
+      if (peakLabel != null) peakLabel,
+      ...peaks,
+      ...connection,
+    ].join('\n'), scaler),
+  );
 }
 
 class _Label {
@@ -188,15 +206,6 @@ class _Label {
         painter.height.ceilToDouble() + _padding.vertical);
     painter.dispose();
   }
-
-  _Label.rows(List<String> fields, List<String> connection, TextScaler scaler)
-      : this(
-            [
-              fields.take(3).join(' · '),
-              if (fields.length > 3) fields.skip(3).join(' · '),
-              if (connection.isNotEmpty) connection.join(' · '),
-            ].join('\n'),
-            scaler);
 
   bool fits(Rect area) =>
       size.width <= area.width && size.height <= area.height;
@@ -342,10 +351,8 @@ class _EditorState extends State<_Editor> {
     final position = options.positions[orientation];
     void move(Offset? point) =>
         setState(() => options.positions[orientation] = point);
-    final label = _Label.rows(
-        _fields(widget.model.data, options.mode),
-        widget.model.connectionLabels ?? const [],
-        MediaQuery.textScalerOf(context));
+    final label = _labels(widget.model, options.mode,
+        MediaQuery.textScalerOf(context)).rows;
     final theme = Theme.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,

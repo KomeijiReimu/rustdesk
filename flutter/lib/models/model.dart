@@ -4181,6 +4181,34 @@ class QualityMonitorModel with ChangeNotifier {
   var _show = false;
   var _data = QualityMonitorData();
   final _delayAge = Stopwatch();
+  final _timings = <String, int>{};
+  static const _stages = {
+    'encode_us': 'Encode',
+    'queue_us': 'Send queue',
+    'write_us': 'Socket write',
+    'decode_us': 'Decode',
+  };
+
+  Map<String, String> get tcpRtt {
+    final direct = parent.target?.ffiModel.direct;
+    final local = _timings['tcp_rtt_ms'];
+    final host = _timings['host_tcp_rtt_ms'];
+    // Direct sockets measure the same path from opposite ends.
+    if (direct == true) {
+      final rtt = local ?? host;
+      return {if (rtt != null) 'TCP RTT': '$rtt ms'};
+    }
+    return {
+      if (direct == false && local != null) 'Local ↔ relay RTT': '$local ms',
+      if (direct == false && host != null) 'Host ↔ relay RTT': '$host ms',
+    };
+  }
+
+  Map<String, String> get framePeaks => {
+        for (final stage in _stages.entries)
+          if (_timings[stage.key] case final us?)
+            stage.value: us < 1000 ? '$us µs' : '${(us / 1000).toStringAsFixed(1)} ms',
+      };
 
   String? get recentDelay => _delayAge.isRunning && _delayAge.elapsed.inSeconds < 3
       ? _data.delay
@@ -4188,6 +4216,7 @@ class QualityMonitorModel with ChangeNotifier {
 
   void resetForRecovery() {
     _delayAge.stop();
+    _timings.clear();
     _data = QualityMonitorData();
     notifyListeners();
   }
@@ -4197,6 +4226,8 @@ class QualityMonitorModel with ChangeNotifier {
 
   void _onConnectionChanged() {
     _delayAge.stop();
+    _data.delay = null;
+    _timings.clear();
     notifyListeners();
   }
 
@@ -4210,6 +4241,7 @@ class QualityMonitorModel with ChangeNotifier {
     // path restricts ICE to UDP; ordinary WebRTC reports no such guarantee.
     final transport = switch (model.cachedPeerData.streamType) {
       'Relay' => 'TCP',
+      final type when type.startsWith('Relay/') => type.substring(6),
       'UDP' => 'UDP/KCP',
       'IPv6' => 'UDP/KCP (IPv6)',
       'LAN/WebRTC' => 'LAN/WebRTC (UDP)',
@@ -4242,6 +4274,16 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      // Delay probes arrive independently of the periodic video samples.
+      for (final field in ['tcp_rtt_ms', 'host_tcp_rtt_ms', ..._stages.keys]) {
+        if (!evt.containsKey(field)) continue;
+        final value = int.tryParse(evt[field] ?? '', radix: 10);
+        if (value != null && value > 0) {
+          _timings[field] = value;
+        } else {
+          _timings.remove(field);
+        }
+      }
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }
@@ -4267,7 +4309,8 @@ class QualityMonitorModel with ChangeNotifier {
         }
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
-        _data.delay = evt['delay'];
+        final delay = int.tryParse(evt['delay'], radix: 10);
+        _data.delay = delay != null && delay > 0 ? '$delay' : null;
         _delayAge
           ..reset()
           ..start();

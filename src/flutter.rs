@@ -751,27 +751,35 @@ impl InvokeUiSession for FlutterHandler {
 
     fn update_quality_status(&self, status: QualityStatus) {
         const NULL: String = String::new();
-        self.push_event(
-            "update_quality_status",
-            &[
-                ("speed", &status.speed.map_or(NULL, |it| it)),
-                (
-                    "fps",
-                    &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
-                ),
-                ("delay", &status.delay.map_or(NULL, |it| it.to_string())),
-                (
-                    "target_bitrate",
-                    &status.target_bitrate.map_or(NULL, |it| it.to_string()),
-                ),
-                (
-                    "codec_format",
-                    &status.codec_format.map_or(NULL, |it| it.to_string()),
-                ),
-                ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
-            ],
-            &[],
-        );
+        let mut event = vec![
+            ("speed", status.speed.map_or(NULL, |it| it)),
+            (
+                "fps",
+                serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
+            ),
+            ("delay", status.delay.map_or(NULL, |it| it.to_string())),
+            (
+                "target_bitrate",
+                status.target_bitrate.map_or(NULL, |it| it.to_string()),
+            ),
+            (
+                "codec_format",
+                status.codec_format.map_or(NULL, |it| it.to_string()),
+            ),
+            ("chroma", status.chroma.map_or(NULL, |it| it.to_string())),
+        ];
+        #[cfg(feature = "flutter")]
+        if let Some(timing) = status.timing {
+            event.extend([
+                ("tcp_rtt_ms", timing.tcp_rtt_ms.to_string()),
+                ("host_tcp_rtt_ms", timing.host_tcp_rtt_ms.to_string()),
+                ("encode_us", timing.encode_us.to_string()),
+                ("queue_us", timing.queue_us.to_string()),
+                ("decode_us", timing.decode_us.to_string()),
+                ("write_us", timing.write_us.to_string()),
+            ]);
+        }
+        self.push_event("update_quality_status", &event, &[]);
     }
 
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
