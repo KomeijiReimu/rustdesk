@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:back_button_interceptor/back_button_interceptor.dart';
 import 'package:flutter/material.dart';
@@ -115,15 +116,24 @@ void main() {
   });
 
   void status(String ticket,
-      {bool pending = false, int others = 1, bool allowed = true}) {
+      {bool pending = false,
+      int others = 1,
+      bool allowed = true,
+      Object? members}) {
     control.update({
       'others': '$others',
       'privacy': '$pending',
       'pending': '$pending',
       'allowed': '$allowed',
       'ticket': ticket,
+      if (members != null) 'members': members,
     }, manager, onDecline: () => closed++);
   }
+
+  String roster(int count) => jsonEncode([
+        for (var slot = 1; slot <= count; slot++)
+          {'slot': slot, 'peer_id': 'id-$slot', 'name': 'Device $slot'},
+      ]);
 
   Future<void> mount(WidgetTester tester) => tester.pumpWidget(MaterialApp(
         navigatorKey: globalKey,
@@ -148,11 +158,14 @@ void main() {
       'pending': 'true',
       'privacy': 'true',
       'allowed': 'true',
+      'members': roster(2),
     });
     await tester.pumpAndSettle();
     expect(find.text('Logging in...'), findsNothing);
     expect(find.text('Other remote sessions: 2'), findsOneWidget);
     expect(find.textContaining('keeps privacy mode on'), findsOneWidget);
+    expect(find.text('Device 1'), findsNothing);
+    expect(find.byIcon(Icons.link_off_rounded), findsNothing);
     await BackButtonInterceptor.popRoute();
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump(const Duration(minutes: 1));
@@ -303,5 +316,110 @@ void main() {
     control.reset();
     await tester.pumpAndSettle();
     expect(find.textContaining('Other remote sessions:'), findsNothing);
+  });
+
+  testWidgets('only the selected slot in the current list is disconnected',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    status('20', others: 2, members: roster(2));
+    await mount(tester);
+    expect(find.text('Device 1'), findsNothing);
+    control.show();
+    await tester.pumpAndSettle();
+    expect(find.text('id-2'), findsOneWidget);
+    expect(find.text('Device 2'), findsOneWidget);
+    final stale = tester.widget<IconButton>(find.byType(IconButton).at(1));
+    const ticket = '18446744073709551615';
+    status(ticket, others: 12, members: roster(12));
+    stale.onPressed!();
+    await tester.pumpAndSettle();
+    expect(actions, [('query', '')]);
+    await tester.drag(find.byType(ListView), const Offset(0, -900));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Disconnect #12: id-12'));
+    await tester.pumpAndSettle();
+    expect(actions, [('query', ''), ('disconnect:12', ticket)]);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(closed, 0);
+  });
+
+  testWidgets('disconnecting everyone requires a separate current confirmation',
+      (tester) async {
+    status('30', others: 2, members: roster(2));
+    await mount(tester);
+    control.show();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Disconnect others'));
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect all other remote control sessions?'),
+        findsOneWidget);
+    final stale = tester.widget<ElevatedButton>(find.byType(ElevatedButton));
+    status('31', others: 3, members: roster(3));
+    stale.onPressed!();
+    await tester.pumpAndSettle();
+    expect(find.text('Device 3'), findsOneWidget);
+    await tester.tap(find.text('Disconnect others'));
+    await tester.pumpAndSettle();
+    expect(actions, [('query', '')]);
+    await tester.tap(find.text('Disconnect others'));
+    await tester.pumpAndSettle();
+    expect(actions, [('query', ''), ('takeover', '31')]);
+  });
+
+  testWidgets('redacted IDs keep their slots across dialog reopenings',
+      (tester) async {
+    status('39', others: 3, members: jsonEncode([
+      {'slot': 1, 'peer_id': 'id-1', 'name': 'Office'},
+      {'slot': 2, 'peer_id': '', 'name': 'Laptop'},
+      {'slot': 3, 'peer_id': '', 'name': ''},
+    ]));
+    await mount(tester);
+    control.show();
+    await tester.pumpAndSettle();
+    expect(find.text('id-1'), findsOneWidget);
+    expect(find.text('Laptop'), findsOneWidget);
+    expect(find.text('#3'), findsOneWidget);
+    final stale = tester.widget<IconButton>(find.byType(IconButton).first);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    control.show();
+    stale.onPressed!();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Disconnect #2: Laptop'));
+    await tester.pumpAndSettle();
+    expect(actions, [('query', ''), ('query', ''), ('disconnect:2', '39')]);
+  });
+
+  testWidgets('unapproved or invalid rosters never expose partial details',
+      (tester) async {
+    status('40', others: 2, members: roster(2), allowed: false);
+    await mount(tester);
+    control.show();
+    await tester.pumpAndSettle();
+    expect(find.text('Device 1'), findsNothing);
+    expect(find.text('Disconnect others'), findsNothing);
+
+    final first = {'slot': 1, 'peer_id': 'id-1', 'name': 'Device 1'};
+    for (final invalid in [
+      '[',
+      [first],
+      roster(1),
+      jsonEncode([first, first]),
+      jsonEncode([first, {...first, 'slot': 2, 'peer_id': '192.0.2.1'}]),
+      jsonEncode([first, {...first, 'slot': 2, 'name': '界' * 171}]),
+      jsonEncode([first, {...first, 'slot': 2, 'peer_id': '\u202eid'}]),
+    ]) {
+      status('41', others: 2, members: invalid);
+      await tester.pumpAndSettle();
+      expect(find.text('Other remote sessions: 2'), findsNWidgets(2));
+      expect(find.text('Device 1'), findsNothing);
+      expect(find.byIcon(Icons.link_off_rounded), findsNothing);
+      expect(find.text('Disconnect all other remote control sessions?'),
+          findsOneWidget);
+    }
+    expect(actions, [('query', '')]);
   });
 }

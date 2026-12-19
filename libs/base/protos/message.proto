@@ -904,6 +904,12 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message SessionMember {
+  uint32 slot = 1;
+  string peer_id = 2;
+  string name = 3;
+}
+
 // Status is host-issued after authentication. A takeover confirms exactly that
 // connection's current set of other remote sessions, never arbitrary peer IDs.
 message SessionControl {
@@ -913,6 +919,7 @@ message SessionControl {
     STATUS = 2;
     TAKE_OVER = 3;
     DECLINE = 4;
+    DISCONNECT_ONE = 5;
   }
   Action action = 1;
   uint64 ticket = 2;
@@ -920,6 +927,8 @@ message SessionControl {
   bool privacy = 4;
   bool pending = 5;
   bool allowed = 6;
+  repeated SessionMember members = 7;
+  uint32 target = 8; // One-based slot in the membership snapshot bound to ticket.
 }
 
 message Misc {

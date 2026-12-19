@@ -413,14 +413,19 @@ pub fn session_control_action(session_id: SessionID, action: String, ticket: Str
     use base::message_proto::{session_control::Action, Message, Misc, SessionControl};
 
     let Some(session) = sessions::get_session_by_session_id(&session_id) else { return };
-    let (action, ticket) = match (action.as_str(), ticket.parse::<u64>()) {
-        ("query", _) => (Action::QUERY, 0),
-        ("takeover", Ok(id)) if id != 0 => (Action::TAKE_OVER, id),
-        ("decline", Ok(id)) if id != 0 => (Action::DECLINE, id),
+    let (action, ticket, target) = match (action.as_str(), ticket.parse::<u64>()) {
+        ("query", _) => (Action::QUERY, 0, 0),
+        ("takeover", Ok(id)) if id != 0 => (Action::TAKE_OVER, id, 0),
+        ("decline", Ok(id)) if id != 0 => (Action::DECLINE, id, 0),
+        (value, Ok(id)) if id != 0 => {
+            let Some(slot) = value.strip_prefix("disconnect:")
+                .and_then(|s| s.parse::<u32>().ok()).filter(|s| *s > 0) else { return };
+            (Action::DISCONNECT_ONE, id, slot)
+        }
         _ => return,
     };
     let mut misc = Misc::new();
-    misc.set_session_control(SessionControl { action: action.into(), ticket, ..Default::default() });
+    misc.set_session_control(SessionControl { action: action.into(), ticket, target, ..Default::default() });
     let mut msg = Message::new();
     msg.set_misc(misc);
     session.send(Data::Message(msg));

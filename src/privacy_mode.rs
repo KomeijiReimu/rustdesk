@@ -476,6 +476,7 @@ pub(crate) fn disconnect_other_remotes(
     expected_owner: i32,
     expected_impl: &str,
     expected: &[i32],
+    target: Option<i32>,
     ready: hbb_common::tokio::sync::mpsc::UnboundedSender<(oneshot::Sender<()>, bool)>,
 ) -> Option<Vec<hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>>> {
     use crate::server::{AuthConnType, AUTHED_CONNS};
@@ -484,6 +485,7 @@ pub(crate) fn disconnect_other_remotes(
     let owner = privacy.as_ref().map_or(0, |mode| mode.pre_conn_id());
     if id == 0 || owner != expected_owner || expected.is_empty()
         || (owner != 0 && privacy.as_ref()?.get_impl_key() != expected_impl)
+        || target.is_some_and(|t| owner != 0 || t == 0 || expected.iter().filter(|&&other| other == t).count() != 1)
     {
         return None;
     }
@@ -495,7 +497,7 @@ pub(crate) fn disconnect_other_remotes(
         return None;
     }
     let mut closing = Vec::new();
-    for other in others {
+    for other in others.filter(|c| target.is_none() || target == Some(c.conn_id)) {
         other.sender.send(crate::ipc::Data::EndRemoteControl(ready.clone())).ok()?;
         closing.push(other.sender.clone());
     }

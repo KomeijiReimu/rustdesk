@@ -1,7 +1,9 @@
-use super::{ipc::Data, privacy_mode, AuthConnType, Connection, AUTHED_CONNS};
-use base::message_proto::{option_message::BoolOption, session_control::Action, Message, Misc, SessionControl};
+use super::{ipc::Data, privacy_mode, AuthConnType, AuthedConn, Connection, AUTHED_CONNS};
+use base::message_proto::{
+    option_message::BoolOption, session_control::Action, Message, Misc, SessionControl, SessionMember,
+};
 use hbb_common::tokio::{sync::{broadcast, mpsc, Semaphore}, time::{timeout, Duration, Instant}};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 // Two simultaneous disconnect-all requests must not each close the other requester.
 static HANDOFF: Semaphore = Semaphore::const_new(1);
@@ -73,9 +75,53 @@ struct Audience {
     pending: bool,
 }
 
+impl Audience {
+    fn members(
+        &self,
+        id: i32,
+        sender: &mpsc::UnboundedSender<Data>,
+        connections: &[AuthedConn],
+    ) -> Vec<SessionMember> {
+        if !self.allowed || self.pending || self.owner != 0 || !(1..=128).contains(&self.others.len()) {
+            return Vec::new();
+        }
+        // The registry can change between issuing the audience snapshot and building the reply.
+        let remotes = connections.iter().filter(|c| c.conn_type == AuthConnType::Remote);
+        let others = remotes.clone().filter(|c| c.conn_id != id);
+        let mut seen = HashSet::new();
+        if !remotes.clone().any(|c| c.conn_id == id && c.sender.same_channel(sender))
+            || !others.clone().map(|c| c.conn_id).eq(self.others.iter().copied())
+            || remotes.clone().any(|c| c.conn_id == 0 || !seen.insert(c.conn_id) || c.sender.is_closed())
+        {
+            return Vec::new();
+        }
+        others
+            .enumerate()
+            .map(|(i, c)| {
+                let key = &c.session_key;
+                // Cross-server IDs carry the rendezvous address after '@'.
+                let peer_id = key.peer_id.split('@').next().filter(|id| {
+                    id.len() <= 512 && id.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                }).unwrap_or_default();
+                let name: String = key.name.chars().take(128).filter(|&c| {
+                    !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                }).collect();
+                SessionMember {
+                    slot: i as u32 + 1,
+                    peer_id: peer_id.into(),
+                    name: name.trim().into(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Offer {
     ticket: u64,
     audience: Audience,
+    listed: bool,
 }
 
 pub(super) struct Inherited {
@@ -87,6 +133,13 @@ impl Offer {
     fn confirmed(&self, ticket: u64, current: &Audience) -> bool {
         ticket != 0 && ticket == self.ticket && current.allowed && !current.others.is_empty()
             && self.audience == *current
+    }
+
+    fn selected(&self, slot: u32) -> Option<i32> {
+        if !self.listed || self.audience.pending || !self.audience.allowed || self.audience.owner != 0 {
+            return None;
+        }
+        self.audience.others.get(slot.checked_sub(1)? as usize).copied()
     }
 }
 
@@ -147,15 +200,23 @@ impl Connection<'_> {
             }
             _ => hbb_common::rand::random::<u64>().max(1),
         };
+        let members = if self.is_authed_remote_conn() && audience.allowed && !audience.others.is_empty()
+            && !self.rx_from_cm.blocks_handoff()
+        {
+            audience.members(self.inner.id, &self.tx_from_authed, &AUTHED_CONNS.lock().unwrap())
+        } else {
+            Vec::new()
+        };
+        let listed = !members.is_empty();
         let mut misc = Misc::new();
         misc.set_session_control(SessionControl {
             action: Action::STATUS.into(), ticket,
             others: audience.others.len() as u32,
             privacy: audience.owner != 0 && audience.owner != self.inner.id,
-            pending: audience.pending, allowed: audience.allowed,
+            pending: audience.pending, allowed: audience.allowed, members,
             ..Default::default()
         });
-        self.control = Some(Offer { ticket, audience });
+        self.control = Some(Offer { ticket, audience, listed });
         let mut msg = Message::new();
         msg.set_misc(misc);
         self.stream.send(&msg).await.is_ok()
@@ -167,19 +228,28 @@ impl Connection<'_> {
         }
         let Some(offer) = self.control.as_ref() else { return true };
         let pending = offer.audience.pending;
-        match request.action.enum_value() {
+        let selected = match request.action.enum_value() {
             Ok(Action::QUERY) => return self.send_control_status(true).await,
             Ok(Action::DECLINE) if pending && request.ticket == offer.ticket => {
                 self.send_close_reason_no_retry("").await;
                 return false;
             }
-            Ok(Action::TAKE_OVER) => {}
+            Ok(Action::TAKE_OVER) if request.target == 0 => false,
+            Ok(Action::DISCONNECT_ONE) => true,
             _ => return true,
-        }
+        };
         let current = self.audience();
         if !offer.confirmed(request.ticket, &current) {
             return self.send_control_status(true).await;
         }
+        let target = if selected {
+            let Some(id) = offer.selected(request.target) else {
+                return self.send_control_status(true).await;
+            };
+            Some(id)
+        } else {
+            None
+        };
         if pending && !self.check_trusted_device().await {
             return false;
         }
@@ -191,7 +261,7 @@ impl Connection<'_> {
         };
         let (ready, mut drained) = mpsc::unbounded_channel();
         let Some(closing) = privacy_mode::disconnect_other_remotes(
-            self.inner.id, current.owner, &current.implementation, &current.others, ready,
+            self.inner.id, current.owner, &current.implementation, &current.others, target, ready,
         ) else {
             return self.send_control_status(true).await;
         };
@@ -324,7 +394,7 @@ mod tests {
     #[test]
     fn takeover_requires_the_same_grant_owner_and_connections() {
         let audience = || Audience { owner: 7, implementation: "active".into(), others: vec![7, 9], allowed: true, pending: true };
-        let offer = Offer { ticket: 42, audience: audience() };
+        let offer = Offer { ticket: 42, audience: audience(), listed: false };
         assert!(offer.confirmed(42, &audience()));
         assert!(!offer.confirmed(43, &audience()));
         assert!(!offer.confirmed(42, &Audience { owner: 9, ..audience() }));
@@ -332,5 +402,65 @@ mod tests {
         assert!(!offer.confirmed(42, &Audience { others: vec![7, 10], ..audience() }));
         assert!(!offer.confirmed(42, &Audience { allowed: false, ..audience() }));
         assert!(!offer.confirmed(42, &Audience { pending: false, ..audience() }));
+    }
+
+    #[test]
+    fn only_a_complete_authorized_snapshot_exposes_sanitized_slots() {
+        let (me, _rx) = mpsc::unbounded_channel();
+        let (first, _rx1) = mpsc::unbounded_channel();
+        let (second, _rx2) = mpsc::unbounded_channel();
+        let conn = |conn_id, sender, peer_id: &str, name: &str| AuthedConn {
+            conn_id, sender, conn_type: AuthConnType::Remote, printer: false,
+            session_key: super::super::SessionKey {
+                peer_id: peer_id.into(), name: name.into(), session_id: 123456,
+            },
+        };
+        let mut connections = [
+            conn(91, first, "alice-1@192.0.2.1:21116", " Al\n\u{202e}ice "),
+            conn(7, me.clone(), "me", "Self"),
+            conn(23, second, "192.0.2.2", &"🌐".repeat(140)),
+        ];
+        let mut audience = Audience {
+            owner: 0, implementation: String::new(), others: vec![91, 23], allowed: true, pending: false,
+        };
+        let members = audience.members(7, &me, &connections);
+        assert_eq!(members.len(), 2);
+        assert_eq!((members[0].slot, members[0].peer_id.as_str(), members[0].name.as_str()), (1, "alice-1", "Alice"));
+        assert_eq!(members[1].slot, 2);
+        assert!(members[1].peer_id.is_empty());
+        assert_eq!(members[1].name.len(), 512);
+        assert!(audience.members(7, &connections[0].sender, &connections).is_empty());
+        audience.pending = true;
+        assert!(audience.members(7, &me, &connections).is_empty());
+        audience.pending = false;
+        audience.allowed = false;
+        assert!(audience.members(7, &me, &connections).is_empty());
+        audience.allowed = true;
+        connections[2].conn_id = 91;
+        assert!(audience.members(7, &me, &connections).is_empty());
+        audience.others[1] = 91;
+        assert!(audience.members(7, &me, &connections).is_empty());
+    }
+
+    #[test]
+    fn selected_disconnect_is_bound_to_the_listed_audience() {
+        let audience = || Audience {
+            owner: 0, implementation: String::new(), others: vec![91, 23], allowed: true, pending: false,
+        };
+        let mut offer = Offer { ticket: 42, audience: audience(), listed: true };
+        assert!(offer.confirmed(42, &audience()));
+        assert_eq!(offer.selected(2), Some(23));
+        assert_eq!(offer.selected(0), None);
+        assert_eq!(offer.selected(3), None);
+        assert!(!offer.confirmed(41, &audience()));
+        assert!(!offer.confirmed(42, &Audience { others: vec![92, 23], ..audience() }));
+        offer.audience.owner = 23;
+        assert_eq!(offer.selected(2), None);
+        offer.audience.owner = 0;
+        offer.audience.pending = true;
+        assert_eq!(offer.selected(2), None);
+        offer.audience.pending = false;
+        offer.listed = false;
+        assert_eq!(offer.selected(2), None);
     }
 }

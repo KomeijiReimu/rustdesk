@@ -2791,7 +2791,17 @@ impl<T: InvokeUiSession> Remote<T> {
                         && s.ticket != 0 && s.pending != self.is_connected => {
                         if let Some(control) = &self.handler.recovery {
                             if s.pending { control.auth(); }
+                            let members = if s.allowed && !s.pending && s.members.len() == s.others as usize
+                                && s.members.len() <= 128
+                            {
+                                s.members.iter().enumerate().filter(|(i, m)| {
+                                    m.slot as usize == i + 1 && m.name.len() <= 512 && m.peer_id.len() <= 512
+                                }).map(|(_, m)| serde_json::json!({
+                                    "slot": m.slot, "peer_id": m.peer_id, "name": m.name,
+                                })).collect::<Vec<_>>()
+                            } else { Vec::new() };
                             control.ui.push_event("session_control", &[
+                                ("members", serde_json::Value::Array(members).to_string()),
                                 ("others", s.others.to_string()), ("ticket", s.ticket.to_string()),
                                 ("privacy", s.privacy.to_string()), ("pending", s.pending.to_string()),
                                 ("allowed", s.allowed.to_string()),
