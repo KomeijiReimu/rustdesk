@@ -25,11 +25,15 @@ const _maxJpegBytes = 4 * 1024 * 1024;
 const _openError = 'Could not open the image.';
 const _applyError = 'Could not apply the privacy screen image.';
 
-bool _mode1(String key) =>
-    key == kPrivacyModeImplMag || key == kPrivacyModeImplExcludeFromCapture;
+const kPrivacyModeImplLinux = 'privacy_mode_impl_linux';
+
+bool isPrivacyScreenImageImpl(Object? key) =>
+    key == kPrivacyModeImplMag ||
+    key == kPrivacyModeImplExcludeFromCapture ||
+    key == kPrivacyModeImplLinux;
 
 bool supportsPrivacyScreenImage(List<dynamic> impls) => impls.any(
-    (impl) => impl is List && impl.isNotEmpty && _mode1(impl.first as String));
+    (impl) => impl is List && impl.isNotEmpty && isPrivacyScreenImageImpl(impl.first));
 
 bool canSetPrivacyScreenImage(FFI ffi, {bool restoring = false}) {
   final model = ffi.ffiModel;
@@ -154,8 +158,38 @@ class PrivacyScreenImage {
   }
 }
 
-Future<File> _imageFile(String? peerId) async {
+Future<void> _checkLinuxEntry(String name, FileSystemEntityType expected) async {
+  final type = await FileSystemEntity.type(name, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return;
+  // Never read or publish a preview through a link or a group/other-writable path.
+  if (type != expected || (await FileStat.stat(name)).mode & 0x12 != 0) {
+    throw FileSystemException('Unsafe privacy screen path', name);
+  }
+}
+
+Future<File> linuxPrivacyScreenFile(String? home,
+    {bool createDirectory = false}) async {
+  if (home == null || !path.isAbsolute(home) || path.split(home).contains('..')) {
+    throw const FileSystemException('HOME unavailable');
+  }
+  var directory = home;
+  await _checkLinuxEntry(directory, FileSystemEntityType.directory);
+  for (final part in const ['.local', 'share', 'RustDesk']) {
+    directory = path.join(directory, part);
+    if (createDirectory) await Directory(directory).create();
+    await _checkLinuxEntry(directory, FileSystemEntityType.directory);
+  }
+  final file = File(path.join(directory, 'privacy-screen.bin'));
+  await _checkLinuxEntry(file.path, FileSystemEntityType.file);
+  return file;
+}
+
+Future<File> _imageFile(String? peerId, {bool createDirectory = false}) async {
   if (peerId == null) {
+    if (isLinux) {
+      return linuxPrivacyScreenFile(Platform.environment['HOME'],
+          createDirectory: createDirectory);
+    }
     final root = getWindowsLocalAppData_();
     if (root == null || !path.isAbsolute(root)) {
       throw const FileSystemException('LocalAppData unavailable');
@@ -178,14 +212,17 @@ Future<PrivacyScreenImage?> _readImage(String? peerId) async {
 }
 
 Future<void> _saveImage(String? peerId, PrivacyScreenImage? image) async {
-  final file = await _imageFile(peerId);
+  final file = await _imageFile(peerId, createDirectory: image != null);
   if (image == null) {
     if (await file.exists()) await file.delete();
     return;
   }
-  await file.parent.create(recursive: true);
+  final linuxHost = peerId == null && isLinux;
+  if (!linuxHost) await file.parent.create(recursive: true);
   final pending = File('${file.path}.${const Uuid().v4()}.tmp');
+  if (linuxHost) await pending.create(exclusive: true);
   try {
+    if (linuxHost) await _checkLinuxEntry(pending.path, FileSystemEntityType.file);
     await pending.writeAsBytes(image.data, flush: true);
     await pending.rename(file.path);
   } finally {
@@ -221,7 +258,7 @@ class _PrivacySession {
 
   bool get canPreview =>
       canEdit &&
-      peer.platform == kPeerPlatformWindows &&
+      (peer.platform == kPeerPlatformWindows || peer.platform == kPeerPlatformLinux) &&
       peer.platformAdditions['privacy_screen_preview'] == true &&
       peer.isSet.value &&
       !ffi.ffiModel.waitForFirstImage.value &&
@@ -247,7 +284,7 @@ class _PrivacySession {
     if (!current || !canSetPrivacyScreenImage(ffi, restoring: restoring)) {
       throw StateError(_applyError);
     }
-    if (!_mode1(PrivacyModeState.find(id).value) ||
+    if (!isPrivacyScreenImageImpl(PrivacyModeState.find(id).value) ||
         !bind.sessionGetToggleOptionSync(
             sessionId: sessionId, arg: 'privacy-mode')) {
       return;
@@ -452,9 +489,27 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
     }
   }
 
+  String get _description {
+    final session = widget.session;
+    if (session == null) {
+      return isLinux
+          ? 'This computer will use the image the next time privacy mode starts.'
+          : 'This computer will use the image the next time Mode 1 starts.';
+    }
+    if (_preview != null) {
+      return "Using the remote computer's image. Changes are saved on this device only.";
+    }
+    return session.peer.platform == kPeerPlatformLinux
+        ? 'Saved on this device for this peer. The image is sent only when privacy mode is on.'
+        : 'Saved on this device for this peer. The image is sent only when Mode 1 is on.';
+  }
+
   @override
   Widget build(BuildContext context) {
     final image = _image ?? _preview;
+    final linuxScreen = widget.session == null
+        ? isLinux
+        : widget.session!.peer.platform == kPeerPlatformLinux;
     final display = widget.session?.peer.tryGetDisplay();
     final ratio = display != null && display.width > 0 && display.height > 0
         ? display.width / display.height
@@ -471,12 +526,13 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
               child: ColoredBox(
                 color: Colors.black,
                 child: Stack(fit: StackFit.expand, children: [
-                  if (image != null) ...[
+                  if (image != null)
                     Image.memory(image.jpeg,
                         fit: image.fit.boxFit,
                         errorBuilder: (_, __, ___) => Center(
                             child: Text(translate(_openError),
                                 style: const TextStyle(color: Colors.white)))),
+                  if (image != null || linuxScreen)
                     Positioned(
                       bottom: 6,
                       left: 8,
@@ -493,7 +549,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
                                     color: Colors.white, fontSize: 10)),
                           )),
                     ),
-                  ] else if (!_busy && _request == null)
+                  if (image == null && !_busy && _request == null)
                     Center(
                         child: Text(translate('Default'),
                             style: const TextStyle(color: Colors.white))),
@@ -551,12 +607,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
         ]),
         const SizedBox(height: 8),
         if (widget.session == null || image != null)
-          Text(
-              translate(widget.session == null
-                  ? 'This computer will use the image the next time Mode 1 starts.'
-                  : _preview != null
-                      ? "Using the remote computer's image. Changes are saved on this device only."
-                      : 'Saved on this device for this peer. The image is sent only when Mode 1 is on.'),
+          Text(translate(_description),
               style: Theme.of(context).textTheme.bodySmall),
         if (_error != null)
           Text(translate(_error!),

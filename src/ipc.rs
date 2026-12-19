@@ -413,7 +413,8 @@ pub enum Data {
     },
     #[cfg(all(windows, feature = "flutter"))]
     PrivacyPreviewRequest(u64),
-    #[cfg(all(windows, feature = "flutter"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
+    #[cfg_attr(target_os = "linux", serde(skip))]
     PrivacyPreviewReply {
         token: u64,
         #[serde(skip)]

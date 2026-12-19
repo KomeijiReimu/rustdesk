@@ -138,6 +138,8 @@ lazy_static::lazy_static! {
 }
 
 struct Screenshot {
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    requester: i32,
     sid: String,
     tx: Sender,
     restore_vram: bool,
@@ -331,6 +333,8 @@ fn create_capturer(
     #[cfg(windows)]
     let mut c: Option<Box<dyn TraitCapturer>> = None;
     if privacy_mode_id > 0 {
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        return crate::privacy_mode::linux::capturer(privacy_mode_id, &display);
         #[cfg(windows)]
         {
             // Windows Mode 1 can cover every local monitor with overlay windows,
@@ -630,6 +634,15 @@ fn run(vs: VideoService) -> ResultType<()> {
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    let public_x11 =
+        vs.source.is_monitor() && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID && is_x11();
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    let private_owner =
+        (vs.source.is_monitor() && c.privacy_mode_id > 0).then_some(c.privacy_mode_id);
+    // Keep even delayed encoder output and static refresh tied to the original audience.
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    let sp = sp.for_video_owner(private_owner);
     #[cfg(windows)]
     // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
     // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
@@ -815,12 +828,28 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        let captured = {
+            #[cfg(all(target_os = "linux", feature = "flutter"))]
+            let _root = if public_x11 {
+                let Some(permit) = crate::privacy_mode::linux::try_root_capture() else {
+                    std::thread::sleep(spf);
+                    continue;
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            c.frame(spf)
+        };
+        let res = match captured {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
+                    #[cfg(all(target_os = "linux", feature = "flutter"))]
+                    let screenshot =
+                        screenshot.filter(|s| private_owner.map_or(true, |id| s.requester == id));
                     if let Some(mut screenshot) = screenshot {
                         let restore_vram = screenshot.restore_vram;
                         let (msg, w, h, data) = match &frame {
@@ -1501,10 +1530,18 @@ fn check_qos(
     Ok(())
 }
 
-pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String, tx: Sender) {
+pub fn set_take_screenshot(
+    source: VideoSource,
+    display_idx: usize,
+    sid: String,
+    tx: Sender,
+    #[cfg(all(target_os = "linux", feature = "flutter"))] requester: i32,
+) {
     SCREENSHOTS.lock().unwrap().insert(
         (source, display_idx),
         Screenshot {
+            #[cfg(all(target_os = "linux", feature = "flutter"))]
+            requester,
             sid,
             tx,
             restore_vram: false,
@@ -1578,6 +1615,34 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::refresh_allowed;
+
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    #[test]
+    fn private_frames_never_follow_a_new_subscriber() {
+        use crate::server::{
+            connection::ConnInner,
+            service::{GenericService, Service},
+        };
+        use base::message_proto::{Message, VideoFrame};
+        use hbb_common::tokio::sync::mpsc;
+
+        let sp = GenericService::new("monitor0".into(), false);
+        let (a, mut owner) = mpsc::unbounded_channel();
+        let (b, mut other) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(a)));
+        let private = sp.clone().for_video_owner(Some(1));
+        sp.on_subscribe(ConnInner::new(2, None, Some(b)));
+        let mut frame = Message::new();
+        frame.set_video_frame(VideoFrame::new());
+        assert_eq!(private.send_video_frame(frame.clone()), [1].into());
+        assert!(owner.try_recv().unwrap().1.has_video_frame());
+        assert!(other.try_recv().is_err());
+        sp.on_unsubscribe(1);
+        assert!(private.send_video_frame(frame.clone()).is_empty());
+        assert!(other.try_recv().is_err());
+        assert_eq!(sp.send_video_frame(frame), [2].into());
+        assert!(other.try_recv().unwrap().1.has_video_frame());
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

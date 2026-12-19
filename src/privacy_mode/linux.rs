@@ -1,0 +1,341 @@
+mod image;
+mod input;
+mod screen;
+
+use super::{PrivacyMode, PrivacyModeState, PRIVACY_MODE, PRIVACY_MODE_IMPL_LINUX};
+use crate::{ipc::Data, server::AUTHED_CONNS};
+use hbb_common::{
+    anyhow::{anyhow, ensure},
+    log, tokio, ResultType,
+};
+use scrap::{Frame, PixelBuffer, Pixfmt, TraitCapturer};
+use std::{
+    io,
+    sync::{Arc, Mutex, Weak},
+    thread,
+    time::Duration,
+};
+
+pub(super) struct PrivacyModeImpl;
+
+// Only the current lease holds a strong reference between frames. A capturer
+// for a previous activation cannot keep its grabs alive or read a successor.
+static ACTIVE: Mutex<Option<Lease>> = Mutex::new(None);
+// Each monitor holds one permit during its XSHM read. Installation and teardown
+// own all permits, including when setup is cancelled before ACTIVE is published.
+const ROOT_READERS: u32 = 65_536;
+static ROOT_CAPTURE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(ROOT_READERS as usize);
+
+pub(crate) fn try_root_capture() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    ROOT_CAPTURE.try_acquire().ok()
+}
+
+pub(crate) fn allows_input(id: i32) -> bool {
+    if ROOT_CAPTURE.available_permits() != 0 {
+        return true;
+    }
+    ACTIVE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(true, |lease| lease.owner == id)
+}
+
+struct Lease {
+    owner: i32,
+    display: Arc<Display>,
+}
+
+struct Display {
+    screen: Mutex<screen::Screen>,
+    input: Mutex<input::Input>,
+    size: (usize, usize),
+    // Last to drop, even if setup finishes after its caller timed out.
+    _root: tokio::sync::SemaphorePermit<'static>,
+}
+
+pub(super) fn supported() -> bool {
+    scrap::is_x11()
+        && crate::platform::is_x11()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var("XDG_SESSION_TYPE").map_or(true, |s| s == "x11")
+        && std::env::var("DISPLAY").is_ok_and(|s| {
+            s.split_once(':')
+                .is_some_and(|(host, _)| matches!(host, "" | "unix" | "unix/"))
+        })
+}
+
+fn local_picture() -> Option<(u8, Vec<u8>)> {
+    match image::local() {
+        Ok(image) => image,
+        Err(error) => {
+            log::trace!("Cannot read the local privacy picture: {error}");
+            None
+        }
+    }
+}
+
+pub(crate) fn preview() -> Vec<u8> {
+    let Some((fit, mut bytes)) = local_picture() else {
+        return Vec::new();
+    };
+    bytes.insert(0, fit);
+    bytes
+}
+
+impl Display {
+    fn open(
+        cancelled: &tokio::sync::oneshot::Sender<ResultType<Self>>,
+        root: tokio::sync::SemaphorePermit<'static>,
+    ) -> ResultType<Self> {
+        ensure!(supported(), "Privacy mode requires a local X11 desktop");
+        let local = local_picture();
+        ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
+        let mut screen = screen::Screen::open()?;
+        let size = screen.size();
+        if let Some((fit, jpeg)) = local {
+            match image::render(fit, &jpeg, size) {
+                Ok(bgra) => screen.cover(&bgra, size.0, size.1)?,
+                Err(error) => log::trace!("Cannot decode the local privacy picture: {error}"),
+            }
+        }
+        ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
+        let mut input = input::Input::open()?;
+        screen.check()?;
+        ensure!(!input.check()?, "Privacy mode cancelled locally");
+        Ok(Self {
+            screen: Mutex::new(screen),
+            input: Mutex::new(input),
+            size,
+            _root: root,
+        })
+    }
+
+    fn check(&self) -> ResultType<bool> {
+        if self.input.lock().unwrap().check()? {
+            return Ok(true);
+        }
+        self.screen.lock().unwrap().check()?;
+        Ok(false)
+    }
+}
+
+// Setup can wait on the desktop. Only the still-live async caller may publish
+// the result; a timeout or cancellation drops both independent X connections.
+pub(super) async fn activate(owner: i32) -> ResultType<bool> {
+    ensure!(owner > 0, "Missing privacy owner");
+    if super::check_on_conn_id(owner).transpose()?.unwrap_or(false) {
+        return Ok(true);
+    }
+    let root = tokio::time::timeout(
+        Duration::from_millis(500),
+        ROOT_CAPTURE.acquire_many(ROOT_READERS),
+    )
+    .await
+    .map_err(|_| anyhow!(super::OCCUPIED))??;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("privacy-display".into())
+        .spawn(move || {
+            let result = Display::open(&tx, root);
+            // If the request ended, dropping the unsent result also releases the display.
+            drop(tx.send(result));
+        })?;
+    let display = Arc::new(tokio::time::timeout(Duration::from_secs(6), rx).await???);
+    let mut mode = PRIVACY_MODE.lock().unwrap();
+    let mode = mode.as_mut().ok_or_else(|| anyhow!("No privacy backend"))?;
+    if mode.check_on_conn_id(owner)? {
+        return Ok(true);
+    }
+    let weak = Arc::downgrade(&display);
+    *ACTIVE.lock().unwrap() = Some(Lease { owner, display });
+    if let Err(error) = thread::Builder::new()
+        .name("privacy-watch".into())
+        .spawn(move || watch(weak))
+    {
+        mode.clear();
+        return Err(error.into());
+    }
+    Ok(true)
+}
+
+fn watch(weak: Weak<Display>) {
+    loop {
+        thread::sleep(Duration::from_millis(40));
+        let Some(display) = weak.upgrade() else {
+            return;
+        };
+        let state = match display.check() {
+            Ok(false) => continue,
+            Ok(true) => PrivacyModeState::OffByPeer,
+            Err(error) => {
+                log::trace!("Privacy protection ended: {error}");
+                PrivacyModeState::OffUnknown
+            }
+        };
+        // Serialize with handoff. A previous watchdog must not stop a new lease,
+        // even if the same controller has already turned privacy back on.
+        let _mode = PRIVACY_MODE.lock().unwrap();
+        let mut active = ACTIVE.lock().unwrap();
+        let Some(lease) = active
+            .as_ref()
+            .filter(|l| Arc::ptr_eq(&l.display, &display))
+        else {
+            return;
+        };
+        let owner = lease.owner;
+        active.take();
+        drop(active);
+        drop(display);
+        if let Some(conn) = AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.conn_id == owner)
+        {
+            if conn
+                .sender
+                .send(Data::PrivacyModeState((
+                    owner,
+                    state,
+                    PRIVACY_MODE_IMPL_LINUX.into(),
+                )))
+                .is_err()
+            {
+                log::trace!("Privacy owner disconnected");
+            }
+        }
+        return;
+    }
+}
+
+impl PrivacyMode for PrivacyModeImpl {
+    fn is_async_privacy_mode(&self) -> bool {
+        true
+    }
+    fn init(&self) -> ResultType<()> {
+        Ok(())
+    }
+    fn clear(&mut self) {
+        ACTIVE.lock().unwrap().take();
+    }
+
+    fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool> {
+        self.check_on_conn_id(conn_id)
+    }
+
+    fn turn_off_privacy(&mut self, conn_id: i32, _: Option<PrivacyModeState>) -> ResultType<()> {
+        self.check_off_conn_id(conn_id)?;
+        self.clear();
+        Ok(())
+    }
+
+    fn pre_conn_id(&self) -> i32 {
+        ACTIVE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |lease| lease.owner)
+    }
+
+    fn transfer_owner(&mut self, conn_id: i32) {
+        if let Some(lease) = ACTIVE.lock().unwrap().as_mut() {
+            lease.owner = conn_id;
+        }
+    }
+
+    fn get_impl_key(&self) -> &str {
+        PRIVACY_MODE_IMPL_LINUX
+    }
+}
+
+fn session(owner: i32) -> ResultType<(Weak<Display>, (usize, usize))> {
+    let active = ACTIVE.lock().unwrap();
+    let lease = active
+        .as_ref()
+        .filter(|l| l.owner == owner)
+        .ok_or_else(|| anyhow!("Privacy mode ended"))?;
+    Ok((Arc::downgrade(&lease.display), lease.display.size))
+}
+
+pub(crate) fn send_screen_image(owner: i32, payload: &[u8]) -> Result<(), &'static str> {
+    let (weak, (w, h)) = session(owner).map_err(|_| "Privacy mode ended")?;
+    let render = |fit: u8, jpeg: &[u8]| {
+        image::render(fit, jpeg, (w, h)).map_err(|_| "Invalid privacy screen JPEG")
+    };
+    let bgra = match payload {
+        [255] => match local_picture() {
+            Some((fit, jpeg)) => render(fit, &jpeg)?,
+            None => Vec::new(),
+        },
+        [fit, jpeg @ ..] => render(*fit, jpeg)?,
+        [] => return Err("Invalid privacy screen image"),
+    };
+    let active = ACTIVE.lock().unwrap();
+    let lease = active
+        .as_ref()
+        .filter(|l| l.owner == owner && weak.ptr_eq(&Arc::downgrade(&l.display)))
+        .ok_or("Privacy mode ended")?;
+    let mut screen = lease.display.screen.lock().unwrap();
+    screen
+        .cover(&bgra, w, h)
+        .map_err(|_| "Privacy screen image delivery failed")
+}
+
+struct Capture {
+    owner: i32,
+    display: Weak<Display>,
+    origin: (i32, i32),
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+pub(crate) fn capturer(owner: i32, display: &scrap::Display) -> ResultType<Box<dyn TraitCapturer>> {
+    let (guard, (w, h)) = session(owner)?;
+    let (x, y) = display.origin();
+    let (width, height) = (display.width(), display.height());
+    ensure!(
+        x >= 0
+            && y >= 0
+            && width > 0
+            && height > 0
+            && x as usize + width <= w
+            && y as usize + height <= h,
+        "Invalid private display"
+    );
+    Ok(Box::new(Capture {
+        owner,
+        display: guard,
+        origin: (x, y),
+        width,
+        height,
+        pixels: Vec::new(),
+    }))
+}
+
+impl TraitCapturer for Capture {
+    fn frame(&mut self, _: Duration) -> io::Result<Frame<'_>> {
+        if !session(self.owner).is_ok_and(|(guard, _)| guard.ptr_eq(&self.display)) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let display = self.display.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        let pixels = display
+            .screen
+            .lock()
+            .unwrap()
+            .frame(self.origin, self.width, self.height)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if self.pixels == pixels {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.pixels = pixels;
+        Ok(Frame::PixelBuffer(PixelBuffer::new(
+            &self.pixels,
+            Pixfmt::BGRA,
+            self.width,
+            self.height,
+        )))
+    }
+}

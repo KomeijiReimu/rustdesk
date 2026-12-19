@@ -1,6 +1,7 @@
 use super::{Data, InvokeUiSession, Message, PrivacyScreenImage, Remote, Stream};
 use crate::privacy_mode::{
-    screen_image, PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE, PRIVACY_MODE_IMPL_WIN_MAG,
+    screen_image, PRIVACY_MODE_IMPL_LINUX, PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE,
+    PRIVACY_MODE_IMPL_WIN_MAG,
 };
 use flutter_rust_bridge::StreamSink;
 use std::{
@@ -56,7 +57,7 @@ impl State {
         self.active = on
             && matches!(
                 key,
-                PRIVACY_MODE_IMPL_WIN_MAG | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+                PRIVACY_MODE_IMPL_WIN_MAG | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE | PRIVACY_MODE_IMPL_LINUX
             );
         if !self.active {
             self.finish("Privacy mode ended");
@@ -110,7 +111,7 @@ impl<T: InvokeUiSession> Remote<T> {
     fn can_fetch_privacy_screen(&self, peer: &Stream) -> bool {
         self.is_connected
             && self.handler.is_default()
-            && self.peer_info.platform == "Windows"
+            && matches!(self.peer_info.platform.as_str(), "Windows" | "Linux")
             && self.privacy_screen.preview_supported
             && peer.is_secured()
             && !self.handler.lc.read().unwrap().view_only.v

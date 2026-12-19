@@ -2286,13 +2286,23 @@ class _DisplayState extends State<_Display> {
       debugPrint('failed to parse supported privacy mode impls, err=$e');
       return Offstage();
     }
-    final imageButton = isWindows && supportsPrivacyScreenImage(privacyModeImpls)
+    final imageButton = (isWindows || isLinux) &&
+            supportsPrivacyScreenImage(privacyModeImpls)
         ? _Button('Privacy screen image', () => showPrivacyScreenImageDialog())
         : null;
     if (privacyModeImpls.length < 2) {
       return imageButton == null
           ? Offstage()
-          : _Card(title: 'Privacy mode', children: [imageButton]);
+          : _Card(title: 'Privacy mode', children: [
+              imageButton,
+              if (isLinux)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                      translate('Press Ctrl+P on this computer to exit privacy mode.'),
+                      style: Theme.of(context).textTheme.bodySmall),
+                ).marginOnly(left: _kContentHMargin, top: 4),
+            ]);
     }
 
     final key = 'privacy-mode-impl-key';

@@ -93,6 +93,18 @@ impl Connection<'_> {
                 started: Some(Instant::now()),
                 ..Default::default()
             };
+            #[cfg(target_os = "linux")]
+            {
+                let tx = self.tx_from_authed.clone();
+                hbb_common::tokio::task::spawn_blocking(move || {
+                    let image = privacy_mode::linux::preview().into();
+                    if tx.send(Data::PrivacyPreviewReply { token, image }).is_err() {
+                        hbb_common::log::trace!("Privacy preview requester disconnected");
+                    }
+                });
+                return;
+            }
+            #[cfg(windows)]
             if self
                 .tx_to_cm
                 .send(Data::PrivacyPreviewRequest(token))
@@ -100,7 +112,10 @@ impl Connection<'_> {
             {
                 return;
             }
-            self.preview.pending = None;
+            #[cfg(windows)]
+            {
+                self.preview.pending = None;
+            }
         }
         self.send_preview(request.id, request.offset as usize).await;
     }

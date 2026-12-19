@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
+import 'package:flutter_hbb/common/widgets/toolbar.dart' show toolbarPrivacyMode;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/models/model.dart';
@@ -17,6 +18,7 @@ class _Binding extends Fake implements RustdeskImpl {
   final requests = <SessionID>[];
   final uploads = <Uint8List>[];
   final hints = <String>[];
+  bool privacyOn = true;
   late Stream<Uint8List> Function() preview;
 
   @override
@@ -45,7 +47,7 @@ class _Binding extends Fake implements RustdeskImpl {
   @override
   bool sessionGetToggleOptionSync(
           {required SessionID sessionId, required String arg, dynamic hint}) =>
-      arg == 'privacy-mode';
+      arg == 'privacy-mode' && privacyOn;
 
   @override
   String translate(
@@ -163,6 +165,55 @@ void main() {
     await tester.tap(find.text('Restore default'));
     await settle(tester);
     expect(bridge.requests, [window.sessionId, window.sessionId]);
+    expect(find.text(remote), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await settle(tester, ready: dialogClosed);
+    expect(bridge.uploads.last, isEmpty);
+    expect(bridge.hints, ['Y', '']);
+    expect(support.listSync(recursive: true).whereType<File>(), isEmpty);
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('Linux: save before enabling, restore on enable, reset to host',
+      (tester) async {
+    await mount(tester);
+    final wasMobile = isMobile;
+    addTearDown(() => isMobile = wasMobile);
+    isMobile = true;
+    tester.view.physicalSize = const Size(412, 892);
+    window.ffiModel.pi
+      ..platform = kPeerPlatformLinux
+      ..platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl] = const [
+        [kPrivacyModeImplLinux, 'Privacy mode']
+      ];
+    final state = PrivacyModeState.find(window.id)..value = '';
+    bridge.privacyOn = false;
+    final context = tester.element(find.byType(Scaffold));
+    expect(toolbarPrivacyMode(state, context, window.id, window).single.value,
+        isFalse);
+    showPrivacyScreenImageDialog(ffi: window);
+    await settle(tester);
+    expect(find.text(remote), findsOneWidget);
+    expect(find.text('Choose from gallery'), findsOneWidget);
+    await tester.tap(find.text('Stretch'));
+    await tester.pump();
+    expect(find.textContaining('only when privacy mode is on'), findsOneWidget);
+    bool dialogClosed() => find.text('Privacy screen image').evaluate().isEmpty;
+    await tester.tap(find.text('Save'));
+    await settle(tester, ready: dialogClosed);
+    expect(bridge.uploads, isEmpty);
+    expect(bridge.hints, ['Y']);
+
+    bridge.privacyOn = true;
+    state.value = kPrivacyModeImplLinux;
+    await tester.runAsync(() => restorePrivacyScreenImage(window, window.id));
+    expect(bridge.uploads.single, [2, ...data.skip(1)]);
+    showPrivacyScreenImageDialog(ffi: window);
+    await settle(tester);
+    expect(bridge.requests, [window.sessionId]);
+    expect(tester.widget<Image>(find.byType(Image)).fit, BoxFit.fill);
+    await tester.tap(find.text('Restore default'));
+    await settle(tester);
     expect(find.text(remote), findsOneWidget);
     await tester.tap(find.text('Save'));
     await settle(tester, ready: dialogClosed);

@@ -24,6 +24,8 @@ pub mod win_mag;
 pub mod win_topmost_window;
 #[cfg(any(windows, feature = "flutter", test))]
 pub(crate) mod screen_image;
+#[cfg(all(target_os = "linux", feature = "flutter"))]
+pub(crate) mod linux;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -43,6 +45,7 @@ pub const PRIVACY_MODE_IMPL_WIN_MAG: &str = "privacy_mode_impl_mag";
 pub const PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE: &str =
     "privacy_mode_impl_exclude_from_capture";
 pub const PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtual_display";
+pub const PRIVACY_MODE_IMPL_LINUX: &str = "privacy_mode_impl_linux";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
@@ -142,7 +145,11 @@ lazy_static::lazy_static! {
             {
                 macos::PRIVACY_MODE_IMPL.to_owned()
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(target_os = "linux", feature = "flutter"))]
+            {
+                PRIVACY_MODE_IMPL_LINUX.to_owned()
+            }
+            #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "flutter"))))]
             {
                 "".to_owned()
             }
@@ -168,6 +175,8 @@ lazy_static::lazy_static! {
     static ref PRIVACY_MODE_CREATOR: Arc<Mutex<HashMap<&'static str, PrivacyModeCreator>>> = {
         #[cfg(not(windows))]
         let mut map: HashMap<&'static str, PrivacyModeCreator> = HashMap::new();
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        map.insert(PRIVACY_MODE_IMPL_LINUX, |_| Box::new(linux::PrivacyModeImpl));
         #[cfg(target_os = "macos")]
         {
             map.insert(macos::PRIVACY_MODE_IMPL, |impl_key: &str| {
@@ -278,6 +287,10 @@ pub async fn turn_on_privacy(
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    if is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_LINUX) {
+        return Some(linux::activate(conn_id).await);
+    }
     #[cfg(windows)]
     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         && crate::virtual_display_manager::is_amyuni_idd()
@@ -582,7 +595,14 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
         // doesn't provide multiple modes like Windows does.
         vec![(macos::PRIVACY_MODE_IMPL, "privacy_mode_impl_macos_tip")]
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    {
+        if linux::supported() {
+            return vec![(PRIVACY_MODE_IMPL_LINUX, "Press Ctrl+P on this computer to exit privacy mode.")];
+        }
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", feature = "flutter"))))]
     {
         Vec::new()
     }
@@ -634,6 +654,10 @@ pub fn check_privacy_mode_err(
 
 #[inline]
 pub fn is_privacy_mode_supported() -> bool {
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    if !linux::supported() && !is_in_privacy_mode() {
+        return false;
+    }
     !DEFAULT_PRIVACY_MODE_IMPL.is_empty()
 }
 

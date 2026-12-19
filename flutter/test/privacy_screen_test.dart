@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -67,17 +68,38 @@ void main() {
 
     final preview = tester.getSize(find.byType(AspectRatio));
     expect(preview.aspectRatio, closeTo(16 / 9, 0.001));
+    if (Platform.isLinux) {
+      expect(find.textContaining('Ctrl+P'), findsOneWidget);
+      expect(find.textContaining('next time privacy mode starts'), findsOneWidget);
+    }
   });
 
-  test('Mode 1 alone is enough locally; peers need control and file rights',
+  test('Linux uses the fixed home path and refuses linked images and folders',
+      () async {
+    final home = await Directory.systemTemp.createTemp('privacy-home-');
+    addTearDown(() => home.delete(recursive: true));
+    final file = await linuxPrivacyScreenFile(home.path, createDirectory: true);
+    expect(file.path, '${home.path}/.local/share/RustDesk/privacy-screen.bin');
+    expect(await file.parent.exists(), isTrue);
+    final unsafe = throwsA(isA<FileSystemException>());
+    await expectLater(linuxPrivacyScreenFile('relative'), unsafe);
+    await Link(file.path).create('${home.path}/other');
+    await expectLater(linuxPrivacyScreenFile(home.path), unsafe);
+    await file.parent.rename('${home.path}/other');
+    await Link(file.parent.path).create('${home.path}/other');
+    await expectLater(linuxPrivacyScreenFile(home.path, createDirectory: true), unsafe);
+  }, skip: !Platform.isLinux);
+
+  test('Supported image modes still require control and file rights on peers',
       () {
     for (final key in [
       kPrivacyModeImplMag,
-      kPrivacyModeImplExcludeFromCapture
+      kPrivacyModeImplExcludeFromCapture,
+      kPrivacyModeImplLinux,
     ]) {
       expect(
           supportsPrivacyScreenImage([
-            [key, 'Mode 1']
+            [key, 'Privacy mode']
           ]),
           isTrue);
     }

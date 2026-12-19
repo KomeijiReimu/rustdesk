@@ -3208,7 +3208,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 .unwrap_or(false);
             #[cfg(feature = "flutter")]
             {
-                self.privacy_screen.supported = pi.platform == "Windows"
+                self.privacy_screen.supported = matches!(pi.platform.as_str(), "Windows" | "Linux")
                     && platform_additions
                         .get("privacy_screen_image")
                         .and_then(|v| v.as_bool()) == Some(true);

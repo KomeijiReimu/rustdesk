@@ -2010,8 +2010,7 @@ class FfiModel with ChangeNotifier {
         final ffi = parent.target;
         if (confirmed && ffi != null && ffi.sessionId == sessionId &&
             evt['restore_image_session'] == sessionId.toString() &&
-            (privacyModeImpl == kPrivacyModeImplMag ||
-                privacyModeImpl == kPrivacyModeImplExcludeFromCapture)) {
+            isPrivacyScreenImageImpl(privacyModeImpl)) {
           unawaited(restorePrivacyScreenImage(ffi, peerId));
         }
       } else {

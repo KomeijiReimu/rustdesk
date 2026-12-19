@@ -82,7 +82,7 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod lan_video;
-#[cfg(all(windows, feature = "flutter"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
 mod privacy_preview;
 mod session_control;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -451,9 +451,9 @@ pub struct Connection<'a> {
     recording: bool,
     block_input: bool,
     privacy_mode: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     privacy_image: privacy_mode::screen_image::Upload,
-    #[cfg(all(windows, feature = "flutter"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
     preview: privacy_preview::Preview,
     // Dropping the receiver cancels the pending activation.
     #[cfg(windows)]
@@ -726,9 +726,9 @@ impl Connection<'_> {
             recording: Self::permission(keys::OPTION_ENABLE_RECORD_SESSION, &control_permissions),
             block_input: Self::permission(keys::OPTION_ENABLE_BLOCK_INPUT, &control_permissions),
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
             privacy_image: Default::default(),
-            #[cfg(all(windows, feature = "flutter"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
             preview: Default::default(),
             #[cfg(windows)]
             privacy_preparation: None,
@@ -969,7 +969,7 @@ impl Connection<'_> {
                             if !enabled && (name == "file" || name == "keyboard") && !conn.cancel_session_drop().await {
                                 break;
                             }
-                            #[cfg(windows)]
+                            #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
                             if !enabled && matches!(name.as_str(), "file" | "keyboard" | "privacy_mode") {
                                 conn.privacy_image = Default::default();
                                 #[cfg(feature = "flutter")]
@@ -1392,6 +1392,19 @@ impl Connection<'_> {
                 },
                 Some(data) = rx_from_authed.recv() => {
                     match data {
+                        #[cfg(all(target_os = "linux", feature = "flutter"))]
+                        ipc::Data::PrivacyPreviewReply { token, image } => conn.preview_ready(token, image).await,
+                        #[cfg(all(target_os = "linux", feature = "flutter"))]
+                        ipc::Data::PrivacyModeState((owner, state, key)) => {
+                            if owner == id && privacy_mode::get_privacy_mode_conn_id() != Some(id) {
+                                conn.privacy_image = Default::default();
+                                let state = match state {
+                                    privacy_mode::PrivacyModeState::OffByPeer => back_notification::PrivacyModeState::PrvOffByPeer,
+                                    _ => back_notification::PrivacyModeState::PrvOffUnknown,
+                                };
+                                conn.send(crate::common::make_privacy_mode_msg(state, key)).await;
+                            }
+                        }
                         ipc::Data::EndRemoteControl(ready) => {
                             if ready.is_closed() { continue; }
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1484,7 +1497,7 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     conn.portable_check();
-                    #[cfg(all(windows, feature = "flutter"))]
+                    #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
                     conn.preview.expire();
                     #[cfg(windows)]
                     if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
@@ -1620,6 +1633,11 @@ impl Connection<'_> {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Event(queued) => {
+                        // Closing the other controllers does not drain their input workers.
+                        #[cfg(all(target_os = "linux", feature = "flutter"))]
+                        if !privacy_mode::linux::allows_input(conn_id) {
+                            continue;
+                        }
                         #[cfg(windows)]
                         if queued.generation != generation.load(Ordering::SeqCst) {
                             continue;
@@ -2390,6 +2408,17 @@ impl Connection<'_> {
         {
             if crate::platform::current_is_wayland() {
                 platform_additions.insert("is_wayland".into(), json!(true));
+            }
+            #[cfg(feature = "flutter")]
+            if self.is_authed_remote_conn() && privacy_mode::is_privacy_mode_supported() {
+                platform_additions.insert("supported_privacy_mode_impl".into(), json!(privacy_mode::get_supported_privacy_mode_impl()));
+                platform_additions.insert("privacy_input_guard".into(), json!(true));
+                if self.stream.is_secured() {
+                    platform_additions.insert("privacy_screen_image".into(), json!(true));
+                    if crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y" {
+                        platform_additions.insert("privacy_screen_preview".into(), json!(true));
+                    }
+                }
             }
         }
         #[cfg(target_os = "windows")]
@@ -3971,7 +4000,7 @@ impl Connection<'_> {
                 return true;
             }
             match msg.union {
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
                 Some(message::Union::PrivacyScreenImage(chunk)) => {
                     self.handle_privacy_screen_image(chunk).await;
                 }
@@ -4923,6 +4952,8 @@ impl Connection<'_> {
                             request.display as _,
                             request.sid.clone(),
                             tx,
+                            #[cfg(all(target_os = "linux", feature = "flutter"))]
+                            self.inner.id,
                         );
                         self.refresh_video_display(Some(request.display as usize));
                     }
@@ -5875,6 +5906,11 @@ impl Connection<'_> {
                 if q == BoolOption::Yes && !self.cancel_session_drop().await {
                     self.on_close("File transfer cancellation failed", true).await;
                 }
+                #[cfg(all(target_os = "linux", feature = "flutter"))]
+                if q == BoolOption::Yes {
+                    self.privacy_image = Default::default();
+                    self.preview = Default::default();
+                }
                 #[cfg(windows)]
                 if q == BoolOption::Yes && self.peer_keyboard_enabled() {
                     self.privacy_image = Default::default();
@@ -6035,7 +6071,7 @@ impl Connection<'_> {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     async fn handle_privacy_screen_image(&mut self, chunk: PrivacyScreenImage) {
         if chunk.fetch {
             #[cfg(feature = "flutter")]
@@ -6047,18 +6083,25 @@ impl Connection<'_> {
             return;
         }
         let conn_id = self.inner.id();
+        #[cfg(windows)]
+        let active = privacy_mode::image_broker_pid(conn_id).is_some();
+        #[cfg(target_os = "linux")]
+        let active = self.stream.is_secured() && privacy_mode::get_privacy_mode_conn_id() == Some(conn_id);
         // Like file drop, one-way transfer permits uploads, independent of clipboard sync.
         let permitted = self.is_authed_remote_conn()
             && self.services_subed
             && self.peer_keyboard_enabled()
             && self.privacy_mode
             && self.file
-            && privacy_mode::image_broker_pid(conn_id).is_some();
+            && active;
         let result = match self.privacy_image.receive(&chunk, permitted) {
             Ok(None) => return,
             Err(error) => Err(error),
             // Await delivery so an earlier refresh cannot overtake a reset or newer image.
             Ok(Some(payload)) => tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "linux")]
+                return privacy_mode::linux::send_screen_image(conn_id, &payload);
+                #[cfg(windows)]
                 privacy_mode::win_topmost_window::send_screen_image(conn_id, &payload)
             })
             .await
@@ -6079,7 +6122,7 @@ impl Connection<'_> {
     }
 
     async fn turn_on_privacy_with_image(&mut self, impl_key: String, _image_pending: bool, _request_id: u64) {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
         {
             self.privacy_image = Default::default();
         }
@@ -6228,7 +6271,7 @@ impl Connection<'_> {
     }
 
     async fn turn_off_privacy(&mut self, impl_key: String) {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
         {
             self.privacy_image = Default::default();
         }

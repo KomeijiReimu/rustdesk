@@ -430,12 +430,13 @@ impl<T: InvokeUiSession> Session<T> {
     #[cfg(feature = "flutter")]
     pub(crate) fn privacy_image_pending(&self, lc: &LoginConfigHandler, impl_key: &str) -> bool {
         use crate::privacy_mode::{
-            PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE, PRIVACY_MODE_IMPL_WIN_MAG,
+            PRIVACY_MODE_IMPL_LINUX, PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE,
+            PRIVACY_MODE_IMPL_WIN_MAG,
         };
 
         matches!(
             impl_key,
-            "" | PRIVACY_MODE_IMPL_WIN_MAG | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
+            "" | PRIVACY_MODE_IMPL_WIN_MAG | PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE | PRIVACY_MODE_IMPL_LINUX
         ) && *self.privacy_image_saved.read().unwrap()
             && lc.conn_type == ConnType::DEFAULT_CONN
             && lc.is_privacy_mode_supported()
@@ -443,7 +444,7 @@ impl<T: InvokeUiSession> Session<T> {
             && *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.peer_info.as_ref().is_some_and(|pi| {
-                pi.platform == "Windows"
+                matches!(pi.platform.as_str(), "Windows" | "Linux")
                     && serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
                         .is_ok_and(|v| v["privacy_screen_image"] == true)
             })
