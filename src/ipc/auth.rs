@@ -271,7 +271,7 @@ fn peer_pid_from_fd(fd: RawFd) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 #[inline]
-fn peer_cred_from_fd(fd: RawFd) -> Option<libc::ucred> {
+pub(crate) fn peer_cred_from_fd(fd: RawFd) -> Option<libc::ucred> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as _;
     let rc = unsafe {

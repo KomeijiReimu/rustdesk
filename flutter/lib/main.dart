@@ -290,18 +290,22 @@ void runConnectionManagerScreen() async {
     MyTheme.currentThemeMode(),
   );
   final hide = await bind.cmGetConfig(name: "hide_cm") == 'true';
-  gFFI.serverModel.hideCm = hide;
   if (hide) {
     await hideCmWindow(isStartup: true);
   } else {
     await showCmWindow(isStartup: true);
   }
   setResizable(false);
+  gFFI.serverModel.hideCm = hide;
   // Start the uni links handler and redirect links to Native, not for Flutter.
   listenUniLinks(handleByFlutter: false);
 }
 
 bool _isCmReadyToShow = false;
+bool get _canRefreshCmWindow =>
+    _isCmReadyToShow &&
+    !gFFI.serverModel.isCmClosing &&
+    !gFFI.serverModel.sessionDropBarActive;
 
 showCmWindow({bool isStartup = false}) async {
   if (isStartup) {
@@ -318,14 +322,22 @@ showCmWindow({bool isStartup = false}) async {
     await windowManager.setSizeAlignment(
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 1) {
+  } else if (_canRefreshCmWindow) {
+    try {
+      if (await windowManager.getOpacity() == 1) return;
+      if (!_canRefreshCmWindow) return;
       await windowManager.setOpacity(1);
+      if (!_canRefreshCmWindow) return;
       await windowManager.focus();
+      if (!_canRefreshCmWindow) return;
       await windowManager.minimize(); //needed
+      if (!_canRefreshCmWindow) return;
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-      windowOnTop(null);
+      if (_canRefreshCmWindow) await windowOnTop(null);
+    } on PlatformException catch (e) {
+      // GTK can destroy the CM while a window request is in flight.
+      if (!isLinux || e.code != 'window_destroyed') rethrow;
     }
   }
 }
@@ -340,12 +352,18 @@ hideCmWindow({bool isStartup = false}) async {
     await windowManager.minimize();
     await windowManager.hide();
     _isCmReadyToShow = true;
-  } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 0) {
+  } else if (_canRefreshCmWindow) {
+    try {
+      if (await windowManager.getOpacity() == 0) return;
+      if (!_canRefreshCmWindow) return;
       await windowManager.setOpacity(0);
+      // The Linux CM can start closing while the opacity calls are pending.
+      if (!_canRefreshCmWindow) return;
       bind.mainHideDock();
       await windowManager.minimize();
       await windowManager.hide();
+    } on PlatformException catch (e) {
+      if (!isLinux || e.code != 'window_destroyed') rethrow;
     }
   }
 }

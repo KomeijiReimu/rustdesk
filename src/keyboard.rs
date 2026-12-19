@@ -415,15 +415,14 @@ pub mod client {
         ) {
             return;
         }
-        #[cfg(not(feature = "flutter"))]
-        let _ = session_id;
-
         let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
             return;
         }
         let peer = session.peer_platform().to_lowercase();
-        for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
+        for key_event in event_to_key_events_for_session(
+            peer, event, keyboard_mode, lock_modes, Some(&session_id),
+        ) {
             session.send_key_event(&key_event);
         }
     }
@@ -1005,6 +1004,11 @@ pub fn convert_numpad_keys(key: Key) -> Key {
     if get_key_state(enigo::Key::NumLock) {
         return key;
     }
+    numpad_navigation_key(key)
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn numpad_navigation_key(key: Key) -> Key {
     match key {
         Key::Kp0 => Key::Insert,
         Key::KpDecimal => Key::Delete,
@@ -1040,16 +1044,46 @@ fn update_modifiers_state(event: &Event) {
 }
 
 pub fn event_to_key_events(
+    peer: String,
+    event: &Event,
+    keyboard_mode: KeyboardMode,
+    lock_modes: Option<i32>,
+) -> Vec<KeyEvent> {
+    event_to_key_events_for_session(peer, event, keyboard_mode, lock_modes, None)
+}
+
+fn event_to_key_events_for_session(
     mut peer: String,
     event: &Event,
     keyboard_mode: KeyboardMode,
     _lock_modes: Option<i32>,
+    _session_id: Option<&SessionID>,
 ) -> Vec<KeyEvent> {
     peer.retain(|c| !c.is_whitespace());
 
     update_modifiers_state(event);
 
+    #[cfg(windows)]
+    let mut keypad = None;
     match event.event_type {
+        #[cfg(windows)]
+        EventType::KeyPress(key) | EventType::KeyRelease(key)
+            if peer == OS_LOWER_WINDOWS
+                && matches!(keyboard_mode, KeyboardMode::Map | KeyboardMode::Translate)
+                && matches!(event.position_code, 0x47..=0x49 | 0x4B..=0x4D | 0x4F..=0x53) =>
+        {
+            let shifts = {
+                let keys = MODIFIERS_STATE.lock().unwrap();
+                (keys[&Key::ShiftLeft], keys[&Key::ShiftRight])
+            };
+            let num_lock = _lock_modes.map_or_else(
+                || get_key_state(enigo::Key::NumLock),
+                |m| m & (1 << 2) != 0,
+            );
+            let nav = !num_lock || shifts.0 || shifts.1;
+            let digit = windows_keypad_digit(&mut TO_RELEASE.lock().unwrap(), event, key, nav);
+            keypad = Some((digit, num_lock, shifts));
+        }
         EventType::KeyPress(key) => {
             TO_RELEASE.lock().unwrap().insert(key, event.clone());
         }
@@ -1089,7 +1123,60 @@ pub fn event_to_key_events(
             }
         }
     }
+    #[cfg(windows)]
+    if let Some((digit, num_lock, shifts)) = keypad {
+        #[cfg(feature = "flutter")]
+        let shifts = shortcuts::remote_shifts(_session_id, shifts);
+        windows_shift_keypad(&mut key_events, digit, num_lock, shifts);
+    }
     key_events
+}
+
+#[cfg(any(windows, test))]
+fn windows_keypad_digit(held: &mut HashMap<Key, Event>, event: &Event, key: Key, nav: bool) -> bool {
+    // The VK can change between edges. Keep the physical owner and save the
+    // effective VK in its release copy, also used after focus loss drains held.
+    let mut vk = event.platform_code;
+    if let Some((&owner, saved)) = held.iter().find(|(_, e)| e.position_code == event.position_code) {
+        vk = saved.platform_code;
+        if matches!(event.event_type, EventType::KeyRelease(_)) {
+            held.remove(&owner);
+        }
+    } else if matches!(event.event_type, EventType::KeyPress(_)) {
+        if nav {
+            vk = rdev::win_code_from_key(numpad_navigation_key(key)).unwrap_or(vk);
+        }
+        held.insert(key, Event { platform_code: vk, ..event.clone() });
+    }
+    is_numpad_rdev_key(&rdev::win_key_from_keycode(vk))
+}
+
+#[cfg(any(windows, test))]
+fn windows_shift_keypad(events: &mut Vec<KeyEvent>, digit: bool, num_lock: bool, shifts: (bool, bool)) {
+    let [key] = events.as_mut_slice() else { return };
+    if !matches!(key.union, Some(key_event::Union::Chr(_))) {
+        return;
+    }
+    key.modifiers.retain(|m| *m != ControlKey::NumLock.into());
+    let (left, right) = shifts;
+    // A late Shift also inverts a numeric key-up, leaving the digit held.
+    // Navigation consumes a single Shift only on down; both request selection.
+    if digit {
+        key.modifiers.push(ControlKey::NumLock.into());
+    } else if !key.down || !num_lock || left == right {
+        return;
+    }
+    let mode = key.mode;
+    for (held, scan) in [(left, 0x2A), (right, 0x36)] {
+        if held {
+            let mut shift = KeyEvent::new();
+            shift.mode = mode;
+            shift.set_chr(scan);
+            events.insert(0, shift.clone());
+            shift.down = true;
+            events.push(shift);
+        }
+    }
 }
 
 pub fn send_key_event(key_event: &KeyEvent) {
@@ -1794,6 +1881,63 @@ impl UnicodePacket {
 #[cfg(test)]
 mod tests {
     use super::UnicodePacket;
+
+    #[test]
+    fn windows_keypad_home_preserves_scan_and_num_lock() {
+        use super::*;
+
+        let mut held = HashMap::new();
+        let mut encode = |key, down, shifts, num_lock: bool| {
+            let event = Event {
+                time: std::time::SystemTime::now(),
+                event_type: if down {
+                    EventType::KeyPress(key)
+                } else {
+                    EventType::KeyRelease(key)
+                },
+                platform_code: rdev::win_code_from_key(key).unwrap(),
+                position_code: 0x47,
+                unicode: None,
+                usb_hid: 0,
+                #[cfg(any(windows, target_os = "macos"))]
+                extra_data: 0,
+            };
+            let nav = !num_lock || shifts != (false, false);
+            let digit = windows_keypad_digit(&mut held, &event, key, nav);
+            let mut packet = KeyEvent::new();
+            packet.set_chr(0x47);
+            packet.down = down;
+            let mut events = vec![packet];
+            windows_shift_keypad(&mut events, digit, num_lock, shifts);
+            events
+                .into_iter()
+                .map(|e| {
+                    let scan = e.chr() as i32;
+                    let num = e.modifiers.contains(&ControlKey::NumLock.into());
+                    (if e.down { scan } else { -scan }, num)
+                })
+                .collect::<Vec<_>>()
+        };
+        let none = (false, false);
+        let (left, right, both) = ((true, false), (false, true), (true, true));
+        for (key, shifts, scan) in [(Key::Home, left, 0x2A), (Key::Kp7, right, 0x36)] {
+            assert_eq!(
+                encode(key, true, shifts, true),
+                [(-scan, false), (0x47, false), (scan, false)]
+            );
+            assert_eq!(encode(key, false, none, true), [(-0x47, false)]);
+        }
+        assert_eq!(encode(Key::Kp7, true, none, true), [(0x47, true)]);
+        assert_eq!(
+            encode(Key::Home, true, right, true),
+            [(-0x36, false), (0x47, true), (0x36, false)]
+        );
+        assert_eq!(
+            encode(Key::Kp7, false, both, true),
+            [(-0x36, false), (-0x2A, false), (-0x47, true), (0x2A, false), (0x36, false)]
+        );
+        assert_eq!(encode(Key::Kp7, true, both, true), [(0x47, false)]);
+    }
 
     #[test]
     fn unicode_packets_preserve_bmp_and_surrogate_pairs() {

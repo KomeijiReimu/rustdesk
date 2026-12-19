@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/connection_recovery.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -100,6 +101,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _iosKeyboardWorkaroundTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
+  final _recoveryLayer = ConnectionRecoveryLayer(gFFI);
+  bool _obscured = false;
   final _qualityMonitor = GlobalKey<MobileQualityMonitorState>();
 
   final keyboardVisibilityController = KeyboardVisibilityController();
@@ -154,7 +157,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
     gFFI.chatModel
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
-    _blockableOverlayState.applyFfi(gFFI);
+    _recoveryLayer.attach(_blockableOverlayState);
+    if (!isWeb) gFFI.ffiModel.recovery.addListener(_onRecoveryChanged);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
@@ -222,6 +226,31 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  void _onRecoveryChanged() {
+    final obscured = gFFI.ffiModel.recovery.obscured;
+    if (_obscured == obscured) return;
+    _obscured = obscured;
+    if (obscured) {
+      _timer?.cancel();
+      _iosKeyboardWorkaroundTimer?.cancel();
+      if (_showEdit) setState(() => _showEdit = false);
+      // These floating controls can live in the navigator's global overlay.
+      gFFI.dialogManager.hideMobileActionsOverlay(store: false);
+      gFFI.chatModel.hideChatOverlay();
+    } else {
+      gFFI.dialogManager.loadMobileActionsOverlayVisible();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            _obscured ||
+            gFFI.dialogManager.hasOpenDialogs.value ||
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+            ModalRoute.of(context)?.isCurrent != true) return;
+        _physicalFocusNode.requestFocus();
+        gFFI.ffiModel.tryShowAndroidActionsOverlay();
+      });
+    }
+  }
+
   void _syncHardwareInput() {
     final hardware = _androidHardwareInput;
     if (hardware == null || !mounted) return;
@@ -284,6 +313,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    if (!isWeb) gFFI.ffiModel.recovery.removeListener(_onRecoveryChanged);
     if (_androidHardwareInput != null) {
       _physicalFocusNode.removeListener(_syncHardwareInput);
       gFFI.ffiModel.removeListener(_syncHardwareInput);
@@ -392,6 +422,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
+    if (_obscured) return;
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
@@ -526,7 +557,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   // handle mobile virtual keyboard
   void handleSoftKeyboardInput(String newValue) {
-    if (!inputModel.keyboardInputAllowed) {
+    if (_obscured || !inputModel.keyboardInputAllowed) {
       return;
     }
     if (isIOS) {
@@ -604,7 +635,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
 
-    return WillPopScope(
+    final page = WillPopScope(
       onWillPop: () async {
         clientClose(sessionId, gFFI);
         return false;
@@ -646,7 +677,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           gFFI.ffiModel.waitForFirstImage.isTrue
                       ? emptyOverlay(MyTheme.canvasColor)
                       : () {
-                          gFFI.ffiModel.tryShowAndroidActionsOverlay();
+                          if (!_obscured) {
+                            gFFI.ffiModel.tryShowAndroidActionsOverlay();
+                          }
                           return Offstage();
                         }(),
                   _bottomWidget(),
@@ -668,8 +701,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 OrientationBuilder(builder: (ctx, orientation) {
                               if (_currentOrientation != orientation) {
                                 Timer(const Duration(milliseconds: 200), () {
-                                  gFFI.dialogManager
-                                      .resetMobileActionsOverlay(ffi: gFFI);
+                                  if (!_obscured) {
+                                    gFFI.dialogManager
+                                        .resetMobileActionsOverlay(ffi: gFFI);
+                                  }
                                   _currentOrientation = orientation;
                                   gFFI.canvasModel.updateViewStyle();
                                 });
@@ -694,6 +729,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             )),
           )),
     );
+    return _recoveryLayer.wrap(page,
+        onClose: () => clientClose(sessionId, gFFI));
   }
 
   bool _handleLocalKeyEvent(KeyEvent event) => handleMobileLocalKeyEvent(event,

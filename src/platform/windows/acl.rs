@@ -236,6 +236,116 @@ pub(crate) fn current_process_user_sid_string() -> ResultType<String> {
     result
 }
 
+pub(crate) fn authorize_file_drop_cm_user(cm: HANDLE, session: u32) -> ResultType<()> {
+    use base::platform::windows::RAIIHandle;
+    use hbb_common::anyhow::Context;
+    use windows::Win32::{
+        Security::{
+            Authorization::{GetSecurityInfo, SetSecurityInfo, GRANT_ACCESS, SE_KERNEL_OBJECT},
+            EqualSid, IsValidSid, IsWellKnownSid, WinLocalSystemSid,
+        },
+        System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // Use the session's logon token, not a process selected by its executable name.
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session: u32, token: *mut HANDLE) -> windows::core::BOOL;
+    }
+
+    let system = super::is_process_running_as_system(std::process::id())?;
+    let current = unsafe { GetCurrentProcess() };
+    let mut expected = HANDLE::default();
+    if system {
+        if !super::get_available_sessions(false)
+            .iter()
+            .any(|s| s.sid == session)
+        {
+            bail!("File drop session is not active");
+        }
+        unsafe { WTSQueryUserToken(session, &mut expected) }
+            .ok()
+            .context("Failed to obtain the file drop session user token")?;
+    } else {
+        unsafe { OpenProcessToken(current, TOKEN_QUERY, &mut expected) }?;
+    }
+    let _expected = RAIIHandle(expected.0.cast());
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(cm, TOKEN_QUERY, &mut token) }?;
+    let _token = RAIIHandle(token.0.cast());
+    let user_buf = unsafe { read_token_user_buffer(expected, "file drop session")? };
+    let peer_buf = unsafe { read_token_user_buffer(token, "file drop CM")? };
+    let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(user_buf.as_ptr().cast()) };
+    let peer: TOKEN_USER = unsafe { std::ptr::read_unaligned(peer_buf.as_ptr().cast()) };
+    let (sid, cm_sid) = (user.User.Sid, peer.User.Sid);
+    if sid.0.is_null()
+        || cm_sid.0.is_null()
+        || unsafe {
+            !IsValidSid(sid).as_bool()
+                || !IsValidSid(cm_sid).as_bool()
+                || IsWellKnownSid(cm_sid, WinLocalSystemSid).as_bool()
+                || EqualSid(sid, cm_sid).is_err()
+        }
+    {
+        bail!("File drop CM does not belong to the expected interactive user");
+    }
+    if !system {
+        return Ok(());
+    }
+
+    // The CM must independently verify our session and image by PID. Merge only
+    // limited query access on this process, never permissions on its token.
+    let mut old_acl = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        GetSecurityInfo(
+            current,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old_acl),
+            None,
+            Some(&mut sd),
+        )
+        .ok()
+        .context("Failed to read the file drop server process DACL")?;
+    }
+    let _sd = LocalAllocGuard(sd.0);
+    if old_acl.is_null() {
+        bail!("File drop server process has no restricted DACL");
+    }
+    let mut entry = make_sid_trustee_entry(
+        sid.0,
+        PROCESS_QUERY_LIMITED_INFORMATION.0,
+        NO_INHERITANCE,
+        false,
+    );
+    entry.grfAccessMode = GRANT_ACCESS;
+    let mut acl = std::ptr::null_mut();
+    unsafe { SetEntriesInAclW(Some(&[entry]), Some(old_acl), &mut acl) }
+        .ok()
+        .context("Failed to merge the file drop server process DACL")?;
+    if acl.is_null() {
+        bail!("Missing merged file drop server process DACL");
+    }
+    let _acl = LocalAllocGuard(acl.cast());
+    unsafe {
+        SetSecurityInfo(
+            current,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(acl),
+            None,
+        )
+        .ok()
+        .context("Failed to set the file drop server process DACL")?;
+    }
+    Ok(())
+}
+
 /// Hardens ACLs for portable-service shared-memory path (directory or file).
 ///
 /// Why:

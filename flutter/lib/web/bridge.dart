@@ -22,10 +22,12 @@ sealed class EventToUI {
   ) = EventToUI_Event;
   const factory EventToUI.rgba(
     int field0,
+    int field1,
   ) = EventToUI_Rgba;
   const factory EventToUI.texture(
     int field0,
     bool field1,
+    int field2,
   ) = EventToUI_Texture;
   const factory EventToUI.cursor({
     required String id,
@@ -44,17 +46,19 @@ class EventToUI_Event implements EventToUI {
 }
 
 class EventToUI_Rgba implements EventToUI {
-  const EventToUI_Rgba(final int field0) : field = field0;
+  const EventToUI_Rgba(final int field0, this.field1) : field = field0;
   final int field;
+  final int field1;
   int get field0 => field;
 }
 
 class EventToUI_Texture implements EventToUI {
-  const EventToUI_Texture(final int field0, final bool field1)
+  const EventToUI_Texture(final int field0, final bool field1, this.field2)
       : f0 = field0,
         f1 = field1;
   final int f0;
   final bool f1;
+  final int field2;
   int get field0 => f0;
   bool get field1 => f1;
 }
@@ -257,6 +261,41 @@ class RustdeskImpl {
     return Future(() => js.context.callMethod('setByName', ['reconnect']));
   }
 
+  // The web client owns its connection lifecycle in JS.
+  Future<void> sessionRecoveryAction(
+      {required UuidValue sessionId,
+      required String action,
+      required int round,
+      dynamic hint}) async {}
+
+  Future<void> sessionControlAction(
+      {required UuidValue sessionId,
+      required String action,
+      required String ticket,
+      dynamic hint}) async {
+    throw UnsupportedError('Session control actions are native only');
+  }
+
+  Future<void> sessionDrop(
+      {required UuidValue sessionId,
+      required String action,
+      required String offer,
+      required List<String> paths,
+      dynamic hint}) async {
+    throw UnsupportedError('Session file drops are native only');
+  }
+
+  Future<double> cmDropInputTime({required int connId, dynamic hint}) async => -1;
+
+  Future<void> cmDrop(
+      {required int connId,
+      required String action,
+      required String offer,
+      required List<String> paths,
+      dynamic hint}) async {
+    throw UnsupportedError('Connection manager file drops are native only');
+  }
+
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
@@ -277,6 +316,10 @@ class RustdeskImpl {
   Stream<String> sessionSetPrivacyScreenImage(
           {required UuidValue sessionId, required Uint8List data, dynamic hint}) =>
       Stream.value('Not supported');
+
+  Stream<Uint8List> sessionGetPrivacyScreenImage(
+          {required UuidValue sessionId, dynamic hint}) =>
+      Stream.value(Uint8List(0));
 
   Future<String?> sessionGetFlutterOption(
       {required UuidValue sessionId, required String k, dynamic hint}) {
@@ -1578,12 +1621,12 @@ class RustdeskImpl {
   }
 
   int sessionGetRgbaSize(
-      {required UuidValue sessionId, required int display, dynamic hint}) {
+      {required UuidValue sessionId, required int display, required int round, dynamic hint}) {
     return 0;
   }
 
   void sessionNextRgba(
-      {required UuidValue sessionId, required int display, dynamic hint}) {}
+      {required UuidValue sessionId, required int display, required int round, dynamic hint}) {}
 
   void sessionRegisterPixelbufferTexture(
       {required UuidValue sessionId,

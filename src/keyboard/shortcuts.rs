@@ -421,6 +421,23 @@ pub fn clear_session_state(session_id: &hbb_common::SessionID) {
     }
 }
 
+// A shortcut restores the physical modifier snapshot immediately, but the
+// remote only gets these keys back on the next forwarded non-modifier press.
+#[cfg(all(windows, feature = "flutter"))]
+pub(super) fn remote_shifts(
+    session_id: Option<&hbb_common::SessionID>,
+    shifts: (bool, bool),
+) -> (bool, bool) {
+    if shifts == (false, false) { return shifts; }
+    let sid = session_id.copied().unwrap_or_else(crate::flutter::get_cur_session_id);
+    let released = RELEASED_MODIFIERS.lock().unwrap();
+    let Some(held) = released.get(&sid) else { return shifts };
+    (
+        shifts.0 && !held.contains_key(&rdev::Key::ShiftLeft),
+        shifts.1 && !held.contains_key(&rdev::Key::ShiftRight),
+    )
+}
+
 /// Clear local state on focus loss when the shortcut already released the remote key.
 #[cfg(feature = "flutter")]
 pub(super) fn release_modifier_on_leave(key: rdev::Key) -> bool {
@@ -537,7 +554,7 @@ pub fn try_dispatch(
             | action_id::KEYBOARD_MODE_MAP | action_id::KEYBOARD_MODE_TRANSLATE
             | action_id::KEYBOARD_MODE_LEGACY)
     {
-        release_remote_non_modifiers(keyboard_mode, &peer, &send);
+        release_remote_non_modifiers(sid, keyboard_mode, &peer, &send);
     }
     release_remote_keys(sid, keyboard_mode, &peer, &send);
     if let EventType::KeyPress(k) = event.event_type {
@@ -600,11 +617,12 @@ fn restore_remote_modifiers(
 // keys too: their physical key-up may no longer balance the original key-down.
 #[cfg(feature = "flutter")]
 fn release_remote_non_modifiers(
+    session_id: &hbb_common::SessionID,
     keyboard_mode: &str,
     peer: &str,
     send: &impl Fn(&base::message_proto::KeyEvent),
 ) {
-    use super::{event_to_key_events, get_keyboard_mode_enum, is_modifier, TO_RELEASE};
+    use super::{event_to_key_events_for_session, get_keyboard_mode_enum, is_modifier, TO_RELEASE};
     let held: Vec<_> = TO_RELEASE.lock().unwrap().iter()
         .filter(|(key, _)| !is_modifier(key))
         .map(|(key, event)| (*key, event.clone()))
@@ -612,7 +630,7 @@ fn release_remote_non_modifiers(
     let mode = get_keyboard_mode_enum(keyboard_mode);
     for (key, mut event) in held {
         event.event_type = rdev::EventType::KeyRelease(key);
-        for key_event in event_to_key_events(peer.to_owned(), &event, mode, None) {
+        for key_event in event_to_key_events_for_session(peer.to_owned(), &event, mode, None, Some(session_id)) {
             send(&key_event);
         }
     }
@@ -1088,7 +1106,7 @@ mod tests {
         {
             sent.borrow_mut().clear();
             edge(Some(0x48), 0x4a, 0, true); // Physical Pause owns wire Home.
-            release_remote_non_modifiers("map", "windows", &|e| sent.borrow_mut().push((e.chr(), e.down)));
+            release_remote_non_modifiers(&SID_A, "map", "windows", &|e| sent.borrow_mut().push((e.chr(), e.down)));
             edge(Some(0x48), 0x4a, 0, false);
             assert_eq!(*sent.borrow(), [(0xe047, true), (0xe047, false)]);
         }

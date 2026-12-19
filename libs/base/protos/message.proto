@@ -33,6 +33,7 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  uint32 encode_us = 15;
 }
 
 message DisplayInfo {
@@ -86,6 +87,59 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bytes lan_challenge = 20;
+  bool session_control_supported = 21;
+  bool lan_video_receipts = 22;
+  bool session_drop_supported = 23;
+  bool suppress_auto_login_supported = 24;
+  bool lan_quality = 25;
+  bool desktop_drop = 26;
+  SessionRouteHello session_route = 27;
+}
+
+// Upgrade an already authenticated desktop only. Neither endpoint is an ID registration.
+message SessionRouteHello {
+  bytes challenge = 1;
+  bytes identity = 2;
+  uint32 transports = 3;
+}
+
+message SessionRoute {
+  enum Stage {
+    UNKNOWN = 0;
+    PORTS = 1;
+    DESCRIPTION = 2;
+    READY = 3;
+    COMMIT = 4;
+    ABORT = 5;
+    COMPARE = 6;
+  }
+  Stage stage = 1;
+  string kcp4 = 2;
+  string kcp6 = 3;
+  string webrtc = 4;
+  string endpoint = 5;
+  uint32 selected = 6;
+}
+
+// Only inside the authenticated session, before its successful LoginResponse.
+message LanRoute {
+  enum Stage {
+    UNKNOWN = 0;
+    OFFER = 1;
+    ANSWER = 2;
+    READY = 3;
+    COMMIT = 4;
+    ABORT = 5;
+    PROBE = 6;
+    ECHO = 7;
+  }
+  Stage stage = 1;
+  string endpoint = 2;
+  bytes host_challenge = 3;
+  bytes grant = 4;
+  bool compare = 5;
+  bytes sample = 6;
 }
 
 message Terminal {
@@ -137,6 +191,9 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  string inherited_privacy_impl = 14;
+  bool other_remote_sessions = 15;
+  bool suppress_auto_login = 16;
 }
 
 message WindowsSession {  
@@ -152,6 +209,8 @@ message LoginResponse {
   bool enable_trusted_devices = 3;
   bool trusted_device_v2_supported = 4;
   bytes trusted_device_v2_token = 5;
+  bool lan_video_receipts = 6;
+  SessionRouteHello session_route = 7;
 }
 
 message TouchScaleUpdate {
@@ -335,6 +394,7 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  bool direct_quality = 3;
 }
 
 enum ClipboardFormat {
@@ -631,6 +691,7 @@ message TogglePrivacyMode {
   string impl_key = 1;
   bool on = 2;
   bool image_pending = 3;
+  uint64 request_id = 4;
 }
 
 message PermissionInfo {
@@ -706,11 +767,20 @@ message OptionMessage {
   BoolOption host_pointer_feedback = 20;
 }
 
+message VideoTiming {
+  uint32 encode_us = 1;
+  uint32 queue_us = 2;
+  uint32 write_us = 3;
+  uint32 transport_rtt_ms = 4;
+}
+
 message TestDelay {
   int64 time = 1;
   bool from_client = 2;
   uint32 last_delay = 3;
   uint32 target_bitrate = 4;
+  VideoTiming video_timing = 5;
+  bytes direct_probe = 6;
 }
 
 message PublicKey {
@@ -785,6 +855,8 @@ message BackNotification {
   string details = 3;
   // The key of the implementation
   string impl_key = 4;
+  // Echoed only for a transient opening failure after a verified rollback.
+  uint64 privacy_request_id = 5;
 }
 
 message ElevationRequestWithLogon {
@@ -833,6 +905,33 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message SessionMember {
+  uint32 slot = 1;
+  string peer_id = 2;
+  string name = 3;
+}
+
+// Status is host-issued after authentication. A takeover confirms exactly that
+// connection's current set of other remote sessions, never arbitrary peer IDs.
+message SessionControl {
+  enum Action {
+    UNKNOWN = 0;
+    QUERY = 1;
+    STATUS = 2;
+    TAKE_OVER = 3;
+    DECLINE = 4;
+    DISCONNECT_ONE = 5;
+  }
+  Action action = 1;
+  uint64 ticket = 2;
+  uint32 others = 3;
+  bool privacy = 4;
+  bool pending = 5;
+  bool allowed = 6;
+  repeated SessionMember members = 7;
+  uint32 target = 8; // One-based slot in the membership snapshot bound to ticket.
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -876,6 +975,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    SessionControl session_control = 40;
   }
 }
 
@@ -1017,6 +1117,8 @@ message FileDragBegin {
   repeated FileDragEntry entries = 1;
   sint32 x = 2;
   sint32 y = 3;
+  uint64 gesture = 4; // CM -> host only, consumed before forwarding the offer.
+  FileDragPoint destination = 5; // Present only on a negotiated desktop drop.
 }
 message FileDragPoint {
   sint32 x = 1;
@@ -1057,6 +1159,8 @@ message PrivacyScreenImage {
   bool reset = 5;
   bool reply = 6;
   string error = 7;
+  // Pull the controlled user's default, independently of session uploads.
+  bool fetch = 8;
 }
 
 message Message {
@@ -1096,5 +1200,11 @@ message Message {
     OSLogin os_login = 34;
     FileDrag file_drag = 35;
     PrivacyScreenImage privacy_screen_image = 36;
+    LanRoute lan_route = 37;
+    // Explicitly dropped selection, not the live Windows Explorer hover protocol.
+    FileDrag session_drop = 38;
+    // true requests the remote send bar; false reports it was unavailable.
+    bool session_drop_show = 39;
+    SessionRoute session_route = 40;
   }
 }

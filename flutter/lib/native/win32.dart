@@ -1,8 +1,26 @@
 import 'dart:ffi' hide Size;
+import 'dart:io' show Platform;
 
 import 'package:ffi/ffi.dart';
 
 import 'package:win32/win32.dart' as win32;
+
+String? getWindowsLocalAppData_() {
+  if (!Platform.isWindows) return null;
+  return using((arena) {
+    final id =
+        win32.GUIDFromString(win32.FOLDERID_LocalAppData, allocator: arena);
+    final folder = arena<Pointer<Utf16>>();
+    try {
+      final hr = win32.SHGetKnownFolderPath(id, 0, 0, folder);
+      if (win32.FAILED(hr) || folder.value == nullptr) return null;
+      return folder.value.toDartString();
+    } finally {
+      // The shell owns the allocator for the returned string, even on failure.
+      if (folder.value != nullptr) win32.CoTaskMemFree(folder.value);
+    }
+  });
+}
 
 /// Get windows target build number.
 ///

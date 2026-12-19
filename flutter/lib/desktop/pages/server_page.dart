@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/session_drop.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -63,17 +64,24 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 
   @override
   void onWindowClose() {
+    // FFI.close marks the CM closed synchronously. Our final native close can
+    // emit this event again, as can another Alt+F4 during cleanup.
+    if (!isMacOS && gFFI.closed) return;
     // Other platforms keep the old behaviour exactly: the ambiguity this guards against is a
     // Linux session logout, which closes every window in the session.
     final byOperator = _cmClosedByOperator || !isLinux;
-    Future.wait([gFFI.serverModel.closeAll(byOperator: byOperator), gFFI.close()]).then((_) {
-      if (isMacOS) {
-        RdPlatformChannel.instance.terminate();
-      } else {
-        windowManager.setPreventClose(false);
-        windowManager.close();
-      }
-    });
+    final closing = Future.wait([
+      gFFI.serverModel.closeAll(byOperator: byOperator),
+      gFFI.close(),
+    ]);
+    if (isMacOS) {
+      closing.then((_) => RdPlatformChannel.instance.terminate());
+    } else {
+      closing.whenComplete(() async {
+        await windowManager.setPreventClose(false);
+        await windowManager.close();
+      });
+    }
     super.onWindowClose();
   }
 
@@ -126,6 +134,54 @@ class ConnectionManagerState extends State<ConnectionManager>
   final RxBool _controlPageBlock = false.obs;
   final RxBool _sidePageBlock = false.obs;
 
+  Future<CmDropGesture> _checkDropInput(Client client, int start) async {
+    bool blocked() => !mounted || gFFI.closed || _controlPageBlock.value ||
+        gFFI.serverModel.sessionDropBarActive;
+    if (blocked()) return CmDropGesture.invalid;
+    // Keep the CM alive for closeAll before validating the gesture, not
+    // between the final picker/offer checks and the native submission.
+    await windowManager.setPreventClose(true);
+    return checkCmDropGesture(client.id, start, blocked: blocked);
+  }
+
+  SessionDrop _sessionDrop(Client client) => SessionDrop(
+        peer: client.peerId,
+        dialogs: gFFI.dialogManager,
+        enabled: () => gFFI.serverModel.canUseSessionDrop(client) &&
+            !gFFI.serverModel.sessionDropBarActive && mounted && !gFFI.closed,
+        sendAllowed: () => client.sessionDropSend,
+        // Permission to operate the CM is not consent to select local files.
+        checkGesture: (start) => _checkDropInput(client, start),
+        onAction: (action, offer, paths) => bind.cmDrop(
+            connId: client.id, action: action, offer: offer, paths: paths),
+      );
+
+  void _onSessionDrop(Map<String, dynamic> event) {
+    final model = gFFI.serverModel;
+    if (event['state'] == 'drag' || event['state'] == 'drag_end') {
+      model.onSessionDrag(event);
+      return;
+    }
+    if (event['state'] == 'show') {
+      final id = int.tryParse(event['id'] ?? '', radix: 10);
+      if (id != null && id > 0) {
+        unawaited(model.showLegacySendBar(id, (client, tag) =>
+            _sessionDrop(client).showLegacyBar(tag)));
+      }
+      return;
+    }
+    final client = model.clients
+        .firstWhereOrNull((c) => c.id.toString() == event['id']);
+    if (client == null) return;
+    final session = _sessionDrop(client);
+    if (event['state'] == 'offer' && session.canReceive) {
+      model.cmHiddenTimer?.cancel();
+      model.cmHiddenTimer = null;
+      windowOnTop(null);
+    }
+    session.update(event);
+  }
+
   ConnectionManagerState() {
     gFFI.serverModel.tabController.onSelected = (client_id_str) {
       final client_id = int.tryParse(client_id_str);
@@ -162,12 +218,18 @@ class ConnectionManagerState extends State<ConnectionManager>
   @override
   void initState() {
     gFFI.serverModel.updateClientState();
+    if (!isWeb && (isLinux || isWindows)) {
+      gFFI.ffiModel.onSessionDrop = _onSessionDrop;
+    }
     WidgetsBinding.instance.addObserver(this);
     super.initState();
   }
 
   @override
   void dispose() {
+    gFFI.ffiModel.onSessionDrop = null;
+    gFFI.serverModel.dismissLegacySendBar();
+    gFFI.serverModel.endSessionDrag();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -183,7 +245,7 @@ class ConnectionManagerState extends State<ConnectionManager>
       }
     }
 
-    return serverModel.clients.isEmpty
+    final manager = serverModel.clients.isEmpty
         ? Column(
             children: [
               buildTitleBar(),
@@ -274,6 +336,8 @@ class ConnectionManagerState extends State<ConnectionManager>
               ),
             ),
           );
+    if (isWeb || !(isLinux || isWindows)) return manager;
+    return CmDropSurface(child: manager);
   }
 
   Widget buildSidePage() {
@@ -357,6 +421,62 @@ class ConnectionManagerState extends State<ConnectionManager>
       }
       return res;
     }
+  }
+}
+
+class CmDropSurface extends StatelessWidget {
+  const CmDropSurface({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final model = Provider.of<ServerModel>(context);
+    final bar = model.sessionDropBar;
+    final ffi = model.parent.target;
+    return LayoutBuilder(builder: (context, constraints) {
+      // Native resize and Flutter frames can arrive in either order. Keep
+      // tabs alive but inaccessible until the full CM window is restored.
+      final compact = constraints.maxHeight < 160;
+      final hidden = compact || bar != null;
+      final size = compact ? kConnectionManagerWindowSizeClosedChat : null;
+      return Stack(fit: StackFit.expand, children: [
+        Offstage(
+          offstage: hidden,
+          child: ExcludeFocus(
+            excluding: hidden,
+            child: OverflowBox(
+              minWidth: size?.width,
+              maxWidth: size?.width,
+              minHeight: size?.height,
+              maxHeight: size?.height,
+              child: child,
+            ),
+          ),
+        ),
+        if (bar != null && ffi != null)
+          Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              width: 360,
+              height: 64,
+              child: SessionDropTarget(
+                key: ObjectKey(bar),
+                dragToken: bar.token,
+                session: SessionDrop(
+                  peer: bar.client.peerId,
+                  dialogs: ffi.dialogManager,
+                  enabled: () => context.mounted && model.canDropOnBar(bar),
+                  onAction: (action, token, paths) {
+                    model.endSessionDrag();
+                    return bind.cmDrop(connId: bar.client.id,
+                        action: action, offer: token, paths: paths);
+                  },
+                ),
+              ),
+            ),
+          ),
+      ]);
+    });
   }
 }
 
@@ -623,7 +743,7 @@ class _PrivilegeBoard extends StatefulWidget {
 }
 
 class _PrivilegeBoardState extends State<_PrivilegeBoard> {
-  late final client = widget.client;
+  Client get client => widget.client;
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
       {required bool canModify}) {
@@ -666,7 +786,7 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
     final canModifyPermission =
         bind.mainGetBuildinOption(key: kOptionEnablePermChangeInAcceptWindow) !=
             'N';
-    return Container(
+    final board = Container(
       width: double.infinity,
       height: 160.0,
       margin: EdgeInsets.all(5.0),
@@ -860,6 +980,28 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
         ],
       ),
     );
+    if (isWeb || !(isLinux || isWindows) || !client.sessionDropSend) {
+      return board;
+    }
+    final cm = context.findAncestorStateOfType<ConnectionManagerState>();
+    if (cm == null) return board;
+    final session = cm._sessionDrop(client);
+    return Stack(children: [
+      board,
+      PositionedDirectional(
+        end: 8,
+        top: 6,
+        child: Obx(() => session.enabled()
+            ? IconButton(
+                tooltip: translate('Upload files'),
+                icon: const Icon(Icons.upload_file_rounded, size: 20),
+                constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                padding: EdgeInsets.zero,
+                onPressed: session.pickFiles,
+              )
+            : const SizedBox.shrink()),
+      ),
+    ]);
   }
 }
 

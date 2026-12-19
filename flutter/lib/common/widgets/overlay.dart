@@ -570,6 +570,8 @@ class QualityMonitor extends StatelessWidget {
             child: AutoSizeText(info,
                 style: TextStyle(color: Color.fromARGB(255, 210, 210, 210)),
                 textAlign: TextAlign.right,
+                minFontSize: 9,
+                overflow: TextOverflow.ellipsis,
                 maxLines: 1)),
         Spacer(flex: 1),
         Expanded(
@@ -584,35 +586,64 @@ class QualityMonitor extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ChangeNotifierProvider.value(
       value: qualityMonitorModel,
-      child: Consumer<QualityMonitorModel>(
-          builder: (context, qualityMonitorModel, child) => qualityMonitorModel
-                  .show
-              ? Container(
-                  constraints: BoxConstraints(maxWidth: 200),
-                  padding: const EdgeInsets.all(8),
-                  color: MyTheme.canvasColor.withAlpha(150),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
-                      _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row("Target Bitrate",
-                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                      _row(
-                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport",
-                            qualityMonitorModel.webrtcTransport!),
-                    ],
+      child: Consumer<QualityMonitorModel>(builder: (context, model, child) {
+        if (!model.show) return const SizedBox.shrink();
+        final data = model.data;
+        final network = model.tcpRtt;
+        final peaks = model.framePeaks;
+        final detailed = network.isNotEmpty || peaks.isNotEmpty;
+        final screen = MediaQuery.sizeOf(context);
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+              maxWidth: screen.width * .94, maxHeight: screen.height * .82),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.topRight,
+            child: Container(
+              width: detailed ? 256 : 200,
+              padding: const EdgeInsets.all(8),
+              color: MyTheme.canvasColor.withAlpha(150),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                _row('Speed', data.speed ?? '-'),
+                _row('FPS', data.fps ?? '-'),
+                _row(detailed ? translate('App delay') : 'Delay',
+                    data.delay == null ? '-' : '${data.delay} ms',
+                    rightColor: Colors.green),
+                for (final metric in network.entries)
+                  _row(translate(metric.key), metric.value),
+                _row('Target Bitrate', '${data.targetBitrate ?? '-'}kb'),
+                _row('Codec', data.codecFormat ?? '-'),
+                _row('Chroma', data.chroma ?? '-'),
+                if (peaks.isNotEmpty) ...[
+                  Row(children: [
+                    const Expanded(child: Divider(color: Colors.white38)),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      child: Text(translate('Peak'),
+                          style: const TextStyle(color: Colors.white, fontSize: 12)),
+                    ),
+                    const Expanded(child: Divider(color: Colors.white38)),
+                  ]),
+                  for (final metric in peaks.entries)
+                    _row(translate(metric.key), metric.value),
+                ],
+                if (model.connectionLabels case final labels?)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(labels.join(' · '),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600)),
                   ),
-                )
-              : const SizedBox.shrink()));
+                if (model.webrtcTransport case final transport?)
+                  _row('Transport', transport),
+              ]),
+            ),
+          ),
+        );
+      }));
 }
 
 class BlockableOverlayState extends OverlayKeyState {

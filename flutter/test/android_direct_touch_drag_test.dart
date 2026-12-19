@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart' show SessionID;
 import 'package:flutter_hbb/common/widgets/gestures.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/connection_recovery.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -67,6 +68,8 @@ class _Canvas extends Fake implements CanvasModel {
 }
 
 class _Peer extends Fake implements FfiModel {
+  @override
+  final recovery = ConnectionRecovery();
   @override
   bool get touchMode => true;
   @override
@@ -157,6 +160,31 @@ void main() {
     final id = replacement.inputModel.sessionId;
     expect(buttons.events, [(id, 'down'), (id, 'up')]);
   });
+  testWidgets('a held touch cannot finish on a replacement connection',
+      (tester) async {
+    final buttons = _Buttons();
+    platformFFI.setBindingForTesting(buttons);
+    final session = _Session();
+    final drag = await _mountDrag(tester, session);
+    final id = session.inputModel.sessionId;
+    drag.onOneFingerPanStart!(_start);
+    await tester.pump();
+    expect(buttons.events, [(id, 'down')]);
+    final moves = session.inputModel.moves.length;
+    for (final phase in ['connecting', 'image', 'ready']) {
+      session.ffiModel.recovery.update({
+        'round': '2', 'phase': phase, 'attempt': '1',
+        'reason': '', 'delay': '0', 'relay': '0',
+      });
+    }
+    drag.onOneFingerPanUpdate!(DragUpdateDetails(
+        globalPosition: const Offset(240, 200), delta: const Offset(40, 0)));
+    drag.onOneFingerPanEnd!(DragEndDetails());
+    await tester.pump();
+    expect(session.inputModel.moves, hasLength(moves));
+    expect(buttons.events, [(id, 'down')]);
+  });
+
   for (final hostFeedback in [false, true]) {
     test('drag and paint follow the finger with host feedback $hostFeedback',
         () async {

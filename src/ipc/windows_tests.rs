@@ -66,6 +66,52 @@ fn as_untrusted_client<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 #[tokio::test]
+async fn file_drop_cm_requires_an_unelevated_interactive_peer() {
+    use crate::{ipc, platform::windows as platform};
+    use base::message_proto::{file_drag::Union, FileDrag};
+
+    let (path, mut incoming) = listener(super::listener_security_attributes().unwrap());
+    let client = super::open_pipe(&path).unwrap();
+    let session = platform::get_current_process_session_id().unwrap();
+    let elevated = platform::is_elevated(Some(std::process::id())).unwrap();
+    let result = super::check_file_drop_cm(&client);
+    if matches!(session, 0 | u32::MAX) || elevated || platform::is_root() {
+        result.expect_err("a service or elevated CM must not receive file drops");
+    } else {
+        result.expect("the same unelevated interactive user and executable must be accepted");
+        timeout(TEST_TIMEOUT, async {
+            let mut server = ipc::ConnectionTmpl::new(client);
+            let mut cm = ipc::Connection::new(incoming.next().await.unwrap().unwrap());
+            let request = FileDrag {
+                offer_id: 42,
+                union: Some(Union::Begin(Default::default())),
+                ..Default::default()
+            };
+            server.send_file_drag(request.clone()).await.unwrap();
+            assert!(matches!(
+                cm.next().await.unwrap(),
+                Some(ipc::Data::FileDragFrame { .. })
+            ));
+            assert!(ipc::verified_drop_server(&cm));
+            assert_eq!(cm.next_file_drag().await.unwrap(), request);
+            let reply = FileDrag {
+                union: Some(Union::Cancel(true)),
+                ..request
+            };
+            cm.send_file_drag(reply.clone()).await.unwrap();
+            assert!(matches!(
+                server.next().await.unwrap(),
+                Some(ipc::Data::FileDragFrame { .. })
+            ));
+            assert_eq!(server.next_file_drag().await.unwrap(), reply);
+        })
+        .await
+        .expect("file drop pipe exchange timed out");
+        println!("cm_file_pipe=accepted interactive=true elevated=false exchange=ok");
+    }
+}
+
+#[tokio::test]
 async fn windows_ipc_rejects_additional_untrusted_instances() {
     let (path, _incoming) = listener(super::listener_security_attributes().unwrap());
     let result = as_untrusted_client(|| ServerOptions::new().create(&path));

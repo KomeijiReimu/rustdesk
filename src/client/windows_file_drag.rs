@@ -4,7 +4,7 @@ use base::{
 };
 use std::{
     fs::{self, File},
-    path::{Component, Path},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -26,7 +26,33 @@ impl Source {
             files: Vec::new(),
         };
         let mut name_bytes = 0;
+        #[cfg(target_os = "linux")]
         for path in &paths {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Cancelled");
+            }
+            if path.len() >= hbb_common::libc::PATH_MAX as usize {
+                return Err("Selection path too long");
+            }
+            let path = Path::new(path);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("Missing selected file name")?;
+            validate_component(name)?;
+            let (parent, _guards) =
+                crate::session_drop::pin_folder(path.parent().ok_or("Invalid selection path")?)?;
+            source.visit(
+                &parent.join(name),
+                name.to_owned(),
+                &mut name_bytes,
+                cancelled,
+            )?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        for path in &paths {
+            use std::path::Component;
+
             let path = Path::new(path);
             if !path.is_absolute() {
                 return Err("Expected an absolute selection");
@@ -99,6 +125,11 @@ impl Source {
             return Err("Selection exceeds file drag limits");
         }
         *name_bytes += name.len();
+        // Keep the directory handle alive through recursion: child.path() must
+        // resolve under /proc/self/fd, not a replaceable selection path.
+        #[cfg(target_os = "linux")]
+        let (file, meta, path) = crate::session_drop::pin(path)?;
+        #[cfg(not(target_os = "linux"))]
         let (file, meta) = open_item(path)?;
         let directory = meta.is_dir();
         self.entries.push(FileDragEntry {
@@ -162,6 +193,7 @@ impl Source {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn open_item(path: &Path) -> Result<(File, fs::Metadata), &'static str> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -228,12 +260,13 @@ mod tests {
         let dir = fixture("ranges");
         let root = dir.join("工作");
         fs::create_dir_all(root.join("empty")).unwrap();
-        let selected = root.join("résumé.txt");
+        fs::create_dir(root.join("nested")).unwrap();
+        let selected = root.join("nested/résumé.txt");
         fs::write(&selected, b"selected").unwrap();
         fs::write(dir.join("other.txt"), b"unselected").unwrap();
         let source =
             Source::collect(vec![root.to_str().unwrap().into()], &AtomicBool::new(false)).unwrap();
-        assert_eq!(source.entries.len(), 3);
+        assert_eq!(source.entries.len(), 4);
         assert_eq!(source.entries[0].name, "工作");
         assert!(source
             .entries
@@ -242,7 +275,7 @@ mod tests {
         let i = source
             .entries
             .iter()
-            .position(|e| !e.directory && e.name == "工作\\résumé.txt" && e.size == 8)
+            .position(|e| !e.directory && e.name == "工作\\nested\\résumé.txt" && e.size == 8)
             .unwrap() as u32;
         // Windows denies replacement while offered. POSIX permits replacement,
         // so exercise the read after renaming a different object over the path.
@@ -257,9 +290,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(source.read(&req).unwrap(), b"lect");
+        assert_eq!(
+            source.read(&FileDragRead { offset: 0, ..req }).unwrap(),
+            b"sele"
+        );
         for (index, offset, length) in [
             (0, 0, 1),
-            (3, 0, 1),
+            (4, 0, 1),
             (i, 8, 1),
             (i, u64::MAX, 2),
             (i, 0, MAX_READ + 1),
@@ -274,6 +311,25 @@ mod tests {
                 .is_err());
         }
         drop(source);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuses_linked_files() {
+        let dir = fixture("linked-files");
+        let outside = dir.join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let hard_link = dir.join("hard-link");
+        fs::hard_link(&outside, &hard_link).unwrap();
+        for path in [link, hard_link] {
+            assert!(
+                Source::collect(vec![path.to_str().unwrap().into()], &AtomicBool::new(false))
+                    .is_err()
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

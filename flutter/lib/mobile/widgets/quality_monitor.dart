@@ -89,8 +89,10 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
       return CustomAlertDialog(
         title: Text(translate('Quality monitor')),
         contentBoxConstraints: const BoxConstraints(maxWidth: 380),
-        content:
-            _Editor(draft, ffi.qualityMonitorModel.data, ffi.ffiModel.direct),
+        content: ListenableBuilder(
+          listenable: ffi.qualityMonitorModel,
+          builder: (context, _) => _Editor(draft, ffi.qualityMonitorModel),
+        ),
         actions: [
           TextButton(
             onPressed: () => update(() => draft = _Options()),
@@ -120,22 +122,15 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
         listenable: model,
         builder: (context, _) {
           if (!model.show) return const SizedBox.shrink();
-          final fields =
-              _fields(model.data, _options.mode, ffi.ffiModel.direct);
           final scaler = MediaQuery.textScalerOf(context);
           return _MonitorLayout(
             ffi: ffi,
             canvasHeight: widget.canvasHeight,
             options: _options,
             labels: [
-              for (final values in [
-                fields,
-                if (fields.length > 2) fields.sublist(0, 2)
-              ])
-                (
-                  rows: _Label.rows(values, scaler),
-                  column: _Label(values.join('\n'), scaler)
-                ),
+              _labels(model, _options.mode, scaler),
+              if (_options.mode != _Mode.compact)
+                _labels(model, _Mode.compact, scaler),
             ],
           );
         },
@@ -144,25 +139,48 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
   }
 }
 
-List<String> _fields(QualityMonitorData data, _Mode mode, bool? direct) {
-  final idle = (data.fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
-  final delay = data.delay == null
-      ? '-'
-      : idle
-          ? '0'
-          : data.delay;
-  return [
+({_Label rows, _Label column}) _labels(
+    QualityMonitorModel model, _Mode mode, TextScaler scaler) {
+  final data = model.data;
+  final connection = model.connectionLabels ?? const <String>[];
+  List<String> readings(Map<String, String> values) => [
+        for (final item in values.entries) '${translate(item.key)} ${item.value}',
+      ];
+  final network = readings(model.tcpRtt);
+  final peaks = mode == _Mode.detailed ? readings(model.framePeaks) : <String>[];
+  final app = network.isNotEmpty || peaks.isNotEmpty ? '${translate('App delay')} ' : '';
+  final fields = [
     '${data.fps ?? '-'} FPS',
-    '$delay ms',
+    '$app${data.delay ?? '-'} ms',
     if (mode != _Mode.compact) data.speed ?? '-',
+  ];
+  final video = [
     if (mode == _Mode.detailed) ...[
       '${translate('Target Bitrate')} ${data.targetBitrate ?? '-'} kb',
       data.codecFormat ?? '-',
       data.chroma ?? '-',
-      if (direct != null)
-        translate(direct ? 'Direct Connection' : 'Relay Connection'),
     ],
   ];
+  final peakLabel = peaks.isNotEmpty ? translate('Peak') : null;
+  return (
+    rows: _Label([
+      fields.join(' · '),
+      ...network,
+      if (video.isNotEmpty) video.join(' · '),
+      if (peakLabel != null) peakLabel,
+      for (var i = 0; i < peaks.length; i += 2)
+        peaks.skip(i).take(2).join(' · '),
+      if (connection.isNotEmpty) connection.join(' · '),
+    ].join('\n'), scaler),
+    column: _Label([
+      ...fields,
+      ...network,
+      ...video,
+      if (peakLabel != null) peakLabel,
+      ...peaks,
+      ...connection,
+    ].join('\n'), scaler),
+  );
 }
 
 class _Label {
@@ -188,15 +206,6 @@ class _Label {
         painter.height.ceilToDouble() + _padding.vertical);
     painter.dispose();
   }
-
-  _Label.rows(List<String> fields, TextScaler scaler)
-      : this(
-            [
-              fields.take(3).join(' · '),
-              if (fields.length > 3) fields.skip(3).take(3).join(' · '),
-              if (fields.length > 6) fields.last,
-            ].join('\n'),
-            scaler);
 
   bool fits(Rect area) =>
       size.width <= area.width && size.height <= area.height;
@@ -294,11 +303,7 @@ class _MonitorLayout extends StatelessWidget {
   }
 
   Widget _place(Rect area, Rect? video, Offset? position) {
-    if (position != null) {
-      final rows = labels.first.rows;
-      return rows.build(rows.place(area, position), options.opacity);
-    }
-    if (video != null && video.overlaps(area)) {
+    if (position == null && video != null && video.overlaps(area)) {
       final visible = video.intersect(area);
       final horizontal = [
         Rect.fromLTRB(area.left, area.top, area.right, visible.top),
@@ -322,16 +327,17 @@ class _MonitorLayout extends StatelessWidget {
         }
       }
     }
-    final compact = labels.last.rows;
-    return compact.build(compact.place(area, _topRight), options.opacity);
+    final (:rows, :column) = position == null ? labels.last : labels.first;
+    final label = !rows.fits(area) && column.fits(area) ? column : rows;
+    return label.build(
+        label.place(area, position ?? _topRight), options.opacity);
   }
 }
 
 class _Editor extends StatefulWidget {
-  const _Editor(this.options, this.data, this.direct);
+  const _Editor(this.options, this.model);
   final _Options options;
-  final QualityMonitorData data;
-  final bool? direct;
+  final QualityMonitorModel model;
 
   @override
   State<_Editor> createState() => _EditorState();
@@ -345,8 +351,8 @@ class _EditorState extends State<_Editor> {
     final position = options.positions[orientation];
     void move(Offset? point) =>
         setState(() => options.positions[orientation] = point);
-    final label = _Label.rows(_fields(widget.data, options.mode, widget.direct),
-        MediaQuery.textScalerOf(context));
+    final label = _labels(widget.model, options.mode,
+        MediaQuery.textScalerOf(context)).rows;
     final theme = Theme.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,

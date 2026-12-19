@@ -122,14 +122,19 @@ class PlatformFFI {
   String translate(String name, String locale) =>
       _ffiBind.translate(name: name, locale: locale);
 
+  Future<void> withAndroidRgba(SessionID sessionId, int display, int round,
+      Future<void> Function(Uint8List, ui.Size) decode) {
+    throw UnsupportedError('Android RGBA leases are not available on web');
+  }
+
   Uint8List? getRgba(SessionID sessionId, int display, int bufSize) {
     throw UnimplementedError();
   }
 
-  int getRgbaSize(SessionID sessionId, int display) =>
-      _ffiBind.sessionGetRgbaSize(sessionId: sessionId, display: display);
-  void nextRgba(SessionID sessionId, int display) =>
-      _ffiBind.sessionNextRgba(sessionId: sessionId, display: display);
+  int getRgbaSize(SessionID sessionId, int display, int round) =>
+      _ffiBind.sessionGetRgbaSize(sessionId: sessionId, display: display, round: round);
+  void nextRgba(SessionID sessionId, int display, int round) =>
+      _ffiBind.sessionNextRgba(sessionId: sessionId, display: display, round: round);
   void registerPixelbufferTexture(SessionID sessionId, int display, int ptr) =>
       _ffiBind.sessionRegisterPixelbufferTexture(
           sessionId: sessionId, display: display, ptr: ptr);

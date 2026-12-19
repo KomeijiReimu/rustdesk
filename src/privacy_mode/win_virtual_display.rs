@@ -173,9 +173,9 @@ impl<'a> DerefMut for TurnOnGuard<'a> {
 impl<'a> Drop for TurnOnGuard<'a> {
     fn drop(&mut self) {
         if !self.succeeded {
-            self.privacy_mode
-                .turn_off_privacy(INVALID_PRIVACY_MODE_CONN_ID, None)
-                .ok();
+            allow_err!(self
+                .privacy_mode
+                .turn_off_privacy(INVALID_PRIVACY_MODE_CONN_ID, None));
         }
     }
 }
@@ -625,11 +625,9 @@ impl PrivacyMode for PrivacyModeImpl {
 
         check_current_displays()?;
 
-        // OpenInputDesktop and block the others' input ?
+        super::win_input::hook()?;
         guard.conn_id = conn_id;
         guard.succeeded = true;
-
-        allow_err!(super::win_input::hook());
 
         Ok(true)
     }
@@ -640,7 +638,7 @@ impl PrivacyMode for PrivacyModeImpl {
         state: Option<PrivacyModeState>,
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
-        super::win_input::unhook()?;
+        let unhook_result = super::win_input::unhook();
         let _tmp_ignore_changed_holder = crate::display_service::temp_ignore_displays_changed();
         self.restore();
         // We need to force restore the registry connectivity.
@@ -648,7 +646,7 @@ impl PrivacyMode for PrivacyModeImpl {
         restore_reg_connectivity(false, true);
 
         if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID {
-            if let Some(state) = state {
+            if let Some(state) = state.filter(|_| unhook_result.is_ok()) {
                 allow_err!(super::set_privacy_mode_state(
                     conn_id,
                     state,
@@ -659,12 +657,16 @@ impl PrivacyMode for PrivacyModeImpl {
             self.conn_id = INVALID_PRIVACY_MODE_CONN_ID.to_owned();
         }
 
-        Ok(())
+        unhook_result.map(|_| ())
     }
 
     #[inline]
     fn pre_conn_id(&self) -> i32 {
         self.conn_id
+    }
+
+    fn transfer_owner(&mut self, conn_id: i32) {
+        self.conn_id = conn_id;
     }
 
     #[inline]

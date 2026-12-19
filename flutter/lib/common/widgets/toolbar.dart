@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/connection_recovery.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -690,19 +691,28 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   if (isDefaultConn &&
       ffi.ffiModel.keyboard &&
       ffi.ffiModel.permissions['block_input'] != false &&
-      pi.platform == kPeerPlatformWindows) // privacy-mode != true ??
-  {
-    v.add(TTextMenu(
-        child: Obx(() => Text(translate(
-            '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
-        onPressed: () {
-          RxBool blockInput = BlockInputState.find(id);
-          bind.sessionToggleOption(
-              sessionId: sessionId,
-              value: '${blockInput.value ? 'un' : ''}block-input');
-          blockInput.value = !blockInput.value;
-        },
-        actionId: kShortcutActionToggleBlockInput));
+      pi.platform == kPeerPlatformWindows) {
+    if (ffiModel.privacyInputGuarded) {
+      v.add(TTextMenu(
+          child: Semantics(
+              checked: true, child: Text(translate('Block user input'))),
+          trailingIcon: const Icon(Icons.check, size: 18),
+          onPressed: null));
+    } else {
+      v.add(TTextMenu(
+          child: Obx(() => Text(translate(
+              '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
+          onPressed: () {
+            // A menu or shortcut can outlive the privacy transition.
+            if (ffiModel.privacyInputGuarded) return;
+            RxBool blockInput = BlockInputState.find(id);
+            bind.sessionToggleOption(
+                sessionId: sessionId,
+                value: '${blockInput.value ? 'un' : ''}block-input');
+            blockInput.value = !blockInput.value;
+          },
+          actionId: kShortcutActionToggleBlockInput));
+    }
   }
   // switchSides
   if (isDefaultConn &&
@@ -724,6 +734,26 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       child: Text(translate('Refresh')),
       onPressed: () => sessionRefreshVideo(sessionId, pi),
       actionId: kShortcutActionRefresh,
+    ));
+  }
+  if (isDefaultConn && !isWeb && ffiModel.direct != null) {
+    v.add(TTextMenu(
+      child: Text(translate('Connection method')),
+      onPressed: () => showConnectionMethodDialog(ffi),
+    ));
+  }
+  if (isDefaultConn && !isWeb && !ffiModel.recovery.obscured) {
+    final control = ffiModel.sessionControl;
+    final label = control.menuLabel;
+    if (label != null) {
+      v.add(TTextMenu(child: label, onPressed: control.show));
+    }
+  }
+  final pickFiles = ffiModel.pickSessionDropFiles;
+  if (isDefaultConn && pickFiles != null && ffiModel.acceptsSessionDrop) {
+    v.add(TTextMenu(
+      child: Text('${translate('Upload files')}…'),
+      onPressed: pickFiles,
     ));
   }
   // record
@@ -1149,7 +1179,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         child: Text(translate('Disable clipboard'))));
   }
   // lock after session end
-  if (isDefaultConn && ffiModel.keyboard && !ffiModel.isPeerAndroid) {
+  if (isDefaultConn &&
+      ffiModel.keyboard &&
+      !ffiModel.isPeerAndroid &&
+      pi.platformAdditions['lock_after_session_end'] != false) {
     final enabled = !ffiModel.viewOnly;
     final option = 'lock-after-session-end';
     final value =

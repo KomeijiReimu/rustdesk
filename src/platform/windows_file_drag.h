@@ -22,7 +22,7 @@ typedef void (*RdDragFree)(void *ctx);
 /* Copies entries before returning. Only a successful begin takes ownership of
    ctx; it calls release once after its final callback. Results are 0 or 1. */
 uint8_t rd_file_drag_begin(int32_t conn, uint64_t offer, const RdDragEntry *entries,
-    uint32_t count, int32_t x, int32_t y, void *ctx, RdDragNotify notify, RdDragFree release);
+    uint32_t count, int32_t x, int32_t y, uintptr_t input_tag, void *ctx, RdDragNotify notify, RdDragFree release);
 void rd_file_drag_over(int32_t conn, uint64_t offer, int32_t x, int32_t y);
 void rd_file_drag_commit(int32_t conn, uint64_t offer, int32_t x, int32_t y);
 void rd_file_drag_cancel(int32_t conn, uint64_t offer);

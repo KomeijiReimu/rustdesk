@@ -15,6 +15,14 @@ mod server;
 pub use self::server::*;
 mod client;
 mod lan;
+mod lan_route;
+mod secure_signal;
+/// cbindgen:ignore
+mod session_route;
+mod session_diagnostics;
+#[cfg(all(any(feature = "flutter", test), any(windows, target_os = "linux")))]
+/// cbindgen:ignore
+mod session_drop;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

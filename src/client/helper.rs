@@ -11,6 +11,8 @@ pub struct QualityStatus {
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
+    #[cfg(feature = "flutter")]
+    pub(crate) timing: Option<crate::session_diagnostics::Timing>,
 }
 
 #[inline]

@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
+import 'package:uuid/uuid.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
@@ -25,6 +27,15 @@ const kUseTemporaryPassword = "use-temporary-password";
 const kUsePermanentPassword = "use-permanent-password";
 const kUseBothPasswords = "use-both-passwords";
 
+class CmDropBar {
+  CmDropBar(this.client, this.token);
+
+  final Client client;
+  final String token;
+  final _ended = Completer<void>();
+  bool _visible = false;
+}
+
 class ServerModel with ChangeNotifier {
   bool _isStart = false; // Android MainService status
   bool _mediaOk = false;
@@ -33,7 +44,14 @@ class ServerModel with ChangeNotifier {
   bool _fileOk = false;
   bool _clipboardOk = false;
   bool _showElevation = false;
-  bool hideCm = false;
+  // The first client list can arrive before the startup hide_cm query.
+  bool _hideCm = desktopType == DesktopType.cm && (isWindows || isLinux);
+  bool get hideCm => _hideCm;
+  set hideCm(bool value) {
+    if (_hideCm == value) return;
+    _hideCm = value;
+    if (_clients.any((client) => client.sessionDrop)) notifyListeners();
+  }
   int _connectStatus = 0; // Rendezvous Server status
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";
@@ -51,6 +69,173 @@ class ServerModel with ChangeNotifier {
   final List<Client> _clients = [];
 
   Timer? cmHiddenTimer;
+
+  bool canUseSessionDrop(Client client, {bool selected = true}) {
+    final state = tabController.state.value;
+    return !isWeb &&
+        (isWindows || isLinux) &&
+        !hideCm &&
+        _clients.contains(client) &&
+        client.type_() == ClientType.remote &&
+        client.authorized &&
+        !client.disconnected &&
+        client.sessionDrop &&
+        client.keyboard &&
+        client.file &&
+        (!selected ||
+            (state.selected >= 0 &&
+                state.selected < state.tabs.length &&
+                state.selectedTabInfo.key == client.id.toString()));
+  }
+
+  static const _barChannel = MethodChannel('rustdesk/cm-drop-bar');
+  CmDropBar? _bar;
+  CmDropBar? get sessionDropBar => _bar;
+  bool get sessionDropBarActive => _bar != null;
+  Future<void> _barWindow = Future.value();
+  bool _disposed = false;
+
+  bool _canShowBar(Client client) =>
+      !_disposed &&
+      desktopType == DesktopType.cm &&
+      client.sessionDropSend &&
+      canUseSessionDrop(client, selected: false) &&
+      parent.target?.closed == false &&
+      parent.target?.dialogManager.hasOpenDialogs.value == false;
+
+  bool canDropOnBar(CmDropBar bar) =>
+      _bar == bar && bar._visible && !bar._ended.isCompleted && _canShowBar(bar.client);
+
+  String? _legacyBarTag;
+
+  void dismissLegacySendBar() {
+    final tag = _legacyBarTag;
+    if (tag != null) parent.target?.dialogManager.dismissByTag(tag);
+  }
+
+  // Only older controllers explicitly request a target inside the full CM.
+  Future<void> showLegacySendBar(int id,
+      Future<void> Function(Client client, String tag) present) async {
+    final client = _clients.firstWhereOrNull((c) => c.id == id);
+    try {
+      if (client != null && await _revealLegacyCm(client) &&
+          !sessionDropBarActive && _canShowBar(client) && canUseSessionDrop(client)) {
+        final tag = _legacyBarTag = 'cm-drop-${const Uuid().v4()}';
+        void invalidate() {
+          if (!client.sessionDropSend || !canUseSessionDrop(client)) {
+            dismissLegacySendBar();
+          }
+        }
+        addListener(invalidate);
+        try {
+          await present(client, tag);
+        } finally {
+          removeListener(invalidate);
+          _legacyBarTag = null;
+        }
+        return;
+      }
+    } catch (e) {
+      debugPrint('Could not show the legacy send bar: $e');
+    }
+    if (_disposed || parent.target?.closed != false ||
+        (client != null && (client.disconnected || !_clients.contains(client)))) return;
+    try {
+      await bind.cmDrop(connId: id, action: 'unavailable', offer: '', paths: const []);
+    } catch (e) {
+      debugPrint('Could not report the unavailable send bar: $e');
+    }
+  }
+
+  Future<bool> _revealLegacyCm(Client client) async {
+    bool ready() => !sessionDropBarActive && _legacyBarTag == null &&
+        _canShowBar(client) && canUseSessionDrop(client);
+    if (sessionDropBarActive || _legacyBarTag != null || !_canShowBar(client)) return false;
+    if (!canUseSessionDrop(client) &&
+        !tabController.jumpToByKey(client.id.toString())) return false;
+    cmHiddenTimer?.cancel();
+    cmHiddenTimer = null;
+    if (await windowManager.isMinimized()) {
+      if (!ready()) return false;
+      await windowManager.restore();
+    } else if (ready() && !await windowManager.isVisible()) {
+      if (!ready()) return false;
+      await windowManager.show(inactive: true);
+    }
+    return ready() && await windowManager.isVisible() &&
+        !await windowManager.isMinimized() && await windowManager.getOpacity() > 0;
+  }
+
+  void onSessionDrag(Map<String, dynamic> event) {
+    final token = event['offer'];
+    final id = event['id'];
+    if (event['state'] == 'drag_end') {
+      if (_bar?.token == token && _bar?.client.id.toString() == id) {
+        endSessionDrag();
+      }
+      return;
+    }
+    if (event['state'] != 'drag' || token is! String ||
+        !RegExp(r'^[1-9][0-9]*$').hasMatch(token) || _bar?.token == token) return;
+    final client = _clients.firstWhereOrNull((c) => c.id.toString() == id);
+    if (client == null || !_canShowBar(client)) return;
+    endSessionDrag();
+    final bar = _bar = CmDropBar(client, token);
+    addListener(_checkSessionDrag);
+    parent.target!.dialogManager.hasOpenDialogs.addListener(_checkSessionDrag);
+    // Serialize the native snapshot/restore pairs, even if the mouse is
+    // released or another drag starts before the first show reply arrives.
+    _barWindow = _barWindow.then((_) => _runSessionDrag(bar));
+    notifyListeners();
+  }
+
+  void _checkSessionDrag() {
+    final bar = _bar;
+    if (bar != null && !_canShowBar(bar.client)) endSessionDrag();
+  }
+
+  void endSessionDrag() {
+    final bar = _bar;
+    if (bar == null || bar._ended.isCompleted) return;
+    bar._ended.complete();
+    removeListener(_checkSessionDrag);
+    parent.target?.dialogManager.hasOpenDialogs.removeListener(_checkSessionDrag);
+  }
+
+  Future<void> _runSessionDrag(CmDropBar bar) async {
+    Future<bool> request(String method) async {
+      try {
+        return await _barChannel.invokeMethod<bool>(method, bar.token) == true;
+      } catch (e) {
+        debugPrint('Could not $method the session send bar: $e');
+        return false;
+      }
+    }
+
+    if (!bar._ended.isCompleted && _canShowBar(bar.client)) {
+      bar._visible = await request('show');
+      if (canDropOnBar(bar)) await bar._ended.future;
+      bar._visible = false;
+      if (!await request('hide')) {
+        debugPrint('Session send bar did not confirm restoration');
+      }
+    }
+    if (_bar != bar) return;
+    endSessionDrag();
+    _bar = null;
+    if (_disposed) return;
+    if (cmHiddenTimer?.isActive == false) _minimizeCm();
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    dismissLegacySendBar();
+    endSessionDrag();
+    cmHiddenTimer?.cancel();
+    super.dispose();
+  }
 
   final _wakelockKey = UniqueKey();
 
@@ -132,6 +317,10 @@ class ServerModel with ChangeNotifier {
 
   WeakReference<FFI> parent;
 
+  // The old Linux CM can still receive client updates while closeAll drains.
+  bool get isCmClosing =>
+      isLinux && desktopType == DesktopType.cm && parent.target?.closed == true;
+
   ServerModel(this.parent) {
     _emptyIdShow = translate("Generating ...");
     _serverId = IDTextEditingController(text: _emptyIdShow);
@@ -152,6 +341,7 @@ class ServerModel with ChangeNotifier {
     timerCallback() async {
       final connectionStatus =
           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+      if (isCmClosing) return;
       final statusNum = connectionStatus['status_num'] as int;
       if (statusNum != _connectStatus) {
         _connectStatus = statusNum;
@@ -160,6 +350,7 @@ class ServerModel with ChangeNotifier {
 
       if (desktopType == DesktopType.cm) {
         final res = await bind.cmCheckClientsLength(length: _clients.length);
+        if (isCmClosing) return;
         if (res != null) {
           debugPrint("clients not match!");
           updateClientState(res);
@@ -498,6 +689,7 @@ class ServerModel with ChangeNotifier {
   updateClientState([String? json]) async {
     if (isTest) return;
     var res = await bind.cmGetClientsState();
+    if (isCmClosing) return;
     List<dynamic> clientsJson;
     try {
       clientsJson = jsonDecode(res);
@@ -526,13 +718,14 @@ class ServerModel with ChangeNotifier {
         showCmWindow();
       }
     }
-    if (_clients.length != oldClientLenght) {
+    if (_clients.length != oldClientLenght || sessionDropBarActive || _legacyBarTag != null) {
       notifyListeners();
       if (isAndroid) androidUpdatekeepScreenOn();
     }
   }
 
   void addConnection(Map<String, dynamic> evt) {
+    if (isCmClosing) return;
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
       if (client.authorized) {
@@ -541,6 +734,8 @@ class ServerModel with ChangeNotifier {
         if (index < 0) {
           _clients.add(client);
         } else {
+          _clients[index].sessionDrop = client.sessionDrop;
+          _clients[index].sessionDropSend = client.sessionDropSend;
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             notifyListeners();
@@ -552,6 +747,8 @@ class ServerModel with ChangeNotifier {
       } else {
         final index = _clients.indexWhere((c) => c.id == client.id);
         if (index >= 0) {
+          _clients[index].sessionDrop = client.sessionDrop;
+          _clients[index].sessionDropSend = client.sessionDropSend;
           _clients[index].privacyMode = client.privacyMode;
           notifyListeners();
           return;
@@ -585,18 +782,26 @@ class ServerModel with ChangeNotifier {
         closable: false,
         onTap: () {},
         page: desktop.buildConnectionCard(client)));
-    Future.delayed(Duration.zero, () async {
-      if (!hideCm) windowOnTop(null);
-    });
+    // Startup handles its own reveal. Don't queue a second focus request
+    // while the CM is hidden or the hide_cm query is still pending.
+    if (!hideCm) {
+      Future.delayed(Duration.zero, () async {
+        if (!hideCm && !isCmClosing && !sessionDropBarActive) windowOnTop(null);
+      });
+    }
     // Only do the hidden task when on Desktop.
     if (client.authorized && isDesktop) {
-      cmHiddenTimer = Timer(const Duration(seconds: 3), () {
-        if (!hideCm) windowManager.minimize();
-        cmHiddenTimer = null;
-      });
+      cmHiddenTimer?.cancel();
+      cmHiddenTimer = Timer(const Duration(seconds: 3), _minimizeCm);
     }
     parent.target?.chatModel
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
+  }
+
+  void _minimizeCm() {
+    if (sessionDropBarActive) return;
+    if (!hideCm && !isCmClosing) windowManager.minimize();
+    cmHiddenTimer = null;
   }
 
   void showLoginDialog(Client client) {
@@ -734,6 +939,8 @@ class ServerModel with ChangeNotifier {
   /// peers to go. The sessions end either way; only the close reason differs, and with it
   /// whether the peer is allowed to reconnect. See `ipc::Data::CmWindowClosed`.
   Future<void> closeAll({bool byOperator = true}) async {
+    dismissLegacySendBar();
+    endSessionDrag();
     await Future.wait(_clients.map((client) => byOperator
         ? bind.cmCloseConnection(connId: client.id)
         : bind.cmCloseConnectionWindow(connId: client.id)));
@@ -767,7 +974,7 @@ class ServerModel with ChangeNotifier {
           } else {
             // Has incoming phone call, let's set the window on top.
             Future.delayed(Duration.zero, () {
-              windowOnTop(null);
+              if (!sessionDropBarActive) windowOnTop(null);
             });
           }
         }
@@ -820,6 +1027,8 @@ class Client {
   bool clipboard = false;
   bool audio = false;
   bool file = false;
+  bool sessionDrop = false;
+  bool sessionDropSend = false;
   bool restart = false;
   bool recording = false;
   bool blockInput = false;
@@ -849,6 +1058,8 @@ class Client {
     clipboard = json['clipboard'];
     audio = json['audio'];
     file = json['file'];
+    sessionDrop = json['session_drop'] ?? false;
+    sessionDropSend = json['session_drop_send'] ?? false;
     restart = json['restart'];
     recording = json['recording'];
     blockInput = json['block_input'];
@@ -874,6 +1085,8 @@ class Client {
     data['clipboard'] = clipboard;
     data['audio'] = audio;
     data['file'] = file;
+    data['session_drop'] = sessionDrop;
+    data['session_drop_send'] = sessionDropSend;
     data['restart'] = restart;
     data['recording'] = recording;
     data['block_input'] = blockInput;

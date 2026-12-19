@@ -12,12 +12,15 @@
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
 
 #include <windows.h>
 
+#include <cstring>
 #include <optional>
 #include <memory>
 
+#include "utils.h"
 #include "win32_desktop.h"
 
 namespace {
@@ -83,6 +86,79 @@ void ForceChildRefresh(HWND child) {
 
 }  // namespace
 
+struct FlutterWindow::CmDropBar {
+  std::string token;
+  WINDOWPLACEMENT placement{};
+  LONG_PTR ex_style = 0;
+  bool visible = false;
+  COLORREF color_key = 0;
+  BYTE alpha = 255;
+  DWORD layer_flags = 0;
+
+  bool Save(HWND hwnd) {
+    placement.length = sizeof(placement);
+    if (!GetWindowPlacement(hwnd, &placement)) return false;
+    // SW_SHOWMAXIMIZED would activate the CM on restore.
+    if (placement.showCmd == SW_SHOWMAXIMIZED) return false;
+    visible = IsWindowVisible(hwnd) != FALSE;
+    ex_style = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    // hideCmWindow also makes the CM fully transparent via window_manager.
+    return !(ex_style & WS_EX_LAYERED) ||
+           GetLayeredWindowAttributes(hwnd, &color_key, &alpha, &layer_flags);
+  }
+
+  bool Show(HWND hwnd) {
+    POINT cursor;
+    if (!GetCursorPos(&cursor)) return false;
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfo(monitor, &info)) return false;
+    const int dpi = static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor));
+    const int width = MulDiv(360, dpi, 96);
+    const int height = MulDiv(64, dpi, 96);
+    const RECT& work = info.rcWork;
+    const int x = work.left + (work.right - work.left - width) / 2;
+    const int y = work.top + MulDiv(16, dpi, 96);
+
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE) &&
+        GetLastError() != ERROR_SUCCESS) return false;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if (!SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height,
+                      SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)) {
+      return false;
+    }
+    if (layer_flags && !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) {
+      return false;
+    }
+    if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    return IsWindowVisible(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd);
+  }
+
+  bool Restore(HWND hwnd) {
+    token.clear();
+    bool ok = !layer_flags || SetLayeredWindowAttributes(
+        hwnd, color_key, alpha, layer_flags);
+    if (placement.showCmd == SW_SHOWMINIMIZED) {
+      placement.showCmd = SW_SHOWMINNOACTIVE;
+    } else if (placement.showCmd == SW_SHOWNORMAL) {
+      placement.showCmd = visible ? SW_SHOWNOACTIVATE : SW_HIDE;
+    }
+    if (!SetWindowPlacement(hwnd, &placement)) ok = false;
+    if (!visible) ShowWindow(hwnd, SW_HIDE);
+    const HWND z = (ex_style & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST;
+    if (!SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                      SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)) {
+      ok = false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex_style) &&
+        GetLastError() != ERROR_SUCCESS) ok = false;
+    return ok;
+  }
+};
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -104,6 +180,42 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  const auto args = GetCommandLineArguments();
+  if (!args.empty() && std::strcmp(args.front().c_str(), "--cm") == 0) {
+    flutter::MethodChannel<> bar_channel(
+        flutter_controller_->engine()->messenger(), "rustdesk/cm-drop-bar",
+        &flutter::StandardMethodCodec::GetInstance());
+    bar_channel.SetMethodCallHandler([this](const auto& call, auto result) {
+      const auto* token = call.arguments()
+          ? std::get_if<std::string>(call.arguments()) : nullptr;
+      if (!token || token->find_first_not_of("0123456789") != std::string::npos ||
+          token->find_first_not_of('0') == std::string::npos) {
+        return result->Success(flutter::EncodableValue(false));
+      }
+      bool ok = false;
+      if (call.method_name() == "show") {
+        if (!cm_drop_bar_) {
+          auto bar = std::make_unique<CmDropBar>();
+          if (!bar->Save(GetHandle())) {
+            return result->Success(flutter::EncodableValue(false));
+          }
+          cm_drop_bar_ = std::move(bar);
+        }
+        cm_drop_bar_->token = *token;
+        ok = cm_drop_bar_->Show(GetHandle());
+        if (!ok) {
+          cm_drop_bar_->Restore(GetHandle());
+          cm_drop_bar_.reset();
+        }
+      } else if (call.method_name() == "hide" && cm_drop_bar_ &&
+                 cm_drop_bar_->token == *token) {
+        ok = cm_drop_bar_->Restore(GetHandle());
+        cm_drop_bar_.reset();
+      }
+      result->Success(flutter::EncodableValue(ok));
+    });
+  }
 
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
@@ -179,6 +291,19 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (cm_drop_bar_) {
+    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (message == WM_ACTIVATE) return 0;  // The runner otherwise calls SetFocus.
+    if (!cm_drop_bar_->token.empty()) {
+      // Bypass window_manager's frame insets and CM size limits for the bar.
+      if (message == WM_NCCALCSIZE) return 0;
+      if (message == WM_GETMINMAXINFO) {
+        reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = {1, 1};
+        return 0;
+      }
+      if (message == WM_NCHITTEST) return HTCLIENT;
+    }
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -189,6 +314,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  // The plugin still needs the new DPI, but both placements are already scaled.
+  if (cm_drop_bar_ && message == WM_DPICHANGED) return 0;
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();

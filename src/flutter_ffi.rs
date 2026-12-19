@@ -99,8 +99,8 @@ pub fn stop_global_event_stream(app_type: String) {
 }
 pub enum EventToUI {
     Event(String),
-    Rgba(usize),
-    Texture(usize, bool), // (display, gpu_texture)
+    Rgba(usize, u32), // (display, round)
+    Texture(usize, bool, u32), // (display, gpu_texture, round)
     // A shape's RGBA as bytes: as text it was four times the size and parsed on the UI thread.
     // The id stays text, since the peer's ids can exceed Dart's int.
     Cursor {
@@ -306,7 +306,7 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         use crate::client::{io_loop::file_drag::Event, Data, Interface};
         session.send(Data::WindowsFileDrag(Event::WindowClosed(session_id)));
@@ -338,7 +338,7 @@ pub fn session_windows_file_drag(
     y: i32,
     paths: Vec<String>,
 ) -> SyncReturn<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if offer_id > 0 {
         use crate::client::{
             io_loop::file_drag::{Action, Event},
@@ -402,6 +402,63 @@ pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
     session_on_waiting_for_image_dialog_show(session_id);
 }
 
+pub fn session_recovery_action(session_id: SessionID, action: String, round: u32) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.recovery_action(&action, round);
+    }
+}
+
+pub fn session_control_action(session_id: SessionID, action: String, ticket: String) {
+    use crate::client::{Data, Interface};
+    use base::message_proto::{session_control::Action, Message, Misc, SessionControl};
+
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else { return };
+    let (action, ticket, target) = match (action.as_str(), ticket.parse::<u64>()) {
+        ("query", _) => (Action::QUERY, 0, 0),
+        ("takeover", Ok(id)) if id != 0 => (Action::TAKE_OVER, id, 0),
+        ("decline", Ok(id)) if id != 0 => (Action::DECLINE, id, 0),
+        (value, Ok(id)) if id != 0 => {
+            let Some(slot) = value.strip_prefix("disconnect:")
+                .and_then(|s| s.parse::<u32>().ok()).filter(|s| *s > 0) else { return };
+            (Action::DISCONNECT_ONE, id, slot)
+        }
+        _ => return,
+    };
+    let mut misc = Misc::new();
+    misc.set_session_control(SessionControl { action: action.into(), ticket, target, ..Default::default() });
+    let mut msg = Message::new();
+    msg.set_misc(misc);
+    session.send(Data::Message(msg));
+}
+
+#[allow(unused_variables)]
+pub fn session_drop(session_id: SessionID, action: String, offer: String, paths: Vec<String>) {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    {
+        use crate::client::{Data, Interface};
+        if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+            if let Some(action) = crate::session_drop::Action::from_ui(&action, &offer, paths) {
+                session.send(Data::SessionDrop(session_id, action));
+            }
+        }
+    }
+}
+
+#[allow(unused_variables)]
+pub fn cm_drop_input_time(conn_id: i32) -> f64 {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    if let Some(time) = crate::ui_cm_interface::drop_input_time(conn_id) {
+        return time as f64;
+    }
+    -1.0
+}
+
+#[allow(unused_variables)]
+pub fn cm_drop(conn_id: i32, action: String, offer: String, paths: Vec<String>) {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    crate::ui_cm_interface::session_drop(conn_id, &action, &offer, paths);
+}
+
 pub fn session_toggle_option(session_id: SessionID, value: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         log::warn!("toggle option {}", &value);
@@ -446,6 +503,23 @@ pub fn session_set_privacy_screen_image(
         }
     }
     result.add("Connection closed".into());
+    Ok(())
+}
+
+pub fn session_get_privacy_screen_image(
+    result: StreamSink<Vec<u8>>,
+    session_id: SessionID,
+) -> ResultType<()> {
+    let sender = sessions::get_session_by_session_id(&session_id)
+        .and_then(|session| session.sender.read().unwrap().clone());
+    let result = Arc::new(result);
+    if let Some(sender) = sender {
+        let request = crate::client::Data::GetPrivacyScreenImage(Arc::clone(&result));
+        if sender.send(request).is_ok() {
+            return Ok(());
+        }
+    }
+    result.add(Vec::new());
     Ok(())
 }
 
@@ -1130,6 +1204,9 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    if key.starts_with("secure-signal-") {
+        return ui_interface::set_signal_consent(&key, &value);
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -2452,12 +2529,12 @@ pub fn translate(name: String, locale: String) -> SyncReturn<String> {
     SyncReturn(crate::client::translate_locale(name, &locale))
 }
 
-pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> SyncReturn<usize> {
-    SyncReturn(super::flutter::session_get_rgba_size(session_id, display))
+pub fn session_get_rgba_size(session_id: SessionID, display: usize, round: u32) -> SyncReturn<usize> {
+    SyncReturn(super::flutter::session_get_rgba_size(session_id, display, round))
 }
 
-pub fn session_next_rgba(session_id: SessionID, display: usize) -> SyncReturn<()> {
-    SyncReturn(super::flutter::session_next_rgba(session_id, display))
+pub fn session_next_rgba(session_id: SessionID, display: usize, round: u32) -> SyncReturn<()> {
+    SyncReturn(super::flutter::session_next_rgba(session_id, display, round))
 }
 
 pub fn session_register_pixelbuffer_texture(

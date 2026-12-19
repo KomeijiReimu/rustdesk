@@ -22,8 +22,10 @@ mod win_input;
 pub mod win_mag;
 #[cfg(windows)]
 pub mod win_topmost_window;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, feature = "flutter", test))]
 pub(crate) mod screen_image;
+#[cfg(all(target_os = "linux", feature = "flutter"))]
+pub(crate) mod linux;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -43,6 +45,7 @@ pub const PRIVACY_MODE_IMPL_WIN_MAG: &str = "privacy_mode_impl_mag";
 pub const PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE: &str =
     "privacy_mode_impl_exclude_from_capture";
 pub const PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtual_display";
+pub const PRIVACY_MODE_IMPL_LINUX: &str = "privacy_mode_impl_linux";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
@@ -70,6 +73,8 @@ pub trait PrivacyMode: Sync + Send {
         -> ResultType<()>;
 
     fn pre_conn_id(&self) -> i32;
+
+    fn transfer_owner(&mut self, conn_id: i32);
 
     fn get_impl_key(&self) -> &str;
 
@@ -140,7 +145,11 @@ lazy_static::lazy_static! {
             {
                 macos::PRIVACY_MODE_IMPL.to_owned()
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(target_os = "linux", feature = "flutter"))]
+            {
+                PRIVACY_MODE_IMPL_LINUX.to_owned()
+            }
+            #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "flutter"))))]
             {
                 "".to_owned()
             }
@@ -166,6 +175,8 @@ lazy_static::lazy_static! {
     static ref PRIVACY_MODE_CREATOR: Arc<Mutex<HashMap<&'static str, PrivacyModeCreator>>> = {
         #[cfg(not(windows))]
         let mut map: HashMap<&'static str, PrivacyModeCreator> = HashMap::new();
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        map.insert(PRIVACY_MODE_IMPL_LINUX, |_| Box::new(linux::PrivacyModeImpl));
         #[cfg(target_os = "macos")]
         {
             map.insert(macos::PRIVACY_MODE_IMPL, |impl_key: &str| {
@@ -276,6 +287,10 @@ pub async fn turn_on_privacy(
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    if is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_LINUX) {
+        return Some(linux::activate(conn_id).await);
+    }
     #[cfg(windows)]
     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         && crate::virtual_display_manager::is_amyuni_idd()
@@ -437,6 +452,82 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) -> Optio
     Some(mode.get_impl_key().to_owned())
 }
 
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn active_display() -> (i32, String) {
+    let privacy = PRIVACY_MODE.lock().unwrap();
+    match privacy.as_ref() {
+        Some(mode) if mode.pre_conn_id() != 0 => (mode.pre_conn_id(), mode.get_impl_key().into()),
+        _ => (0, String::new()),
+    }
+}
+
+// A legacy login can enable its own shield before subscription. A takeover
+// must still own the exact shield it inherited, never fall back to public.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn with_remote_admission<T>(
+    id: i32,
+    inherited: Option<&str>,
+    admit: impl FnOnce() -> T,
+) -> Option<T> {
+    let privacy = PRIVACY_MODE.lock().unwrap();
+    let active = privacy.as_ref().filter(|mode| mode.pre_conn_id() != 0);
+    match (active, inherited) {
+        (None, None) => Some(admit()),
+        (Some(mode), None) if mode.pre_conn_id() == id => Some(admit()),
+        (Some(mode), Some(key)) if mode.pre_conn_id() == id && mode.get_impl_key() == key => {
+            Some(admit())
+        }
+        _ => None,
+    }
+}
+
+// Keep the same lock order as a privacy activation. A confirmation is for
+// the sessions shown in the prompt, not whoever happens to be online later.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn disconnect_other_remotes(
+    id: i32,
+    expected_owner: i32,
+    expected_impl: &str,
+    expected: &[i32],
+    target: Option<i32>,
+    ready: hbb_common::tokio::sync::mpsc::UnboundedSender<(oneshot::Sender<()>, bool)>,
+) -> Option<Vec<hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>>> {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    let privacy = PRIVACY_MODE.lock().unwrap();
+    let owner = privacy.as_ref().map_or(0, |mode| mode.pre_conn_id());
+    if id == 0 || owner != expected_owner || expected.is_empty()
+        || (owner != 0 && privacy.as_ref()?.get_impl_key() != expected_impl)
+        || target.is_some_and(|t| owner != 0 || t == 0 || expected.iter().filter(|&&other| other == t).count() != 1)
+    {
+        return None;
+    }
+    let connections = AUTHED_CONNS.lock().unwrap();
+    let others = connections.iter().filter(|c| c.conn_type == AuthConnType::Remote && c.conn_id != id);
+    if !others.clone().map(|c| c.conn_id).eq(expected.iter().copied())
+        || others.clone().any(|c| c.sender.is_closed())
+    {
+        return None;
+    }
+    let mut closing = Vec::new();
+    for other in others.filter(|c| target.is_none() || target == Some(c.conn_id)) {
+        other.sender.send(crate::ipc::Data::EndRemoteControl(ready.clone())).ok()?;
+        closing.push(other.sender.clone());
+    }
+    Some(closing)
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn transfer_private_display(owner: i32, key: &str, successor: i32) -> bool {
+    let mut privacy = PRIVACY_MODE.lock().unwrap();
+    let Some(mode) = privacy.as_mut() else { return false };
+    if owner == 0 || successor == 0 || mode.pre_conn_id() != owner || mode.get_impl_key() != key {
+        return false;
+    }
+    mode.transfer_owner(successor);
+    true
+}
+
 #[inline]
 pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option<ResultType<()>> {
     Some(
@@ -504,7 +595,14 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
         // doesn't provide multiple modes like Windows does.
         vec![(macos::PRIVACY_MODE_IMPL, "privacy_mode_impl_macos_tip")]
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    {
+        if linux::supported() {
+            return vec![(PRIVACY_MODE_IMPL_LINUX, "Press Ctrl+P on this computer to exit privacy mode.")];
+        }
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", feature = "flutter"))))]
     {
         Vec::new()
     }
@@ -556,6 +654,10 @@ pub fn check_privacy_mode_err(
 
 #[inline]
 pub fn is_privacy_mode_supported() -> bool {
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    if !linux::supported() && !is_in_privacy_mode() {
+        return false;
+    }
     !DEFAULT_PRIVACY_MODE_IMPL.is_empty()
 }
 

@@ -26,6 +26,7 @@ struct Session {
     void *ctx;
     RdDragNotify notify;
     RdDragFree release;
+    ULONG_PTR input_tag = 0;
     HANDLE reservation = nullptr;
     ~Session() { if (reservation) CloseHandle(reservation); }
 

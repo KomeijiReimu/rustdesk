@@ -50,6 +50,9 @@ pub fn sync_config(value: Config, options: Config2) -> ResultType<()> {
     Config::set(value);
     if uses_windows_host_profile() {
         Config2::set_preserving_keys(options.clone(), keys::IPC_PRESERVED_KEYS);
+    } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+        // Unix sync crosses profiles; a Windows GUI instead mirrors the service's approvals.
+        Config2::set_preserving_keys(options.clone(), &[crate::client::wan_route::APPROVALS]);
     } else {
         Config2::set(options.clone());
     }
@@ -229,9 +232,17 @@ pub(super) fn change<T>(affected: bool, apply: impl FnOnce() -> ResultType<T>) -
     Ok(result)
 }
 
+// Consent may change while a settings snapshot is queued. Preserve it under the
+// Config2 write lock, not in IPC_PRESERVED_KEYS, which also filters GUI reads.
+fn preserved_write_keys() -> Vec<&'static str> {
+    let mut keys = keys::IPC_PRESERVED_KEYS.to_vec();
+    keys.push(crate::client::wan_route::APPROVALS);
+    keys
+}
+
 pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
     policy::change_options(effective_options(options.clone()), || {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
+        Config::set_options_preserving_keys(options, &preserved_write_keys());
         Ok(())
     })
 }
@@ -275,10 +286,7 @@ pub fn set_config(value: Config) -> ResultType<bool> {
 
 pub fn set_config2(value: Config2) -> ResultType<bool> {
     policy::change_options(effective_options(value.options.clone()), || {
-        Ok(Config2::set_preserving_keys(
-            value,
-            keys::IPC_PRESERVED_KEYS,
-        ))
+        Ok(Config2::set_preserving_keys(value, &preserved_write_keys()))
     })
 }
 

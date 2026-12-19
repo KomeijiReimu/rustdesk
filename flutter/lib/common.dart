@@ -1665,6 +1665,126 @@ bool mainGetBoolOptionSync(String key) {
   return option2bool(key, bind.mainGetOptionSync(key: key));
 }
 
+const kOptionSecureSignalEnrolled = 'secure-signal-enrolled';
+const kOptionSecureSignalPublicStun = 'secure-signal-public-stun';
+
+bool _isSecureSignalMethod(String key) =>
+    key == kOptionEnableWebrtc ||
+    key == kOptionEnableIpv6Punch ||
+    key == kOptionEnableUdpPunch;
+
+class SecureSignalSettings {
+  static String get _currentContext =>
+      isWeb ? '' : bind.mainGetOptionSync(key: 'secure-signal-context');
+  static final _format = RegExp(r'^([0-9a-f]{64})\|([^|\s]+)$');
+
+  // Capture the token and display scope together, before any user interaction.
+  final _context = _currentContext;
+  late final _parts = _format.firstMatch(_context);
+  String get scope => _parts?.group(2) ?? '';
+  final enrolled =
+      !isWeb && bind.mainGetOptionSync(key: kOptionSecureSignalEnrolled) == 'Y';
+  late final bool _keyMismatch = enrolled &&
+      bind.mainGetOptionSync(key: 'secure-signal-key-mismatch') == 'Y';
+  late final bool _relayOnly = mainGetBoolOptionSync(kOptionForceAlwaysRelay);
+  late final bool _hidden = bind.isDisableSettings() ||
+      bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) == 'Y' ||
+      bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
+  late final bool _locked = _hidden ||
+      isOptionFixed('secure-signal-approvals') ||
+      isOptionFixed(kOptionSecureSignalEnrolled);
+
+  bool get canForget => scope.isNotEmpty && enrolled && !_locked;
+
+  bool canChange(String key) {
+    final method = _isSecureSignalMethod(key);
+    if (!method && key != kOptionSecureSignalPublicStun) return false;
+    if (isOptionFixed(key)) return false;
+    if (_context.isEmpty) return method && !enrolled;
+    return scope.isNotEmpty &&
+        !_locked &&
+        !_keyMismatch &&
+        !_relayOnly &&
+        (!method || !isOptionFixed('secure-signal-consent-$key'));
+  }
+
+  String get hint {
+    if (isWeb || _hidden) return '';
+    if (_keyMismatch) {
+      return translate(
+          'The server key has changed or is missing. Check it before forgetting the trusted key.');
+    }
+    if (scope.isEmpty) {
+      if (_context.isEmpty &&
+          bind.mainGetOptionSync(key: 'custom-rendezvous-server').isEmpty) {
+        return '';
+      }
+      return translate(
+          'Authenticated direct connections require a supported server and a trusted server key.');
+    }
+    if (_relayOnly) return translate('Always connect via relay');
+    return translate('secure-signal-enable-tip').replaceFirst('{}', scope);
+  }
+
+  bool getOption(String key) {
+    if (key == kOptionSecureSignalPublicStun) {
+      return scope.isNotEmpty && bind.mainGetOptionSync(key: key) == 'Y';
+    }
+    if (_context.isEmpty) return mainGetLocalBoolOptionSync(key);
+    return scope.isNotEmpty && bind.mainGetLocalOption(key: key) == 'Y';
+  }
+
+  bool _checkContext() {
+    if (_context == _currentContext && (_context.isEmpty || _parts != null)) {
+      return true;
+    }
+    showToast(translate('Failed'));
+    return false;
+  }
+
+  Future<void> setOption(String key, bool enabled) async {
+    if (!canChange(key)) return;
+    // Only a page built without a scope may write the legacy local preference.
+    if (_context.isEmpty) {
+      if (_checkContext()) await mainSetLocalBoolOption(key, enabled);
+      return;
+    }
+    final command = key == kOptionSecureSignalPublicStun
+        ? key
+        : 'secure-signal-consent-$key';
+    await _send(command, enabled ? 'Y' : 'N');
+  }
+
+  Future<void> forgetKey() async {
+    if (!canForget || !_checkContext()) return;
+    final confirmed = await gFFI.dialogManager.show<bool>(
+      (setState, close, context) => CustomAlertDialog(
+        title: Text(translate('Forget trusted server key')),
+        content: SelectableText(
+            translate('secure-signal-disable-tip').replaceFirst('{}', scope)),
+        actions: [
+          dialogButton('Cancel', onPressed: close, isOutline: true),
+          dialogButton('OK', onPressed: () => close(true)),
+        ],
+        onCancel: close,
+      ),
+      backDismiss: true,
+    );
+    if (confirmed == true) await _send(kOptionSecureSignalEnrolled, '');
+  }
+
+  Future<void> _send(String command, String value) async {
+    final token = _parts?.group(1);
+    if (token == null || !_checkContext()) return;
+    try {
+      await bind.mainSetOption(key: command, value: '$token|$value');
+    } catch (_) {
+      // A bridge error can include the original command payload.
+      showToast(translate('Failed'));
+    }
+  }
+}
+
 mainSetLocalBoolOption(String key, bool value) async {
   String v = bool2option(key, value);
   await bind.mainSetLocalOption(key: key, value: v);

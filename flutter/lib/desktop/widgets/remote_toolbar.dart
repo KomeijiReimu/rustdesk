@@ -24,6 +24,7 @@ import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
+import './session_drop.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
@@ -445,6 +446,7 @@ class RemoteToolbar extends StatefulWidget {
   final Function(int, Function(bool)) onEnterOrLeaveImageSetter;
   final Function(int) onEnterOrLeaveImageCleaner;
   final Function(VoidCallback) setRemoteState;
+  final VoidCallback? showRemoteSendBar;
 
   RemoteToolbar({
     Key? key,
@@ -454,6 +456,7 @@ class RemoteToolbar extends StatefulWidget {
     required this.onEnterOrLeaveImageSetter,
     required this.onEnterOrLeaveImageCleaner,
     required this.setRemoteState,
+    this.showRemoteSendBar,
   }) : super(key: key);
 
   @override
@@ -837,6 +840,31 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
 
     toolbarItems
         .add(_ControlMenu(id: widget.id, ffi: widget.ffi, state: widget.state));
+    final showSendBar = widget.showRemoteSendBar;
+    if (showSendBar != null && widget.ffi.connType == ConnType.defaultConn) {
+      toolbarItems.add(Consumer<FfiModel>(builder: (_, model, __) {
+        bool allowed() =>
+            model.acceptsSessionDrop &&
+            model.pi.platformAdditions['session_drop_show'] == true &&
+            !model.recovery.obscured;
+        return Obx(() => allowed()
+            ? _IconMenuButton(
+                icon: const SizedBox.square(
+                  dimension: _ToolbarTheme.buttonSize,
+                  child: Icon(Icons.file_download_outlined,
+                      size: 21, color: Colors.white),
+                ),
+                tooltip: remoteSendBarTooltip(
+                    automatic: model.pi.platformAdditions['desktop_drop'] == true),
+                color: _ToolbarTheme.blueColor,
+                hoverColor: _ToolbarTheme.hoverBlueColor,
+                onPressed: () {
+                  if (allowed()) showSendBar();
+                },
+              )
+            : const Offstage());
+      }));
+    }
     if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) !=
         'Y') {
       toolbarItems.add(_DisplayMenu(

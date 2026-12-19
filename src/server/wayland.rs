@@ -764,6 +764,10 @@ pub(super) fn get_capturer_for_display(
     if is_x11() {
         bail!("Do not call this function if not wayland");
     }
+    #[cfg(feature = "flutter")]
+    let privacy_mode_id = crate::privacy_mode::get_privacy_mode_conn_id().unwrap_or(0);
+    #[cfg(not(feature = "flutter"))]
+    let privacy_mode_id = 0;
     // DRM/KMS capture path: build the capturer straight from the service `_drm` stream, bypassing
     // the PipeWire CAP_DISPLAY_INFO machinery entirely. `is_available()` is a GLOBAL verdict, so a
     // per-display DRM failure (an ungrabbable/demoted CRTC, or — after the phase-2 split — a
@@ -776,7 +780,7 @@ pub(super) fn get_capturer_for_display(
     // gives up after its attempts, so if EVERY gate were cache-only a --server that started
     // before the root service would never see DRM again for the rest of its life.
     #[cfg(feature = "drm")]
-    if super::drm_capturer::is_available() {
+    if privacy_mode_id == 0 && super::drm_capturer::is_available() {
         match super::drm_capturer::get_capturer_info(display_idx) {
             Ok(info) => return Ok(info),
             Err(e) => {
@@ -903,8 +907,8 @@ pub(super) fn get_capturer_for_display(
                 height: rect.2,
                 ndisplay: cap_display_info.num,
                 current: cap_display_info.current,
-                privacy_mode_id: 0,
-                _capturer_privacy_mode_id: 0,
+                privacy_mode_id,
+                _capturer_privacy_mode_id: privacy_mode_id,
                 capturer: Box::new(cap_display_info.capturer.clone()),
             })
         }

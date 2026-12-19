@@ -32,6 +32,7 @@ pub(crate) use ipc_drm::DrmConn;
 pub(crate) use ipc_drm::connect_drm;
 
 use crate::{
+    client::wan_route,
     common::{is_server, CheckTestNatType},
     privacy_mode,
     privacy_mode::PrivacyModeState,
@@ -83,6 +84,8 @@ pub(crate) use ipc_auth::{
     ensure_peer_executable_matches_current_by_fd, is_allowed_service_peer_uid,
     log_rejected_uinput_connection, peer_uid_from_fd,
 };
+#[cfg(all(target_os = "linux", feature = "flutter"))]
+pub(crate) use ipc_auth::peer_cred_from_fd;
 #[cfg(target_os = "linux")]
 use ipc_fs::terminal_count_candidate_uids;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -348,6 +351,15 @@ pub enum SwitchSidesUuidAction {
     Consume,
 }
 
+#[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum DropGesture {
+    Show,
+    Claim,
+    Grant,
+    End,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -385,6 +397,8 @@ pub enum Data {
     MouseMoveTime(i64),
     Authorize,
     Close,
+    #[serde(skip)]
+    EndRemoteControl(tokio::sync::mpsc::UnboundedSender<(tokio::sync::oneshot::Sender<()>, bool)>),
     #[cfg(windows)]
     SAS,
     UserSid(Option<u32>),
@@ -399,6 +413,40 @@ pub enum Data {
         #[serde(skip)]
         frame: base::message_proto::FileDrag,
     },
+    #[cfg(all(windows, feature = "flutter"))]
+    PrivacyPreviewRequest(u64),
+    #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
+    #[cfg_attr(target_os = "linux", serde(skip))]
+    PrivacyPreviewReply {
+        token: u64,
+        #[serde(skip)]
+        image: Bytes,
+    },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropReady { reverse: bool },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropGesture { token: u64, phase: DropGesture },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropShow,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropUnavailable,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropInput { request: u64, time: i64 },
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropQuery(std::sync::mpsc::SyncSender<i64>),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropDrain(std::sync::mpsc::SyncSender<()>),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDropFrame {
+        #[serde(skip)]
+        frame: base::message_proto::FileDrag,
+    },
+    // Local picker selections must never be accepted from an IPC peer.
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    #[serde(skip)]
+    SessionDropLocal(crate::session_drop::Action),
     Socks(Option<config::Socks5Server>),
     FS(FS),
     Test,
@@ -694,7 +742,7 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                                 ipc_auth::log_rejected_sync_client(err);
                                                 break;
                                             }
-                                            handle(data, &mut stream).await;
+                                            handle(data, &mut stream, &postfix).await;
                                         } else {
                                             log::warn!(
                                                 "Rejected non-sync data on protected _service IPC channel: postfix={}, data_kind={:?}, peer_uid={:?}",
@@ -708,7 +756,7 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         }
                                         continue;
                                     }
-                                    handle(data, &mut stream).await;
+                                    handle(data, &mut stream, &postfix).await;
                                 }
                                 Ok(None) => {
                                     // `Ok(None)` means a complete frame arrived but did not
@@ -880,7 +928,17 @@ impl Drop for CheckIfRestart {
     }
 }
 
-async fn handle(data: Data, stream: &mut Connection) {
+// SyncConfig can cross account boundaries. A receiver keeps its own approvals,
+// including their absence, even when the sender is an older service.
+pub(crate) fn for_current_profile(mut incoming: Config2) -> Config2 {
+    wan_route::preserve_approvals(
+        &mut incoming.options,
+        &Config::get_option(wan_route::APPROVALS),
+    );
+    incoming
+}
+
+async fn handle(data: Data, stream: &mut Connection, _postfix: &str) {
     match data {
         Data::SystemInfo(_) => {
             let info = format!(
@@ -1054,6 +1112,16 @@ async fn handle(data: Data, stream: &mut Connection) {
                         Config::set_key_confirmed(false);
                         Config::set_id(&value);
                     }
+                } else if name.starts_with("secure-signal-") {
+                    let result = serde_json::from_str::<(wan_route::Consent, String)>(&value)
+                        .map_err(hbb_common::anyhow::Error::from)
+                        .and_then(|(current, command)| current.apply(&name, &command));
+                    let reply = match result {
+                        Ok(()) => Data::Config((name, Some(value))),
+                        Err(error) => Data::SecurityConfigError(error.to_string()),
+                    };
+                    allow_err!(stream.send(&reply).await);
+                    return;
                 } else if name == "temporary-password" {
                     password::update_temporary_password();
                 } else if name == "permanent-password" {
@@ -1114,7 +1182,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                 remove_preserved_keys(&mut v);
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
             }
-            Some(value) => {
+            Some(mut value) => {
+                // An unrelated settings window may still have the pre-revocation snapshot.
+                wan_route::preserve_approvals(&mut value, &Config::get_option(wan_route::APPROVALS));
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
                 if let Some(v) = value.get("privacy-mode-impl-key") {
@@ -1153,6 +1223,7 @@ async fn handle(data: Data, stream: &mut Connection) {
             let (config, config2) = *configs;
             let _chk = CheckIfRestart::new();
             if let Err(error) = crate::trusted_devices::config::update(move || {
+                let config2 = for_current_profile(config2);
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     crate::trusted_devices::config::sync_config(config, config2)
@@ -1192,6 +1263,10 @@ async fn handle(data: Data, stream: &mut Connection) {
             let config2 = Config2::get();
             let mut config2 = config2;
             remove_preserved_keys(&mut config2.options);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if _postfix == crate::POSTFIX_SERVICE {
+                config2.options.remove(wan_route::APPROVALS);
+            }
             allow_err!(
                 stream
                     .send(&Data::SyncConfig(Some((Config::get(), config2).into())))
@@ -1731,6 +1806,40 @@ pub struct ConnectionTmpl<T> {
 
 pub type Connection = ConnectionTmpl<Conn>;
 
+#[cfg(any(windows, all(feature = "flutter", target_os = "linux")))]
+pub(crate) fn verified_file_cm(stream: &ConnectionTmpl<ConnClient>) -> bool {
+    #[cfg(windows)]
+    {
+        if let Err(err) = ipc_windows::check_file_drop_cm(stream.inner.get_ref()) {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(30), warn, "Cannot verify file drop CM: {err}");
+            return false;
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        let expected = if uid == 0 { active_uid() } else { Some(uid) };
+        expected.is_some_and(|id| id != 0 && stream.peer_uid() == Some(id))
+            && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "_cm").is_ok()
+    }
+}
+
+#[cfg(any(windows, all(feature = "flutter", target_os = "linux")))]
+pub(crate) fn verified_drop_server(stream: &Connection) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(crate::platform::is_elevated(None), Ok(false))
+            && authorize_file_drag_pipe(stream, "_cm")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { hbb_common::libc::geteuid() };
+        uid != 0 && stream.peer_uid().is_some_and(|id| id == 0 || id == uid)
+            && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "_cm").is_ok()
+    }
+}
+
 impl<T> ConnectionTmpl<T>
 where
     T: AsyncRead + AsyncWrite + std::marker::Unpin,
@@ -1826,6 +1935,14 @@ where
         Ok(())
     }
 
+    #[cfg(all(windows, feature = "flutter"))]
+    pub(crate) async fn next_privacy_preview(&mut self) -> ResultType<Bytes> {
+        self.inner.codec_mut().set_max_packet_length(4 * 1024 * 1024 + 1);
+        let bytes = self.next_raw().await;
+        self.inner.codec_mut().set_max_packet_length(usize::MAX);
+        Ok(bytes?.into())
+    }
+
     #[cfg(windows)]
     pub(crate) async fn send_file_drag(
         &mut self,
@@ -1846,6 +1963,26 @@ where
         self.inner
             .codec_mut()
             .set_max_packet_length(crate::platform::windows_file_drag::MAX_FRAME);
+        let bytes = self.next_raw().await;
+        self.inner.codec_mut().set_max_packet_length(usize::MAX);
+        Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub(crate) async fn send_session_drop(&mut self, frame: base::message_proto::FileDrag) -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+        let bytes = frame.write_to_bytes()?;
+        if bytes.len() > crate::session_drop::route::MAX_FRAME {
+            bail!("Session file frame too large");
+        }
+        self.send(&Data::SessionDropFrame { frame: Default::default() }).await?;
+        self.send_raw(bytes.into()).await
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    pub(crate) async fn next_session_drop(&mut self) -> ResultType<base::message_proto::FileDrag> {
+        use hbb_common::protobuf::Message as _;
+        self.inner.codec_mut().set_max_packet_length(crate::session_drop::route::MAX_FRAME);
         let bytes = self.next_raw().await;
         self.inner.codec_mut().set_max_packet_length(usize::MAX);
         Ok(base::message_proto::FileDrag::parse_from_bytes(&bytes?)?)
@@ -1878,6 +2015,17 @@ async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<Stri
 }
 
 pub async fn set_config_async(name: &str, value: String) -> ResultType<()> {
+    if name.starts_with("secure-signal-") {
+        let mut c = connect(1_000, "").await?;
+        c.send_config(name, value.clone()).await?;
+        match c.next_timeout(1_000).await? {
+            Some(Data::Config((key, Some(applied)))) if key == name && applied == value => {
+                return Ok(())
+            }
+            Some(Data::SecurityConfigError(error)) => bail!(error),
+            _ => bail!("The host did not confirm the authenticated server preference"),
+        }
+    }
     set_data_async(&Data::Config((name.to_owned(), Some(value)))).await
 }
 
@@ -2133,6 +2281,12 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
 }
 
 fn cache_ipc_options(options: HashMap<String, String>) {
+    // A scoped root CLI reads the active user's server, not its own profile.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if USE_USER_MAIN_IPC.with(Cell::get) {
+        Config::set_options_preserving_keys(options, &[wan_route::APPROVALS]);
+        return;
+    }
     if crate::trusted_devices::config::uses_windows_host_profile() {
         Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
     } else {
@@ -2181,6 +2335,7 @@ pub fn set_option(key: &str, value: &str) {
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
     remove_preserved_keys(&mut value);
+    value.retain(|key, _| !key.starts_with("secure-signal-"));
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
     let connection = connect(1000, "").await;
@@ -2201,10 +2356,15 @@ pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
             _ if affected => bail!("The host did not confirm the configuration update"),
             _ => {}
         }
-        cache_ipc_options(value);
-    } else {
-        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS);
+        // A consent ACK may have arrived while this unrelated write was in flight.
+        if !crate::trusted_devices::config::uses_windows_host_profile() {
+            Config::set_options_preserving_keys(value, &[wan_route::APPROVALS]);
+            return Ok(());
+        }
     }
+    let mut preserved = keys::IPC_PRESERVED_KEYS.to_vec();
+    preserved.push(wan_route::APPROVALS);
+    Config::set_options_preserving_keys(value, &preserved);
     Ok(())
 }
 

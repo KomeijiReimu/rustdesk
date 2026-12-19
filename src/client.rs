@@ -94,6 +94,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+mod direct_race;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -105,8 +106,11 @@ mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
+#[cfg(any(feature = "flutter", test))]
+pub(crate) mod recovery;
 pub mod screenshot;
-#[cfg(any(all(windows, feature = "flutter"), test))]
+pub(crate) mod wan_route;
+#[cfg(any(all(feature = "flutter", any(windows, target_os = "linux")), test))]
 pub mod windows_file_drag;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
@@ -274,6 +278,8 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                             // Report one error, as `select_ok` does: the UI matches and translates
                             // the text whole (e.g. the offline auto-retry), and both legs often
                             // carry the same rendezvous refusal anyway.
+                            // The pilot has no authoritative offline/refusal responses.
+                            Some(oe) if e.is::<wan_route::SignalFailed>() => return Err(oe),
                             Some(oe) => {
                                 log::warn!("fallback leg also failed: {}", oe);
                                 return Err(e);
@@ -362,7 +368,10 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// relay fallback already covers a round that ends up with no usable direct transport.
-fn tcp_punch_allowed() -> bool {
+fn tcp_punch_allowed(server: &str) -> bool {
+    if wan_route::block_legacy(server) {
+        return crate::get_tcp_punch_enabled() || wan_route::transports(server) == 0;
+    }
     crate::get_tcp_punch_enabled()
         || !(crate::get_udp_punch_enabled()
             || crate::get_ipv6_punch_enabled()
@@ -389,10 +398,21 @@ impl Client {
         ),
         (i32, String),
     )> {
+        Self::start_round(peer, key, token, conn_type, interface, None).await
+    }
+
+    async fn start_round(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        prelude: Option<&mut direct_race::Prelude>,
+    ) -> ResultType<((Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str), (i32, String))> {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        match Self::_start(peer, key, token, conn_type, interface.clone(), prelude).await {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -424,6 +444,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         interface: impl Interface,
+        prelude: Option<&mut direct_race::Prelude>,
     ) -> ResultType<(
         (
             Stream,
@@ -491,9 +512,14 @@ impl Client {
             }
         };
 
+        let enrolled = wan_route::protected(&rendezvous_server);
+        let legacy = !enrolled && !wan_route::block_legacy(&rendezvous_server);
+        if enrolled {
+            wan_route::check_root(&rendezvous_server, key)?;
+        }
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        if legacy && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::test_ipv6().await;
         }
 
@@ -501,7 +527,7 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if legacy && crate::get_udp_punch_enabled() && !interface.is_force_relay() {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -519,7 +545,7 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let ipv6 = if legacy && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::get_ipv6_socket().await
         } else {
             None
@@ -527,7 +553,15 @@ impl Client {
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+        // Choosing a relay or disabling ICE changes the route, not the enrolled identity.
+        let check_identity = move |route: ResultType<wan_route::Route>| {
+            if enrolled || matches!(&route, Ok((_, (_, actual), _)) if wan_route::protected(actual)) {
+                wan_route::verified(route)
+            } else {
+                route
+            }
+        };
+        let webrtc_offerer = if legacy && Self::should_create_webrtc_offerer(&interface) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -555,13 +589,33 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
-        );
+        )
+        .map(check_identity);
+        if enrolled
+            && other_server.is_empty()
+            && conn_type == ConnType::DEFAULT_CONN
+            && interface.get_switch_code().is_empty()
+            && !interface.is_force_relay()
+            && !interface.is_policy_relay()
+            && wan_route::transports(&rendezvous_server) != 0
+        {
+            // Race a single, independently authenticated signaling leg. A failed
+            // pairing cannot downgrade this deployment to legacy WebRTC signaling.
+            let pilot = wan_route::connect(peer, key, &rendezvous_server)
+                .map(|result| result.context(wan_route::SignalFailed))
+                .boxed();
+            let window = Self::relay_fallback_delay_ms().min(CONNECT_TIMEOUT);
+            if let Some(prelude) = prelude.filter(|_| tcp_punch_allowed(&rendezvous_server)) {
+                return direct_race::select(pilot, fut.boxed(), window, &rendezvous_server, key, prelude).await;
+            }
+            return race_transports_prefer_webrtc(pilot, vec![fut.boxed()], window, |result| result.0 .1).await;
+        }
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
         if interface.is_force_relay()
             || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
+            || !tcp_punch_allowed(&rendezvous_server)
         {
             return fut.await;
         }
@@ -584,6 +638,7 @@ impl Client {
             servers,
             contained,
         )
+        .map(check_identity)
         .boxed();
         if has_webrtc_offerer {
             return race_transports_prefer_webrtc(
@@ -612,6 +667,10 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
+        #[cfg(feature = "flutter")]
+        if interface.get_lch().read().unwrap().temporary_relay {
+            return false;
+        }
         if !crate::get_webrtc_enabled() {
             return false;
         }
@@ -835,6 +894,12 @@ impl Client {
                 let server = check_port(server, RENDEZVOUS_PORT);
                 socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
+                    if wan_route::block_legacy(&server) {
+                        wan_route::check_root(&server, &key)?;
+                        webrtc_offerer = None;
+                        udp = (None, None);
+                        ipv6 = None;
+                    }
                     rendezvous_server = server;
                     break;
                 }
@@ -931,7 +996,8 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch = tcp_punch_allowed(&rendezvous_server)
+            && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -2693,6 +2759,7 @@ impl VideoHandler {
         vf: VideoFrame,
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
+        diagnostics: &crate::session_diagnostics::Decoder,
     ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
@@ -2700,6 +2767,7 @@ impl VideoHandler {
         }
         match &vf.union {
             Some(frame) => {
+                let decoding = std::time::Instant::now();
                 let res = self.decoder.handle_video_frame(
                     frame,
                     &mut self.rgb,
@@ -2707,6 +2775,7 @@ impl VideoHandler {
                     pixelbuffer,
                     chroma,
                 );
+                diagnostics.decoded(decoding.elapsed());
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
                 } else {
@@ -2869,7 +2938,11 @@ pub struct LoginConfigHandler {
     pub policy_relay: bool,
     // The peer-scoped part of it, and the only part that may be written back to the peer.
     pub peer_relay: bool,
+    #[cfg(feature = "flutter")]
+    pub(crate) temporary_relay: bool,
     pub direct: Option<bool>,
+    lan_challenge: Bytes,
+    session_route: Option<SessionRouteHello>,
     pub received: bool,
     switch_uuid: Option<String>,
     #[cfg(feature = "flutter")]
@@ -2988,10 +3061,15 @@ impl LoginConfigHandler {
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
         // config — persisting the others would make a local setup a permanent peer property.
+        let temporary = cfg!(feature = "flutter") && conn_type == ConnType::DEFAULT_CONN;
+        #[cfg(feature = "flutter")]
+        {
+            self.temporary_relay = temporary && force_relay;
+        }
         self.peer_relay =
             config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
+                || (!temporary && force_relay);
+        self.policy_relay = self.peer_relay || force_relay || Config::is_proxy();
         self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
@@ -3869,6 +3947,16 @@ impl LoginConfigHandler {
             my_platform,
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
+            lan_challenge: self.lan_challenge.clone(),
+            lan_quality: !self.lan_challenge.is_empty(),
+            session_route: self.session_route.clone().into(),
+            session_control_supported: cfg!(feature = "flutter") && self.conn_type == ConnType::DEFAULT_CONN,
+            lan_video_receipts: !self.lan_challenge.is_empty(),
+            session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
+                && self.conn_type == ConnType::DEFAULT_CONN,
+            desktop_drop: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
+                && self.conn_type == ConnType::DEFAULT_CONN,
+            suppress_auto_login_supported: self.conn_type == ConnType::DEFAULT_CONN,
             version: crate::VERSION.to_string(),
             os_login,
             hwid,
@@ -3982,6 +4070,7 @@ impl LoginConfigHandler {
 pub enum MediaData {
     VideoQueue,
     VideoFrame(Box<VideoFrame>),
+    LanReceipt(tokio::sync::mpsc::UnboundedSender<Data>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4003,6 +4092,7 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    diagnostics: Arc<crate::session_diagnostics::Decoder>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4061,7 +4151,12 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            match handler.handle_frame(
+                                vf,
+                                &mut pixelbuffer,
+                                &mut tmp_chroma,
+                                &diagnostics,
+                            ) {
                                 Ok(true) => {
                                     video_callback(
                                         display,
@@ -4111,6 +4206,15 @@ pub fn start_video_thread<F, T>(
                             if !handler.decoder.valid()
                                 || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
                             {
+                                #[cfg(feature = "flutter")]
+                                let active = session
+                                    .recovery
+                                    .as_ref()
+                                    .map(|_| session.sender.read().unwrap());
+                                #[cfg(feature = "flutter")]
+                                if active.as_ref().is_some_and(|sender| sender.is_none()) {
+                                    break;
+                                }
                                 let mut lc = session.lc.write().unwrap();
                                 let format = handler.decoder.format();
                                 if !lc.mark_unsupported.contains(&format) {
@@ -4124,6 +4228,13 @@ pub fn start_video_thread<F, T>(
                             session.send(Data::Message(
                                 session.lc.read().unwrap().update_supported_decodings(),
                             ));
+                        }
+                    }
+                    // The marker follows the frame on this decoder's FIFO, even when
+                    // a refresh discarded it. Never return credit to a later round.
+                    MediaData::LanReceipt(sender) => {
+                        if sender.send(Data::LanVideoConsumed).is_err() {
+                            break;
                         }
                     }
                     MediaData::Reset => {
@@ -5040,10 +5151,15 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     Close,
-    #[cfg(all(windows, feature = "flutter"))]
+    LanVideoConsumed,
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     WindowsFileDrag(io_loop::file_drag::Event),
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+    SessionDrop(crate::flutter_ffi::SessionID, crate::session_drop::Action),
     #[cfg(feature = "flutter")]
     PrivacyScreenImage(Vec<u8>, Arc<flutter_rust_bridge::StreamSink<String>>),
+    #[cfg(feature = "flutter")]
+    GetPrivacyScreenImage(Arc<flutter_rust_bridge::StreamSink<Vec<u8>>>),
     #[cfg(feature = "flutter")]
     SendPrivacyScreenChunk,
     RejectInsecureConnection,

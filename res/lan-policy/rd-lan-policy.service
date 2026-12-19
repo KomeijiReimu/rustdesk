@@ -1,0 +1,45 @@
+[Unit]
+Description=RustDesk optional LAN policy signer
+After=rustdesk-hbbs.service
+StartLimitIntervalSec=5min
+StartLimitBurst=3
+
+[Service]
+Type=exec
+Environment=RDLP_BIND=127.0.0.1
+DynamicUser=yes
+RuntimeDirectory=rd-lan-policy
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=+/usr/bin/python3 -I -B /usr/local/lib/rd-lan-policy/policy.py issue
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/rd-lan-policy/policy.py run
+RuntimeMaxSec=11h
+Restart=always
+RestartSec=10s
+TimeoutStartSec=20s
+TimeoutStopSec=3s
+LimitCORE=0
+LimitNOFILE=128
+TasksMax=6
+MemoryMax=96M
+CPUQuota=25%
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/var/lib/rustdesk-server /var/log/rustdesk-server
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service seccomp pidfd_open
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

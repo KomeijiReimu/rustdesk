@@ -316,6 +316,7 @@ const BLOCKED_CONFIG_OPTIONS: &[&str] = &[
     keys::OPTION_API_SERVER,
     keys::OPTION_RELAY_SERVER,
     keys::OPTION_KEY,
+    crate::client::wan_route::APPROVALS,
     keys::OPTION_ICE_SERVERS,
     // Transport security.
     keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
@@ -354,7 +355,9 @@ fn filter_config_options(options: &mut HashMap<String, String>) {
             "Rejected heartbeat strategy options: {rejected:?}"
         );
     }
-    options.retain(|key, _| !BLOCKED_CONFIG_OPTIONS.contains(&key.as_str()));
+    options.retain(|key, _| {
+        !key.starts_with("secure-signal-") && !BLOCKED_CONFIG_OPTIONS.contains(&key.as_str())
+    });
 }
 
 async fn handle_config_options(
@@ -394,10 +397,10 @@ async fn handle_config_options(
             }
         }
         // Authentication update failures must not block unrelated strategy options.
-        Config::set_options(non_auth_options);
+        Config::set_options_preserving_keys(non_auth_options, &[crate::client::wan_route::APPROVALS]);
         return crate::trusted_devices::config::update_options(options).await;
     }
-    Config::set_options(options);
+    Config::set_options_preserving_keys(options, &[crate::client::wan_route::APPROVALS]);
     Ok(())
 }
 

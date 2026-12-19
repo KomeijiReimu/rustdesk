@@ -51,17 +51,21 @@ static bool allowed(POINT point, DWORD own_level) {
     bool ok = integrity(process, level) && level <= own_level; CloseHandle(process); return ok;
 }
 
-static bool button(DWORD flags) {
+// The privacy guard must recognize the CM's OLE gesture as remote input,
+// including the button release on cancellation.
+static bool button(const Session& s, DWORD flags) {
     INPUT input{}; input.type = INPUT_MOUSE; input.mi.dwFlags = flags;
+    input.mi.dwExtraInfo = s.input_tag;
     return SendInput(1, &input, sizeof(input)) == 1;
 }
 
-static bool move_to(POINT p) {
+static bool move_to(const Session& s, POINT p) {
     int x=GetSystemMetrics(SM_XVIRTUALSCREEN), y=GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w=GetSystemMetrics(SM_CXVIRTUALSCREEN), h=GetSystemMetrics(SM_CYVIRTUALSCREEN);
     LONGLONG dx=static_cast<LONGLONG>(p.x)-x, dy=static_cast<LONGLONG>(p.y)-y;
     if (dx<0 || dx>=w || dy<0 || dy>=h) return false;
     INPUT i{}; i.type = INPUT_MOUSE;
+    i.mi.dwExtraInfo=s.input_tag;
     i.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK|MOUSEEVENTF_MOVE_NOCOALESCE;
     // Aim at the middle of the desired pixel's normalized bin, not its left edge.
     i.mi.dx=static_cast<LONG>(std::min<LONGLONG>(65535,(dx*65536 + 32768)/w));
@@ -165,14 +169,14 @@ static const char *drive(Session& s, DWORD sta) {
             if (move && !cursor_at(point)) { s.has_feedback=false; feedback=false; }
         }
         if (move) {
-            if (!interactive() || !allowed(point,s.integrity) || !move_to(point)) { failure="Cannot move on this input desktop or target"; break; }
+            if (!interactive() || !allowed(point,s.integrity) || !move_to(s,point)) { failure="Cannot move on this input desktop or target"; break; }
             progress=GetTickCount64();
         }
         finishing=commit;
         if (commit && feedback && cursor_at(point)) {
             if (!interactive() || !allowed(point,s.integrity) || s.stopped) { failure="Cannot commit on this input desktop or target"; break; }
             s.released=true;
-            if (!button(MOUSEEVENTF_LEFTUP)) { s.released=false; failure="Cannot release the virtual mouse button"; break; }
+            if (!button(s,MOUSEEVENTF_LEFTUP)) { s.released=false; failure="Cannot release the virtual mouse button"; break; }
             down=false;
         }
     }
@@ -183,7 +187,7 @@ static const char *drive(Session& s, DWORD sta) {
         GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
         if (GetGUIThreadInfo(sta,&gui) && gui.hwndCapture)
             PostMessageW(gui.hwndCapture, WM_MOUSEMOVE, 0, 0);
-        if (interactive() && !button(MOUSEEVENTF_LEFTUP) && !failure) failure="Cannot release the virtual mouse button";
+        if (interactive() && !button(s,MOUSEEVENTF_LEFTUP) && !failure) failure="Cannot release the virtual mouse button";
     }
     PostThreadMessageW(sta,WM_NULL,0,0);
     return failure;
@@ -214,13 +218,13 @@ static const char *gesture(const std::shared_ptr<Session>& s) {
     ShowWindow(window,SW_SHOWNOACTIVATE);
     SetCapture(window);
     const char *error=nullptr;
-    if (s->stopped || !interactive() || WindowFromPoint(s->start)!=window || GetCapture()!=window || !move_to(s->start))
+    if (s->stopped || !interactive() || WindowFromPoint(s->start)!=window || GetCapture()!=window || !move_to(*s,s->start))
         error="Cannot position initial source window";
     if (!error) {
         ULONGLONG before=GetTickCount64();
         while (!cursor_at(s->start) && !s->stopped && GetTickCount64()-before<500) Sleep(1);
         if (s->stopped || !cursor_at(s->start) || WindowFromPoint(s->start)!=window || GetCapture()!=window ||
-            !interactive() || (GetAsyncKeyState(VK_LBUTTON)&0x8000) || !button(MOUSEEVENTF_LEFTDOWN))
+            !interactive() || (GetAsyncKeyState(VK_LBUTTON)&0x8000) || !button(*s,MOUSEEVENTF_LEFTDOWN))
             error="Cannot start drag at the source window";
     }
     if (!error) {
@@ -230,7 +234,7 @@ static const char *gesture(const std::shared_ptr<Session>& s) {
             while (!s->returned && !s->stopped) pump();
             s->returned=true; s->supplied.notify_all(); driver.join();
         } catch (const std::system_error&) {
-            s->stopped=true; if (interactive()) button(MOUSEEVENTF_LEFTUP);
+            s->stopped=true; if (interactive()) button(*s,MOUSEEVENTF_LEFTUP);
             driver_error="Cannot start drag input worker";
         }
         if (driver_error) error=driver_error;
@@ -278,11 +282,12 @@ static void update(int32_t conn,uint64_t offer,POINT p,bool commit) {
 } // namespace rd_drag
 
 extern "C" uint8_t rd_file_drag_begin(int32_t conn, uint64_t offer, const RdDragEntry *entries, uint32_t count,
-    int32_t x, int32_t y, void *ctx, RdDragNotify notify, RdDragFree release) {
+    int32_t x, int32_t y, uintptr_t input_tag, void *ctx, RdDragNotify notify, RdDragFree release) {
     using namespace rd_drag;
     if (!entries || !count || count>4096 || !notify || !release) return 0;
     try {
         auto s=std::make_shared<Session>(); s->ctx=ctx; s->notify=notify; s->release=release; s->start=s->point={x,y};
+        s->input_tag=input_tag;
         // CM processes in the same interactive session share one physical pointer.
         s->reservation=CreateMutexW(nullptr,FALSE,L"Local\\RustDesk.VirtualFileDrag.Default");
         if (!s->reservation || GetLastError()==ERROR_ALREADY_EXISTS) return 0;
