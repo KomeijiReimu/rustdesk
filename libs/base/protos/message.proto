@@ -92,6 +92,33 @@ message LoginRequest {
   bool lan_video_receipts = 22;
   bool session_drop_supported = 23;
   bool suppress_auto_login_supported = 24;
+  bool lan_quality = 25;
+  SessionRouteHello session_route = 27;
+}
+
+// Upgrade an already authenticated desktop only. Neither endpoint is an ID registration.
+message SessionRouteHello {
+  bytes challenge = 1;
+  bytes identity = 2;
+  uint32 transports = 3;
+}
+
+message SessionRoute {
+  enum Stage {
+    UNKNOWN = 0;
+    PORTS = 1;
+    DESCRIPTION = 2;
+    READY = 3;
+    COMMIT = 4;
+    ABORT = 5;
+    COMPARE = 6;
+  }
+  Stage stage = 1;
+  string kcp4 = 2;
+  string kcp6 = 3;
+  string webrtc = 4;
+  string endpoint = 5;
+  uint32 selected = 6;
 }
 
 // Only inside the authenticated session, before its successful LoginResponse.
@@ -103,11 +130,15 @@ message LanRoute {
     READY = 3;
     COMMIT = 4;
     ABORT = 5;
+    PROBE = 6;
+    ECHO = 7;
   }
   Stage stage = 1;
   string endpoint = 2;
   bytes host_challenge = 3;
   bytes grant = 4;
+  bool compare = 5;
+  bytes sample = 6;
 }
 
 message Terminal {
@@ -178,6 +209,7 @@ message LoginResponse {
   bool trusted_device_v2_supported = 4;
   bytes trusted_device_v2_token = 5;
   bool lan_video_receipts = 6;
+  SessionRouteHello session_route = 7;
 }
 
 message TouchScaleUpdate {
@@ -361,6 +393,7 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  bool direct_quality = 3;
 }
 
 enum ClipboardFormat {
@@ -746,6 +779,7 @@ message TestDelay {
   uint32 last_delay = 3;
   uint32 target_bitrate = 4;
   VideoTiming video_timing = 5;
+  bytes direct_probe = 6;
 }
 
 message PublicKey {
@@ -1159,5 +1193,6 @@ message Message {
     FileDrag session_drop = 38;
     // true requests the remote send bar; false reports it was unavailable.
     bool session_drop_show = 39;
+    SessionRoute session_route = 40;
   }
 }

@@ -649,6 +649,7 @@ impl Connection<'_> {
             lan_rendezvous,
             ..
         } = meta;
+        let unmanaged = control_permissions.is_none() && controlled_context.is_none();
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -659,6 +660,8 @@ impl Connection<'_> {
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
+            direct_quality: stream.is_secured() && unmanaged
+                && (meta.require_verified_direct || lan_rendezvous.is_some()),
             ..Default::default()
         };
         let (tx_from_cm_holder, rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -1583,7 +1586,7 @@ impl Connection<'_> {
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, close.manual, conn.authorized)
+            peer_close_timeout(conn.stream, is_kcp || conn.wan_kcp.is_some(), close.manual, conn.authorized)
         } else {
             None
         };
@@ -2673,6 +2676,7 @@ impl Connection<'_> {
         if !defer_enrollment && !self.enroll_trusted_device(&mut res).await {
             return false;
         }
+        let mut session_server = None;
         if res.has_peer_info() && self.is_authed_remote_conn() && !self.from_switch {
             if let Some(server) = self.lan_rendezvous.take() {
                 match Box::pin(crate::lan_route::upgrade(
@@ -2685,12 +2689,18 @@ impl Connection<'_> {
                 ))
                 .await
                 {
-                    Ok(crate::lan_route::Upgrade::Closed) => {
+                    Err(error) if error.is::<crate::lan_route::PeerClosed>() => {
                         self.on_close("Peer close", true).await;
                         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
                         return false;
                     }
                     Ok(route) => {
+                        if matches!(route, crate::lan_route::Upgrade::Existing)
+                            && self.lr.session_route.is_some() && self.lan_deferred.is_none()
+                            && self.wan_kcp.is_none() && self.inherited_privacy.is_none()
+                        {
+                            session_server = Some(server.server);
+                        }
                         if self.stream.is_webrtc() {
                             self.wan_kcp.take();
                         }
@@ -2747,9 +2757,38 @@ impl Connection<'_> {
                 info.inherited_privacy_impl = inherited.implementation.clone();
             }
         }
+        let mut attempt = None;
+        if let (Some(server), Some(hello)) = (session_server, self.lr.session_route.as_ref()) {
+            let key = crate::get_key(true).await;
+            attempt = crate::session_route::Attempt::new(self.stream, &server, &key, &hello.identity, true);
+            res.session_route = attempt.as_ref().map(|a| a.hello()).into();
+        }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
-        if self.inherited_privacy.is_some() {
+        if let (Some(attempt), Some(hello)) = (attempt, self.lr.session_route.as_ref()) {
+            if self.stream.send(&msg_out).await.is_err() {
+                return false;
+            }
+            match Box::pin(attempt.negotiate(self.stream, hello, SEND_TIMEOUT_VIDEO, &mut self.lan_deferred, &mut self.last_test_delay)).await {
+                Ok(Some(path)) => {
+                    *self.wan_kcp = path.guard.map(Arc::new);
+                    self.last_test_delay = None;
+                }
+                Ok(None) => {}
+                Err(error) if error.is::<crate::lan_route::PeerClosed>() => {
+                    self.on_close("Peer close", true).await;
+                    raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+                    return false;
+                }
+                Err(error) => {
+                    self.on_close(&error.to_string(), true).await;
+                    return false;
+                }
+            }
+            if self.admit_remote(|_| ()).is_none() {
+                return false;
+            }
+        } else if self.inherited_privacy.is_some() {
             if !control {
                 self.send_before_close(msg_out).await;
                 return false;
@@ -3851,6 +3890,17 @@ impl Connection<'_> {
                 }
             }
         } else if let Some(message::Union::TestDelay(t)) = msg.union {
+            if !t.direct_probe.is_empty() {
+                if !self.hash.direct_quality || self.authorized || !t.from_client
+                    || !crate::lan_route::quality::SIZES.contains(&t.direct_probe.len())
+                {
+                    return true;
+                }
+                // A late probe reply must precede the next login/route exchange.
+                let mut reply = Message::new();
+                reply.set_test_delay(t);
+                return self.stream.send(&reply).await.is_ok();
+            }
             if t.from_client {
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);

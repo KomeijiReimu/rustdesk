@@ -118,6 +118,8 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     lan_attempt: Option<crate::lan_route::Controller>,
+    session_attempt: Option<crate::session_route::Attempt>,
+    acquired_kcp: Option<crate::kcp_stream::KcpStream>,
     lan_video_receipts: bool,
     lan_video_pending: u8,
     defer_privacy_restore: bool,
@@ -191,6 +193,8 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             lan_attempt: None,
+            session_attempt: None,
+            acquired_kcp: None,
             lan_video_receipts: false,
             lan_video_pending: 0,
             defer_privacy_restore: false,
@@ -246,12 +250,17 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
+        let new_route = round == 1;
+        #[cfg(feature = "flutter")]
+        let new_route = new_route || self.handler.recovery.as_ref().is_some_and(|r| r.allow_lan());
+        let mut prelude = super::direct_race::Prelude::new();
+        match Client::start_round(
             &self.handler.get_id(),
             key,
             token,
             conn_type,
             self.handler.clone(),
+            new_route.then_some(&mut prelude),
         )
         .await
         {
@@ -288,7 +297,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     stream_type
                 };
                 self.handler
-                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                    .set_connection_type(is_secured, direct, crate::lan_route::label(&peer, direct, stream_type));
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -304,20 +313,23 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.diagnostics
                     .set_route(crate::lan_route::route(&peer, direct));
                 if conn_type == ConnType::DEFAULT_CONN {
-                    let allow_lan = round == 1;
-                    #[cfg(feature = "flutter")]
-                    let allow_lan = allow_lan
-                        || self.handler.recovery.as_ref().is_some_and(|r| r.allow_lan());
-                    // A public path can still benefit from LAN. Do not replace a
-                    // working private TCP connection with an unmeasured UDP path.
-                    let allow_lan = allow_lan
-                        && crate::lan_route::route(&peer, direct) != "Private/TCP"
+                    let allow_lan = new_route
                         && if client::wan_route::protected(&rendezvous_server) {
                             client::wan_route::allowed(&rendezvous_server)
                         } else {
-                            !direct && LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) != "N"
+                            (!direct || crate::lan_route::route(&peer, direct) == "Private/TCP")
+                                && LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) != "N"
                         };
                     let mut lc = self.handler.lc.write().unwrap();
+                    if new_route && !lc.force_relay && !lc.policy_relay && lc.other_server.is_none()
+                        && lc.switch_uuid.is_none() && kcp.is_none()
+                        && crate::lan_route::route(&peer, direct) != "Private/TCP"
+                    {
+                        self.session_attempt = crate::session_route::Attempt::new(
+                            &peer, &rendezvous_server, key, pk.as_deref().unwrap_or_default(), false,
+                        );
+                    }
+                    lc.session_route = self.session_attempt.as_ref().map(|v| v.hello());
                     self.lan_attempt = crate::lan_route::Controller::new(
                         &peer,
                         key,
@@ -325,6 +337,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         // on the original transports without changing relay settings.
                         allow_lan && pk.is_some() && !lc.force_relay && lc.other_server.is_none(),
                         &rendezvous_server,
+                        direct,
                     );
                     lc.lan_challenge = self
                         .lan_attempt
@@ -378,6 +391,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     recovery.io_progress();
                 }
                 loop {
+                    if let Some(bytes) = prelude.pop_front() {
+                        if !received {
+                            received = true;
+                            self.handler.update_received(true);
+                        }
+                        if !self.handle_msg_from_peer(&bytes, &mut peer).await {
+                            break;
+                        }
+                        continue;
+                    }
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -396,6 +419,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
                                         let keep = self.handle_msg_from_peer(bytes, &mut peer).await;
+                                        if let Some(guard) = self.acquired_kcp.take() {
+                                            kcp = Some(guard);
+                                        }
                                         if kcp.is_some() && peer.is_webrtc() {
                                             kcp.take();
                                         }
@@ -518,7 +544,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
-                            let active_direct = direct || (stream_type == "Relay" && peer.is_webrtc());
+                            let active_direct = direct || self.handler.lc.read().unwrap().direct == Some(true);
                             self.fps_control(active_direct, fps.clone(), &mut peer).await;
                             if !self.video_threads.is_empty() {
                                 let rtt = crate::lan_route::transport_rtt_ms(&peer);
@@ -613,6 +639,24 @@ impl<T: InvokeUiSession> Remote<T> {
             || text.starts_with("TLS error:")
             || (text.starts_with("WebSocket protocol error:")
                 && text != "WebSocket protocol error: Connection reset without closing handshake")
+    }
+
+    fn route_failure(error: &hbb_common::anyhow::Error, peer: &Stream) -> Option<&'static str> {
+        use std::io::ErrorKind;
+        if error.is::<time::error::Elapsed>() {
+            return Some("timeout");
+        }
+        let io = error.downcast_ref::<std::io::Error>()?;
+        if Self::is_peer_protocol_error(io) {
+            return None;
+        }
+        match io.kind() {
+            ErrorKind::TimedOut => Some("timeout"),
+            ErrorKind::Other if peer.is_webrtc() => Some("network"),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected | ErrorKind::UnexpectedEof => Some("network"),
+            _ => None,
+        }
     }
 
     fn recover_transport(&mut self, _reason: Option<&'static str>) -> bool {
@@ -2062,10 +2106,36 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
-        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
-            if let Some(message::Union::LoginResponse(login)) = msg_in.union.as_ref() {
+        if let Ok(mut msg_in) = Message::parse_from_bytes(&data) {
+            if let Some(message::Union::LoginResponse(login)) = msg_in.union.as_mut() {
+                // The host already issued the credential, even if the optional route later fails.
+                *login = self.trusted_device.respond(std::mem::take(login), &self.handler).await;
                 if !self.is_connected {
                     self.lan_video_receipts &= login.lan_video_receipts && login.has_peer_info();
+                    if login.has_peer_info() {
+                        if let (Some(attempt), Some(hello)) = (self.session_attempt.take(), login.session_route.as_ref()) {
+                            let mut deferred = None;
+                            let mut delay = None;
+                            match Box::pin(attempt.negotiate(peer, hello, config::CONNECT_TIMEOUT, &mut deferred, &mut delay)).await {
+                                Ok(Some(path)) => {
+                                    self.acquired_kcp = path.guard;
+                                    self.handler.update_direct(Some(true));
+                                    self.handler.set_connection_type(true, true, path.name);
+                                    self.diagnostics.set_route(path.name);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    self.sent_close_reason = true;
+                                    if let Some(close) = e.downcast_ref::<crate::lan_route::PeerClosed>() {
+                                        self.handler.msgbox("error", "Connection Error", &close.0, "");
+                                    } else if !self.recover_transport(Self::route_failure(&e, peer)) {
+                                        self.handler.on_establish_connection_error(e.to_string());
+                                    }
+                                    return false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             match msg_in.union {
@@ -2073,6 +2143,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     if let Some(attempt) = self.lan_attempt.take() {
                         match attempt.answer(peer, offer).await {
                             Ok(true) => {
+                                self.session_attempt = None;
                                 self.lan_video_receipts = true;
                                 self.handler.update_direct(Some(true));
                                 self.handler.set_connection_type(true, true, "LAN/WebRTC");
@@ -2082,11 +2153,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             Err(e) => {
                                 // A failed LAN write may already have advanced the KCP stream's nonce.
                                 self.sent_close_reason = true;
-                                if e.is::<hbb_common::protobuf::Error>()
-                                    || e.downcast_ref::<std::io::Error>()
-                                        .is_some_and(Self::is_peer_protocol_error)
-                                    || !self.recover_transport(Some("network"))
-                                {
+                                if let Some(close) = e.downcast_ref::<crate::lan_route::PeerClosed>() {
+                                    self.handler.msgbox("error", "Connection Error", &close.0, "");
+                                } else if !self.recover_transport(Self::route_failure(&e, peer)) {
                                     self.handler.on_establish_connection_error(e.to_string());
                                 }
                                 return false;
@@ -2174,12 +2243,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         return false;
                     }
                 }
-                Some(message::Union::LoginResponse(lr)) => match self
-                    .trusted_device
-                    .respond(lr, &self.handler)
-                    .await
-                    .union
-                {
+                Some(message::Union::LoginResponse(lr)) => match lr.union {
                     Some(login_response::Union::Error(err)) => {
                         if !self.handler.handle_login_error(&err) {
                             return false;

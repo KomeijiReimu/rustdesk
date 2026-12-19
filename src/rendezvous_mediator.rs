@@ -922,6 +922,7 @@ impl RendezvousMediator {
         });
         let bytes = msg_out.write_to_bytes()?;
         socket.send_raw(bytes).await?;
+        let meta = self.with_lan_route(meta, true);
         crate::accept_connection(server.clone(), socket, peer_addr, true, meta, slot).await;
         Ok(())
     }
@@ -1269,7 +1270,7 @@ impl RendezvousMediator {
             );
             return Ok(());
         };
-        let meta = self.with_lan_route(meta, !relay && crate::client::wan_route::allowed(&self.host));
+        let meta = self.with_lan_route(meta, !relay);
         punch_tcp_until_connected(server, peer_addr, local_addr, meta, slot).await;
         Ok(())
     }

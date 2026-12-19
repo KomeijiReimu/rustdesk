@@ -3,8 +3,9 @@
 //! after READY it must receive a decision or reconnect, never guess the route.
 mod network;
 mod policy;
+pub(crate) mod quality;
 
-pub(crate) use network::{route, transport_rtt_ms};
+pub(crate) use network::{label, route, transport_rtt_ms};
 
 use crate::client::wan_route;
 use base::{
@@ -30,6 +31,7 @@ use hbb_common::{
 
 const PROBE: Duration = Duration::from_millis(1800);
 const DECISION: Duration = Duration::from_secs(5);
+const SAMPLE_FRAME: usize = 16 * 1024 + 64; // Protobuf envelope and TCP authentication tag.
 
 fn eligible(peer: &Stream) -> bool {
     (matches!(peer, Stream::Tcp(_)) || matches!(peer, Stream::WebRTC(s) if s.is_dedicated()))
@@ -49,41 +51,69 @@ fn stage(stage: Stage) -> LanRoute {
 async fn send(peer: &mut Stream, route: LanRoute) -> ResultType<()> {
     let mut msg = Message::new();
     msg.set_lan_route(route);
-    timeout(PROBE, peer.send(&msg)).await??;
+    timeout(PROBE, send_control(peer, &msg)).await??;
     Ok(())
 }
 
-async fn receive(peer: &mut Stream) -> ResultType<Message> {
+pub(crate) async fn send_control(peer: &mut Stream, msg: &Message) -> ResultType<()> {
+    if !peer.is_webrtc() {
+        return peer.send(msg).await;
+    }
+    // Serialize separately: only a failed data-channel write is a transport loss.
+    let bytes = msg.write_to_bytes()?;
+    peer.send_raw(bytes).await.map_err(|err| {
+        if err.is::<std::io::Error>() {
+            err
+        } else {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, err).into()
+        }
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct PeerClosed(pub String);
+
+impl std::fmt::Display for PeerClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Peer close")
+    }
+}
+
+impl std::error::Error for PeerClosed {}
+
+pub(crate) async fn receive(peer: &mut Stream) -> ResultType<Message> {
     let bytes = peer
         .next()
         .await
-        .ok_or_else(|| anyhow!("Connection closed during LAN negotiation"))??;
-    Ok(Message::parse_from_bytes(&bytes)?)
-}
-
-// A losing or cancelled offer must close its pc on the runtime that owns it.
-struct Candidate {
-    channel: WebRTCStream,
-    committed: bool,
-}
-
-impl Drop for Candidate {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.channel.close_detached();
-        }
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Connection closed during route negotiation"))??;
+    let msg = Message::parse_from_bytes(&bytes)?;
+    if msg.misc().has_close_reason() {
+        return Err(PeerClosed(msg.misc().close_reason().to_owned()).into());
     }
+    Ok(msg)
+}
+
+// Stream owns the peer connection. Wrapping a clone for measurement would
+// close the winning channel when the temporary Stream goes out of scope.
+struct Candidate {
+    channel: Stream,
 }
 
 impl Candidate {
     async fn open(remote: &str) -> ResultType<(Self, String)> {
         let ips = spawn_blocking(network::interfaces).await?;
-        let candidate = Self {
-            channel: WebRTCStream::new_lan(remote, ips, PROBE.as_millis() as u64).await?,
-            committed: false,
+        let mut candidate = Self {
+            channel: Stream::WebRTC(WebRTCStream::new_lan(remote, ips, PROBE.as_millis() as u64).await?),
         };
-        let endpoint = candidate.channel.lan_endpoint().await?;
+        let endpoint = candidate.webrtc()?.lan_endpoint().await?;
         Ok((candidate, endpoint))
+    }
+
+    fn webrtc(&mut self) -> ResultType<&mut WebRTCStream> {
+        match &mut self.channel {
+            Stream::WebRTC(conn) => Ok(conn),
+            _ => Err(anyhow!("Invalid LAN candidate")),
+        }
     }
 
     async fn prove(
@@ -92,7 +122,7 @@ impl Candidate {
         controller_nonce: &[u8],
         host_nonce: &[u8],
     ) -> ResultType<()> {
-        let conn = &mut self.channel;
+        let conn = self.webrtc()?;
         conn.set_max_packet_length(32);
         conn.wait_connected(0).await?;
         conn.lan_pair().await?;
@@ -126,8 +156,7 @@ impl Candidate {
 
     fn commit(mut self, peer: &mut Stream, send_timeout: u64) {
         self.channel.set_send_timeout(send_timeout);
-        *peer = Stream::WebRTC(self.channel.clone());
-        self.committed = true;
+        *peer = self.channel;
         log::info!("Authenticated LAN/WebRTC committed; previous transport released");
     }
 }
@@ -157,10 +186,17 @@ pub(crate) struct Controller {
     root: sign::PublicKey,
     nonce: Bytes,
     scope: Scope,
+    compare_required: bool,
 }
 
 impl Controller {
-    pub fn new(peer: &Stream, key: &str, allowed: bool, server: &str) -> Option<Self> {
+    pub fn new(
+        peer: &Stream,
+        key: &str,
+        allowed: bool,
+        server: &str,
+        compare_required: bool,
+    ) -> Option<Self> {
         if !allowed || !eligible(peer) || key == config::RS_PUB_KEY {
             return None;
         }
@@ -168,6 +204,7 @@ impl Controller {
             root: crate::get_rs_pk(key)?,
             nonce: rand::random::<[u8; 32]>().to_vec().into(),
             scope: Scope::new(server),
+            compare_required,
         })
     }
 
@@ -180,6 +217,7 @@ impl Controller {
         if !eligible(peer)
             || !self.scope.allowed()
             || offer.stage.enum_value() != Ok(Stage::OFFER)
+            || (self.compare_required && !offer.compare)
             || offer.endpoint.is_empty()
             || policy::verify(&self.root, &self.nonce, &offer.host_challenge, &offer.grant).is_err()
         {
@@ -218,22 +256,121 @@ impl Controller {
             return Ok(false);
         }
         send(peer, stage(Stage::READY)).await?;
-        let decision = timeout(DECISION, receive(peer)).await??;
-        match decision.union {
-            Some(message::Union::LanRoute(msg)) if msg.stage.enum_value() == Ok(Stage::COMMIT) => {
-                let needs_ack = network::tcp_socket(peer).is_none();
-                lan.commit(peer, config::CONNECT_TIMEOUT);
-                if needs_ack {
-                    send(peer, stage(Stage::COMMIT)).await?;
-                }
-                Ok(true)
-            }
-            Some(message::Union::LanRoute(msg)) if msg.stage.enum_value() == Ok(Stage::ABORT) => {
-                Ok(false)
-            }
-            _ => Err(anyhow!("Missing LAN route decision; reconnecting")),
+        let commit = if offer.compare {
+            peer.set_max_packet_length(SAMPLE_FRAME);
+            lan.channel.set_max_packet_length(SAMPLE_FRAME);
+            let commit = timeout(DECISION, echo_and_decide(peer, &mut lan.channel)).await??;
+            peer.set_max_packet_length(usize::MAX);
+            lan.channel.set_max_packet_length(usize::MAX);
+            commit
+        } else {
+            decision(timeout(DECISION, receive(peer)).await??, true)?
+        };
+        if !commit {
+            return Ok(false);
         }
+        ensure!(
+            self.scope.allowed() && policy::permitted(),
+            "LAN policy changed"
+        );
+        let needs_ack = network::tcp_socket(peer).is_none();
+        lan.commit(peer, config::CONNECT_TIMEOUT);
+        if needs_ack {
+            send(peer, stage(Stage::COMMIT)).await?;
+        }
+        Ok(true)
     }
+}
+
+fn decision(msg: Message, can_commit: bool) -> ResultType<bool> {
+    match msg.union {
+        Some(message::Union::LanRoute(m)) if m == stage(Stage::ABORT) => Ok(false),
+        Some(message::Union::LanRoute(m)) if can_commit && m == stage(Stage::COMMIT) => Ok(true),
+        _ => Err(anyhow!("Missing LAN route decision; reconnecting")),
+    }
+}
+
+fn sample(kind: Stage, sample: Bytes) -> LanRoute {
+    LanRoute {
+        sample,
+        ..stage(kind)
+    }
+}
+
+pub(crate) async fn echo_samples(stream: &mut Stream) -> ResultType<bool> {
+    for size in quality::SIZES {
+        let Some(message::Union::LanRoute(probe)) = receive(stream).await?.union else {
+            return Err(anyhow!("Missing LAN probe"));
+        };
+        if probe == stage(Stage::ABORT) {
+            return Ok(false);
+        }
+        ensure!(
+            probe.sample.len() == size && probe == sample(Stage::PROBE, probe.sample.clone()),
+            "Invalid LAN probe"
+        );
+        send(stream, sample(Stage::ECHO, probe.sample)).await?;
+    }
+    Ok(true)
+}
+
+async fn echo_and_decide(peer: &mut Stream, candidate: &mut Stream) -> ResultType<bool> {
+    // The host can abandon the candidate at any point. Only the original
+    // connection carries decisions, even when the candidate's last write fails.
+    let complete = hbb_common::tokio::select! {
+        biased;
+        result = echo_samples(candidate) => matches!(result, Ok(true)),
+        msg = receive(peer) => return decision(msg?, false),
+    };
+    if complete && !echo_samples(peer).await? {
+        return Ok(false);
+    }
+    decision(receive(peer).await?, complete)
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) async fn measure(stream: &mut Stream, deadline: Instant) -> ResultType<Option<quality::Samples>> {
+    use rand::RngCore;
+
+    let mut times = [Duration::ZERO; quality::SIZES.len()];
+    for (time, size) in times.iter_mut().zip(quality::SIZES) {
+        let mut payload = vec![0; size];
+        rand::thread_rng().fill_bytes(&mut payload);
+        let payload = Bytes::from(payload);
+        let start = Instant::now();
+        if start >= deadline {
+            return Ok(None);
+        }
+        send(stream, sample(Stage::PROBE, payload.clone())).await?;
+        // Only one echo can be outstanding. Framed TCP and WebRTC retain
+        // partial reads, and the remote-session loop ignores a late LanRoute.
+        let Ok(reply) = timeout_at(deadline, receive(stream)).await else {
+            return Ok(None);
+        };
+        *time = start.elapsed();
+        ensure!(
+            matches!(reply?.union, Some(message::Union::LanRoute(m)) if m == sample(Stage::ECHO, payload)),
+            "Invalid LAN echo"
+        );
+    }
+    Ok((Instant::now() <= deadline).then_some(times))
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn compare(peer: &mut Stream, lan: &mut Candidate) -> ResultType<bool> {
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let candidate = &mut lan.channel;
+    candidate.set_max_packet_length(SAMPLE_FRAME);
+    // A cancelled write here discards the candidate. On the existing stream
+    // only reads may expire recoverably; every write error propagates.
+    let Ok(Ok(Some(new))) = timeout_at(deadline, measure(candidate, deadline)).await else {
+        return Ok(false);
+    };
+    candidate.set_max_packet_length(usize::MAX);
+    peer.set_max_packet_length(SAMPLE_FRAME);
+    let current = measure(peer, deadline).await?;
+    peer.set_max_packet_length(usize::MAX);
+    Ok(current.is_some_and(|current| quality::prefer_candidate(current, new)))
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -269,7 +406,6 @@ async fn read_stage(
 pub(crate) enum Upgrade {
     Existing,
     Committed,
-    Closed,
 }
 
 // A declined probe can keep an existing WebRTC connection. Only COMMIT
@@ -319,13 +455,14 @@ pub(crate) async fn upgrade(
             endpoint,
             host_challenge: nonce.to_vec().into(),
             grant: grant.into(),
+            compare: login.lan_quality,
             ..stage(Stage::OFFER)
         },
     )
     .await?;
     if let Some(answer) = read_stage(peer, Stage::ANSWER, deadline, last_delay, deferred).await? {
         let check = async {
-            lan.channel.set_lan_answer(&answer.endpoint).await?;
+            lan.webrtc()?.set_lan_answer(&answer.endpoint).await?;
             lan.prove(true, client, &nonce).await
         };
         if matches!(timeout_at(deadline, check).await, Ok(Ok(())))
@@ -334,6 +471,8 @@ pub(crate) async fn upgrade(
                 .is_some()
             && policy::permitted()
             && scope.allowed()
+            && (!login.lan_quality
+                || (compare(peer, &mut lan).await? && policy::permitted() && scope.allowed()))
         {
             send(peer, stage(Stage::COMMIT)).await?;
             if network::tcp_socket(peer).is_none() {
@@ -351,13 +490,87 @@ pub(crate) async fn upgrade(
             return Ok(Upgrade::Committed);
         }
     }
-    if deferred
-        .as_ref()
-        .is_some_and(|m| m.misc().has_close_reason())
-    {
-        return Ok(Upgrade::Closed);
-    }
     log::trace!("LAN probe declined or unreachable; keeping current route");
     send(peer, stage(Stage::ABORT)).await?;
     Ok(Upgrade::Existing)
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+pub(crate) mod tests {
+    use super::*;
+    use hbb_common::tokio::{
+        self,
+        net::{TcpListener, TcpStream},
+    };
+
+    pub(crate) async fn pair() -> ResultType<(Stream, Stream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut client = Stream::from(TcpStream::connect(addr).await?, addr);
+        let (socket, remote) = listener.accept().await?;
+        let mut host = Stream::from(socket, remote);
+        let key = secretbox::gen_key();
+        host.set_key(key.clone());
+        client.set_key(key);
+        Ok((host, client))
+    }
+
+    #[tokio::test]
+    async fn only_abort_is_valid_before_both_series_finish() -> ResultType<()> {
+        let (mut host, mut client) = pair().await?;
+        let (_idle, mut candidate) = pair().await?;
+        send(&mut host, stage(Stage::ABORT)).await?;
+        assert!(!timeout(PROBE, echo_and_decide(&mut client, &mut candidate)).await??);
+        send(&mut host, stage(Stage::COMMIT)).await?;
+        assert!(timeout(PROBE, echo_and_decide(&mut client, &mut candidate))
+            .await?
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn both_complete_series_allow_commit_without_leftover_frames() -> ResultType<()> {
+        let (mut host, mut client) = pair().await?;
+        let (mut new_host, mut new_client) = pair().await?;
+        let exchange = async {
+            let deadline = Instant::now() + PROBE;
+            assert!(measure(&mut new_host, deadline).await?.is_some());
+            assert!(measure(&mut host, deadline).await?.is_some());
+            send(&mut host, stage(Stage::COMMIT)).await
+        };
+        let (_, commit) = timeout(DECISION, async {
+            tokio::try_join!(exchange, echo_and_decide(&mut client, &mut new_client))
+        })
+        .await??;
+        assert!(commit);
+        new_host.send(&Message::new()).await?;
+        assert_eq!(timeout(PROBE, receive(&mut new_client)).await??, Message::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_measurement_leaves_one_framed_echo_and_consumes_abort() -> ResultType<()> {
+        let (mut host, mut client) = pair().await?;
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert!(measure(&mut host, deadline).await?.is_none());
+        send(&mut host, stage(Stage::ABORT)).await?;
+        assert!(!timeout(PROBE, echo_samples(&mut client)).await??);
+        client.send(&Message::new()).await?;
+        let echo = timeout(PROBE, receive(&mut host)).await??;
+        assert_eq!(echo.lan_route().stage.enum_value(), Ok(Stage::ECHO));
+        assert_eq!(timeout(PROBE, receive(&mut host)).await??, Message::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_echo_over_the_original_route_is_terminal() -> ResultType<()> {
+        let (mut host, mut client) = pair().await?;
+        send(
+            &mut client,
+            sample(Stage::ECHO, Bytes::from_static(b"wrong")),
+        )
+        .await?;
+        assert!(measure(&mut host, Instant::now() + PROBE).await.is_err());
+        Ok(())
+    }
 }

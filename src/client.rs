@@ -94,6 +94,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+mod direct_race;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -397,10 +398,21 @@ impl Client {
         ),
         (i32, String),
     )> {
+        Self::start_round(peer, key, token, conn_type, interface, None).await
+    }
+
+    async fn start_round(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        prelude: Option<&mut direct_race::Prelude>,
+    ) -> ResultType<((Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str), (i32, String))> {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        match Self::_start(peer, key, token, conn_type, interface.clone(), prelude).await {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -432,6 +444,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         interface: impl Interface,
+        prelude: Option<&mut direct_race::Prelude>,
     ) -> ResultType<(
         (
             Stream,
@@ -588,15 +601,14 @@ impl Client {
         {
             // Race a single, independently authenticated signaling leg. A failed
             // pairing cannot downgrade this deployment to legacy WebRTC signaling.
-            return race_transports_prefer_webrtc(
-                wan_route::connect(peer, key, &rendezvous_server)
-                    .map(|result| result.context(wan_route::SignalFailed))
-                    .boxed(),
-                vec![fut.boxed()],
-                Self::relay_fallback_delay_ms().min(CONNECT_TIMEOUT),
-                |result| result.0 .1,
-            )
-            .await;
+            let pilot = wan_route::connect(peer, key, &rendezvous_server)
+                .map(|result| result.context(wan_route::SignalFailed))
+                .boxed();
+            let window = Self::relay_fallback_delay_ms().min(CONNECT_TIMEOUT);
+            if let Some(prelude) = prelude.filter(|_| tcp_punch_allowed(&rendezvous_server)) {
+                return direct_race::select(pilot, fut.boxed(), window, &rendezvous_server, key, prelude).await;
+            }
+            return race_transports_prefer_webrtc(pilot, vec![fut.boxed()], window, |result| result.0 .1).await;
         }
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -2930,6 +2942,7 @@ pub struct LoginConfigHandler {
     pub(crate) temporary_relay: bool,
     pub direct: Option<bool>,
     lan_challenge: Bytes,
+    session_route: Option<SessionRouteHello>,
     pub received: bool,
     switch_uuid: Option<String>,
     #[cfg(feature = "flutter")]
@@ -3935,6 +3948,8 @@ impl LoginConfigHandler {
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
             lan_challenge: self.lan_challenge.clone(),
+            lan_quality: !self.lan_challenge.is_empty(),
+            session_route: self.session_route.clone().into(),
             session_control_supported: cfg!(feature = "flutter") && self.conn_type == ConnType::DEFAULT_CONN,
             lan_video_receipts: !self.lan_challenge.is_empty(),
             session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))

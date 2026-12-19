@@ -23,6 +23,28 @@ pub(crate) fn route(stream: &Stream, direct: bool) -> &'static str {
     "P2P"
 }
 
+pub(crate) fn label(stream: &Stream, direct: bool, transport: &'static str) -> &'static str {
+    if !direct {
+        return match stream {
+            Stream::WebSocket(_) => "Relay/WebSocket",
+            Stream::WebRTC(_) => "Relay/WebRTC",
+            Stream::Tcp(_) => "Relay/TCP",
+        };
+    }
+    if matches!(stream, Stream::WebRTC(rtc) if rtc.is_dedicated()) {
+        return "WAN/WebRTC";
+    }
+    if let Some(socket) = tcp_socket(stream) {
+        if route(stream, true) == "Private/TCP" {
+            return "LAN/TCP";
+        }
+        if socket.peer_addr().is_ok_and(|a| hbb_common::secure_signal::public_ip(a.ip())) {
+            return "WAN/TCP";
+        }
+    }
+    transport
+}
+
 // The kernel's smoothed TCP RTT to the next hop (hbbr on a relay), not TestDelay.
 pub(crate) fn transport_rtt_ms(stream: &Stream) -> Option<u32> {
     let socket = tcp_socket(stream)?;
