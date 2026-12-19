@@ -14,13 +14,28 @@ receive candidates or change hbbs/hbbr. Keep the existing connection as the fall
   including the public key and `mask: None`. It never searches subsequent
   peer traffic for replacement evidence. Missing, rotated or inconsistent evidence
   disables issuance. Do not restart hbbs just to recover it.
-* For the Fork, first verify the binary against the intended build digest. The
-  log check is not a binary signature. The companion accepts either the default
-  startup or `SECURE_SIGNAL=Y`, `SIGNAL_BUILDS=1.5.5-8` and `SIGNAL_DEVICES`
-  containing exactly two comma-separated `ID:base64-public-key` pairs. Verify
-  each device's signing public key independently; never copy its private key.
-  A mismatched pin also blocks ordinary ID requests for that device. Do not
-  apply these environment variables to stock hbbs.
+* For the Fork, verify the binary against the intended build digest. The log
+  check is not a binary signature. Choose one of these hbbs service profiles:
+  * **Automatic pairing (1.5.5-12):** use the matching `hbbs` (`19b48def05ef`)
+    with `Environment=SECURE_SIGNAL=AUTO` as the only RustDesk override in the
+    systemd service. Leave `SECURE_TCP` at its enabled default. Remove the pilot
+    device and build lists. Install the matching `policy.py` before switching
+    hbbs; it recognizes the new startup sequence as well as the older ones.
+    Keep the separately built `hbbr` (`d0edb19736df`) running.
+  * **Pinned pilot:** `SECURE_SIGNAL=Y`, `SIGNAL_BUILDS=1.5.5-8` and
+    `SIGNAL_DEVICES` containing exactly two comma-separated `ID:base64-public-key`
+    pairs. Verify each device's signing public key independently. A mismatched
+    pin also blocks ordinary ID requests for that device.
+  * **Default:** leave all three variables unset. This also works with stock
+    OSS 1.1.16 for LAN grants.
+* AUTO pairs the endpoints of an authorized encrypted desktop session. Each
+  device proves possession of its session-bound key. The grant expires and
+  does not enroll a permanent device identity or restrict who may register
+  with hbbs. Keep the pinned profile if you require a device allowlist.
+  To verify AUTO, connect two updated clients on different public networks by
+  ID, with a common method enabled and the server key pinned on both. Check the
+  selected transport in the quality monitor. A successful LAN challenge tests
+  the companion only.
 * Keep legacy UDP/IPv6 punching disabled. Legacy WebRTC forwarding is disabled
   even with `--webrtc=Y`. The new paths require both devices to approve the
   server and enable a common method. Public STUN requires separate approval
@@ -54,7 +69,7 @@ Inspect `journalctl -u rd-lan-policy.service -g 'LAN policy ban'` for the IP,
 reason and duration. Counters are local to the listener and reset on restart.
 At most 8192 source records are kept; if full, new sources are declined until
 space is reclaimed. No firewall rules or hbbs/hbbr sessions are changed. An
-unavailable grant leaves the client on its original relay.
+unavailable grant leaves the client on its original connection.
 
 `RuntimeMaxSec=11h` and `Restart=always` renew via a companion restart, with a
 10-second retry gap; there is no separate timer. A stopped/replaced hbbs closes
@@ -63,11 +78,11 @@ three starts in five minutes, systemd refuses further starts and stops retrying.
 After correcting the cause, run `systemctl reset-failed rd-lan-policy.service`
 and `systemctl start rd-lan-policy.service`.
 
-**Rendezvous rollback:** Before a pilot, keep an independent administrative
+**Rendezvous rollback:** Before changing the service, keep an independent administrative
 session, the original hbbs binary, service definition, identity and a consistent
 database backup. Verify a timed rollback in isolation first. Leave hbbr running.
-If the pilot fails, remove the three pilot variables, restore stock hbbs and
-its original unit, and verify registration, an encrypted ID session and a new
+If verification fails, restore the previous hbbs, its unit and environment,
+then verify registration, an encrypted ID session and a new
 signed LAN grant. Do not overwrite a live database or regenerate keys.
 
 **Remove only the companion:** `systemctl disable --now rd-lan-policy.service`. Remove only its
