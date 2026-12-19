@@ -1255,7 +1255,7 @@ impl Connection<'_> {
                                 }
                             }
                             Err(err) =>  {
-                                conn.on_close(&err.to_string(), false).await;
+                                conn.on_close(&err.to_string(), true).await;
                                 break;
                             }
                         }
