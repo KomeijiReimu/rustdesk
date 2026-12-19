@@ -42,6 +42,12 @@ impl Input {
         let xtest = conn.intern_atom(true, b"XTEST Device")?.reply()?.atom;
         ensure!(xtest != NONE, "Missing XTEST device marker");
         let devices = conn.xinput_xi_query_device(Device::ALL)?.reply()?.infos;
+        // Xephyr 21.1.16 can terminate while reattaching a grabbed slave,
+        // including when a partially initialized connection closes.
+        ensure!(
+            !devices.iter().any(|d| d.name.starts_with(b"Xephyr ")),
+            "Privacy mode is unavailable on Xephyr"
+        );
         let master = |kind| -> ResultType<DeviceId> {
             let mut ids = devices.iter().filter(|d| d.type_ == kind);
             let Some(d) = ids.next() else {
