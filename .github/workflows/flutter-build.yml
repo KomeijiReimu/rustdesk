@@ -990,8 +990,9 @@ jobs:
           desktop = {'XFixesCreateRegion', 'XFixesDestroyRegion', 'XFixesSetWindowShapeRegion',
                      'MacSetPrivacyMode', 'handle_applicationShouldOpenUntitledFile',
                      'rustdesk_core_main_args', 'rustdesk_is_disable_installation', 'get_rustdesk_app_name'}
+          android = {'session_acquire_rgba', 'session_release_rgba'}
           flags = ' -framework SystemConfiguration -Wl,-dead_strip'
-          flags += ''.join(' -Wl,-u,_' + name for name in sorted(lookups - desktop))
+          flags += ''.join(' -Wl,-u,_' + name for name in sorted(lookups - desktop - android))
           config = Path('ios/Pods/Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig')
           original = config.read_text()
           [line] = re.findall(r'^OTHER_LDFLAGS = \$\(inherited\).*$', original, re.M)
