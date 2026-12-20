@@ -873,7 +873,9 @@ class ServerModel with ChangeNotifier {
               ? "View camera"
               : client.isTerminal
                   ? "Terminal"
-                  : "Share screen",
+                  : client.type_() == ClientType.portForward
+                      ? "TCP tunneling"
+                      : "Share screen",
       'Do you accept?',
       'android_new_connection_tip',
       () => sendLoginResponse(client, false),
@@ -913,7 +915,7 @@ class ServerModel with ChangeNotifier {
       return CustomAlertDialog(
         title:
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(translate(title)),
+          Flexible(child: Text(translate(title))),
           IconButton(onPressed: close, icon: const Icon(Icons.close))
         ]),
         content: Column(
