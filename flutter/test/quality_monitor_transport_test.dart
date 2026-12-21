@@ -11,6 +11,18 @@ import 'package:uuid/uuid.dart';
 final _sessionId = UuidValue('00000000-0000-0000-0000-000000000000');
 
 class _Binding extends Fake implements RustdeskImpl {
+  final options = <String, String>{};
+
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) =>
+      options[k] ?? '';
+
+  @override
+  Future<void> setLocalFlutterOption(
+      {required String k, required String v, dynamic hint}) async {
+    options[k] = v;
+  }
+
   @override
   String translate(
           {required String name, required String locale, dynamic hint}) =>
@@ -169,6 +181,72 @@ void main() {
     ffi.qualityMonitorModel.resetForRecovery();
     await tester.pump();
     expect(find.text('TCP RTT'), findsNothing);
+  });
+
+  testWidgets('desktop width previews, persists and resets to automatic sizing',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 720);
+    addTearDown(tester.view.reset);
+    final ffi = _FakeFFI();
+    final model = ffi.qualityMonitorModel;
+    await model.checkShowQualityMonitor(_sessionId);
+    await tester.pumpWidget(MaterialApp(
+        navigatorKey: globalKey,
+        home: Scaffold(body: Center(child: QualityMonitor(model)))));
+    final panel = find.byType(QualityMonitor);
+    final preview = find.ancestor(
+        of: find.descendant(
+            of: find.byType(CustomAlertDialog), matching: find.text('Speed')),
+        matching: find.byType(FittedBox));
+    Future<void> open() async {
+      QualityMonitor.adjustWidth(ffi);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tap(String text) async {
+      await tester.tap(find.text(text));
+      await tester.pumpAndSettle();
+    }
+
+    const key = 'desktop-quality-monitor-width';
+    expect(tester.getSize(panel).width, 200);
+    await open();
+    await tap('Custom');
+    await tester.drag(find.byType(Slider), const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(preview).width, 160);
+    expect(tester.getSize(panel).width, 200);
+    await tap('Cancel');
+    expect(bind.getLocalFlutterOption(k: key), isEmpty);
+
+    await open();
+    ffi.ffiModel.setConnectionType('peer', true, false, 'Relay/TCP');
+    model.updateQualityStatus({'tcp_rtt_ms': '8', 'host_tcp_rtt_ms': '17'});
+    await tester.pump();
+    expect(tester.getSize(panel).width, 256);
+    expect(find.text('17 ms'), findsNWidgets(2));
+    await tester.drag(find.byType(Slider), const Offset(500, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(preview).width, 360);
+    await tap('Apply');
+    expect(tester.getSize(panel).width, 360);
+    expect(bind.getLocalFlutterOption(k: key), '360');
+
+    tester.view.physicalSize = const Size(124, 180);
+    await tester.pump();
+    expect(tester.getSize(panel).width, lessThanOrEqualTo(104));
+    expect(tester.takeException(), isNull);
+    tester.view.physicalSize = const Size(900, 720);
+    await tester.pump();
+    expect(tester.getSize(panel).width, 360);
+    await open();
+    expect(find.text('360 px'), findsOneWidget);
+    await tap('Restore default');
+    expect(find.text('256 px'), findsOneWidget);
+    await tap('Apply');
+    expect(tester.getSize(panel).width, 256);
+    expect(bind.getLocalFlutterOption(k: key), isEmpty);
   });
 
   test('a second display uses the snapshot until a live route arrives',

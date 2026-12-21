@@ -1,10 +1,8 @@
-import 'package:auto_size_text/auto_size_text.dart';
 import 'package:debounce_throttle/debounce_throttle.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
-import 'package:provider/provider.dart';
 
 import '../../consts.dart';
 import '../../desktop/widgets/tabbar_widget.dart';
@@ -562,88 +560,203 @@ class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
   QualityMonitor(this.qualityMonitorModel);
 
-  Widget _row(String info, String? value, {Color? rightColor}) {
+  static const _widthKey = 'desktop-quality-monitor-width';
+  static const _minWidth = 160;
+  static const _maxWidth = 360;
+  static final _desktopWidth = ValueNotifier<int?>(
+      int.tryParse(bind.getLocalFlutterOption(k: _widthKey))
+          ?.clamp(_minWidth, _maxWidth));
+
+  static int _autoWidth(QualityMonitorModel model) =>
+      model.tcpRtt.isNotEmpty || model.framePeaks.isNotEmpty ? 256 : 200;
+
+  static Future<void> adjustWidth(FFI ffi) async {
+    final model = ffi.qualityMonitorModel;
+    final title = translate('Quality monitor width');
+    var draft = _desktopWidth.value;
+    var custom = draft ?? _autoWidth(model);
+    await ffi.dialogManager.show((update, close, _) {
+      Future<void> apply() async {
+        final width = draft;
+        await bind.setLocalFlutterOption(
+            k: _widthKey, v: width?.toString() ?? '');
+        _desktopWidth.value = width;
+        close();
+      }
+
+      return CustomAlertDialog(
+        title: Text(title),
+        contentBoxConstraints: const BoxConstraints(maxWidth: 392),
+        content: StatefulBuilder(builder: (context, edit) {
+          return ListenableBuilder(listenable: model, builder: (context, _) {
+            final width = draft ?? _autoWidth(model);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ChoiceChip(
+                      label: Text(translate('Auto')),
+                      showCheckmark: false,
+                      selected: draft == null,
+                      onSelected: (_) => edit(() => draft = null),
+                    ),
+                    ChoiceChip(
+                      label: Text(translate('Custom')),
+                      showCheckmark: false,
+                      selected: draft != null,
+                      onSelected: (_) => edit(() => draft = custom),
+                    ),
+                    Text('$width px'),
+                  ],
+                ),
+                Semantics(
+                  label: title,
+                  child: Slider(
+                    min: _minWidth.toDouble(),
+                    max: _maxWidth.toDouble(),
+                    divisions: _maxWidth - _minWidth,
+                    value: width.toDouble(),
+                    semanticFormatterCallback: (v) => '${v.round()} px',
+                    onChanged: (v) => edit(() => draft = custom = v.round()),
+                  ),
+                ),
+                Container(
+                  width: double.maxFinite,
+                  height: 288,
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xff254363), Color(0xff64989d)],
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: _panel(context, model, width),
+                ),
+              ],
+            );
+          });
+        }),
+        actions: [
+          TextButton(
+            onPressed: () => update(() {
+              draft = null;
+              custom = _autoWidth(model);
+            }),
+            child: Text(translate('Restore default')),
+          ),
+          TextButton(onPressed: close, child: Text(translate('Cancel'))),
+          TextButton(onPressed: apply, child: Text(translate('Apply'))),
+        ],
+        onCancel: close,
+        onSubmit: apply,
+      );
+    }, backDismiss: true, clickMaskDismiss: true);
+  }
+
+  static Widget _row(String info, String value, {Color? rightColor}) {
     return Row(
       children: [
         Expanded(
             flex: 8,
-            child: AutoSizeText(info,
-                style: TextStyle(color: Color.fromARGB(255, 210, 210, 210)),
-                textAlign: TextAlign.right,
-                minFontSize: 9,
-                overflow: TextOverflow.ellipsis,
-                maxLines: 1)),
-        Spacer(flex: 1),
+            child: Text(info,
+                style: const TextStyle(color: Color(0xffd2d2d2), fontSize: 12),
+                textAlign: TextAlign.right)),
+        const Spacer(),
         Expanded(
             flex: 8,
-            child: AutoSizeText(value ?? '',
-                style: TextStyle(color: rightColor ?? Colors.white),
-                maxLines: 1)),
+            child: Text(value,
+                style: TextStyle(
+                    color: rightColor ?? Colors.white, fontSize: 12))),
       ],
     );
   }
 
   @override
-  Widget build(BuildContext context) => ChangeNotifierProvider.value(
-      value: qualityMonitorModel,
-      child: Consumer<QualityMonitorModel>(builder: (context, model, child) {
+  Widget build(BuildContext context) => ListenableBuilder(
+      listenable: qualityMonitorModel,
+      builder: (context, _) {
+        final model = qualityMonitorModel;
         if (!model.show) return const SizedBox.shrink();
-        final data = model.data;
-        final network = model.tcpRtt;
-        final peaks = model.framePeaks;
-        final detailed = network.isNotEmpty || peaks.isNotEmpty;
-        final screen = MediaQuery.sizeOf(context);
-        return ConstrainedBox(
-          constraints: BoxConstraints(
-              maxWidth: screen.width * .94, maxHeight: screen.height * .82),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.topRight,
-            child: Container(
-              width: detailed ? 256 : 200,
-              padding: const EdgeInsets.all(8),
-              color: MyTheme.canvasColor.withAlpha(150),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                _row('Speed', data.speed ?? '-'),
-                _row('FPS', data.fps ?? '-'),
-                _row(detailed ? translate('App delay') : 'Delay',
-                    data.delay == null ? '-' : '${data.delay} ms',
-                    rightColor: Colors.green),
-                for (final metric in network.entries)
-                  _row(translate(metric.key), metric.value),
-                _row('Target Bitrate', '${data.targetBitrate ?? '-'}kb'),
-                _row('Codec', data.codecFormat ?? '-'),
-                _row('Chroma', data.chroma ?? '-'),
-                if (peaks.isNotEmpty) ...[
-                  Row(children: [
-                    const Expanded(child: Divider(color: Colors.white38)),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      child: Text(translate('Peak'),
-                          style: const TextStyle(color: Colors.white, fontSize: 12)),
-                    ),
-                    const Expanded(child: Divider(color: Colors.white38)),
-                  ]),
-                  for (final metric in peaks.entries)
-                    _row(translate(metric.key), metric.value),
-                ],
-                if (model.connectionLabels case final labels?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(labels.join(' · '),
+        if (!isDesktop) return _panel(context, model, _autoWidth(model));
+        return ValueListenableBuilder<int?>(
+            valueListenable: _desktopWidth,
+            builder: (context, width, _) =>
+                _panel(context, model, width ?? _autoWidth(model)));
+      });
+
+  static Widget _panel(
+      BuildContext context, QualityMonitorModel model, int width) {
+    final data = model.data;
+    final network = model.tcpRtt;
+    final peaks = model.framePeaks;
+    final detailed = network.isNotEmpty || peaks.isNotEmpty;
+    final screen = MediaQuery.sizeOf(context);
+    // Both desktop canvases anchor the panel 10 px from the top right.
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+          maxWidth: (screen.width - 20).clamp(0.0, screen.width * .94),
+          maxHeight: (screen.height - 20).clamp(0.0, screen.height * .82)),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.topRight,
+        child: Container(
+          width: width.toDouble(),
+          padding: const EdgeInsets.all(8),
+          color: MyTheme.canvasColor.withAlpha(150),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            _row(translate('Speed'), data.speed ?? '-'),
+            _row(translate('FPS'), data.fps ?? '-'),
+            _row(translate(detailed ? 'App delay' : 'Delay'),
+                data.delay == null ? '-' : '${data.delay} ms',
+                rightColor: Colors.green),
+            for (final metric in network.entries)
+              _row(translate(metric.key), metric.value),
+            _row(translate('Target Bitrate'),
+                data.targetBitrate == null ? '-' : '${data.targetBitrate} kb'),
+            _row(translate('Codec'), data.codecFormat ?? '-'),
+            _row(translate('Chroma'), data.chroma ?? '-'),
+            if (peaks.isNotEmpty) ...[
+              Row(children: [
+                const Expanded(child: Divider(color: Colors.white38)),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: width - 32.0),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 3),
+                    child: Text(translate('Peak'),
                         textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600)),
+                        style: const TextStyle(color: Colors.white, fontSize: 12)),
                   ),
-                if (model.webrtcTransport case final transport?)
-                  _row('Transport', transport),
+                ),
+                const Expanded(child: Divider(color: Colors.white38)),
               ]),
-            ),
-          ),
-        );
-      }));
+              for (final metric in peaks.entries)
+                _row(translate(metric.key), metric.value),
+            ],
+            if (model.connectionLabels case final labels?)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(labels.join(' · '),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600)),
+              ),
+            if (model.webrtcTransport case final transport?)
+              _row(translate('Transport'), transport),
+          ]),
+        ),
+      ),
+    );
+  }
 }
 
 class BlockableOverlayState extends OverlayKeyState {

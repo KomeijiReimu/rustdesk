@@ -106,7 +106,7 @@ class _Session extends Fake implements FFI {
 
 void main() {
   late _Session session;
-  const compact = '60 FPS · 18 ms\nDirect Connection · TCP';
+  const compact = '60 FPS · 18 ms · 42 kB/s · TCP Direct';
   final badge = find.descendant(
       of: find.byType(MobileQualityMonitor),
       matching: find.byType(DecoratedBox));
@@ -171,7 +171,8 @@ void main() {
       ..y = -120;
     session.imageModel.frame(400, 800);
     await tester.pump();
-    expect(find.text('60 FPS\n18 ms\nDirect Connection\nTCP'), findsOneWidget);
+    expect(find.textContaining('TCP Direct'), findsOneWidget);
+    expect(tester.getSize(badge).height, lessThanOrEqualTo(44));
     expect(tester.getRect(badge).right, lessThanOrEqualTo(16 + 400));
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 64));
 
@@ -190,15 +191,56 @@ void main() {
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(28 + 104));
   });
 
-  testWidgets('compact route stacks on a narrow screen without hiding UDP',
+  testWidgets('compact TCP relay includes the live speed without diagnostic rows',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(800, 600);
+    addTearDown(tester.view.reset);
+    session.ffiModel.direct = false;
+    session.ffiModel.cachedPeerData.streamType = 'Relay/TCP';
+    session.qualityMonitorModel.data
+      ..fps = '30'
+      ..delay = '43'
+      ..speed = '2457.60kB/s';
+    session.qualityMonitorModel.updateQualityStatus({
+      'tcp_rtt_ms': '9', 'host_tcp_rtt_ms': '14', 'decode_us': '4500',
+    });
+    await mount(tester);
+    expect(find.text('30 FPS · 43 ms · 2.4 MB/s · TCP Relay'), findsOneWidget);
+    final normal = tester.getSize(badge);
+    expect(normal.height, lessThanOrEqualTo(44));
+
+    tester.view.physicalSize = const Size(240, 520);
+    session.qualityMonitorModel.data.speed = '315.25kB/s';
+    session.qualityMonitorModel.refresh();
+    await tester.pump();
+    final text = tester.widget<Text>(find.textContaining('TCP Relay')).data!;
+    expect(text.split('\n').length, lessThanOrEqualTo(2));
+    expect(text.replaceAll('\n', ' · '),
+        '30 FPS · 43 ms · 315.25 kB/s · TCP Relay');
+    expect(tester.getSize(badge).height, lessThanOrEqualTo(44));
+    expect(tester.getRect(badge).left, greaterThanOrEqualTo(0));
+
+    tester.view.physicalSize = const Size(800, 600);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.8;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pump();
+    expect(tester.getSize(badge).height, greaterThan(normal.height));
+    expect(find.textContaining('315.25 kB/s'), findsOneWidget);
+    expect(tester.getRect(badge).right, lessThanOrEqualTo(800));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('compact route wraps on a narrow screen without hiding UDP',
       (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(240, 640);
     addTearDown(tester.view.reset);
     session.ffiModel.cachedPeerData.streamType = 'LAN/WebRTC';
     await mount(tester);
-    expect(find.text('60 FPS\n18 ms\nDirect Connection\nLAN/WebRTC (UDP)'),
-        findsOneWidget);
+    expect(find.textContaining('LAN/WebRTC (UDP) Direct'), findsOneWidget);
+    expect(find.textContaining('42 kB/s'), findsOneWidget);
+    expect(tester.getSize(badge).height, lessThanOrEqualTo(44));
     expect(tester.getRect(badge).left, greaterThanOrEqualTo(0));
     expect(tester.getRect(badge).right, lessThanOrEqualTo(240));
   });
@@ -209,12 +251,14 @@ void main() {
     tester.view.physicalSize = const Size(240, 520);
     addTearDown(tester.view.reset);
     session.ffiModel.direct = false;
-    session.ffiModel.cachedPeerData.streamType = 'Relay/WebSocket';
+    session.ffiModel.cachedPeerData.streamType = 'Relay/TCP';
     session.qualityMonitorModel.data.fps = '0';
     session.qualityMonitorModel.updateQualityStatus({
       'tcp_rtt_ms': '9', 'host_tcp_rtt_ms': '14',
       'queue_us': '23', 'decode_us': '4500',
     });
+    await bind.setLocalFlutterOption(
+        k: 'mobile-quality-monitor', v: 'standard,35,1,0,,');
     await mount(tester);
     expect(find.textContaining('App delay 18 ms'), findsOneWidget);
     expect(find.textContaining('Local ↔ relay RTT 9 ms'), findsOneWidget);
@@ -224,6 +268,8 @@ void main() {
     await bind.setLocalFlutterOption(
         k: 'mobile-quality-monitor', v: 'detailed,35,1,0,,');
     await mount(tester);
+    expect(find.textContaining('Local ↔ relay RTT 9 ms'), findsOneWidget);
+    expect(find.textContaining('Host ↔ relay RTT 14 ms'), findsOneWidget);
     expect(find.textContaining('Peak'), findsOneWidget);
     expect(find.textContaining('Send queue 23 µs'), findsOneWidget);
     expect(find.textContaining('Decode 4.5 ms'), findsOneWidget);
@@ -324,7 +370,7 @@ void main() {
     await tap(find.text('Restore default'));
     await tap(find.text('Apply'));
     await mount(tester);
-    expect(find.text('60 FPS · 18 ms\nRelay Connection'), findsOneWidget);
+    expect(find.text('60 FPS · 18 ms · 42 kB/s · Relay'), findsOneWidget);
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
   });
 }

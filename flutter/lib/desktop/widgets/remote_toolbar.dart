@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
+import 'package:flutter_hbb/common/widgets/overlay.dart' show QualityMonitor;
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -2088,14 +2089,20 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         hasData: (data) {
           final v = data as List<TToggleMenu>;
           if (v.isEmpty) return Offstage();
-          return Column(
-              children: v
-                  .map((e) => CkbMenuButton(
-                      value: e.value,
-                      onChanged: e.onChanged,
-                      child: e.child,
-                      ffi: ffi))
-                  .toList());
+          return Column(children: [
+            for (final e in v) ...[
+              CkbMenuButton(
+                  value: e.value,
+                  onChanged: e.onChanged,
+                  child: e.child,
+                  ffi: ffi),
+              if (isDesktop && e.actionId == kShortcutActionToggleQualityMonitor)
+                MenuButton(
+                    ffi: ffi,
+                    onPressed: () => QualityMonitor.adjustWidth(ffi),
+                    child: Text(translate('Quality monitor width'))),
+            ],
+          ]);
         });
   }
 }

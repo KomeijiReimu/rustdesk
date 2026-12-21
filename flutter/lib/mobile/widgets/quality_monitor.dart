@@ -139,8 +139,55 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
   }
 }
 
-({_Label rows, _Label column}) _labels(
+typedef _Labels = ({_Label rows, _Label column});
+
+String _compactSpeed(String speed) {
+  // Native samples use kB/s, with 1024 bytes per kB.
+  final match = RegExp(r'^(\d+(?:\.\d+)?)\s*([kKMG]?B/s)$').firstMatch(speed);
+  if (match == null) return speed;
+  final amount = double.parse(match[1]!);
+  final unit = match[2]!;
+  if ((unit == 'kB/s' || unit == 'KB/s') && amount >= 1024) {
+    return '${(amount / 1024).toStringAsFixed(1)} MB/s';
+  }
+  return '${match[1]} $unit';
+}
+
+_Labels _compactLabels(QualityMonitorModel model, TextScaler scaler) {
+  final data = model.data;
+  final speed = data.speed;
+  final fields = [
+    '${data.fps ?? '-'} FPS',
+    '${data.delay ?? '-'} ms',
+    if (speed != null && speed.isNotEmpty) _compactSpeed(speed),
+  ];
+  final connection = model.connectionLabels;
+  if (connection != null && connection.isNotEmpty) {
+    final peer = model.parent.target?.ffiModel;
+    final lan = peer?.cachedPeerData.routes.isNotEmpty == true &&
+        model.currentRoute?.label == 'LAN direct';
+    final kind = lan
+        ? connection.first
+        : translate(peer?.direct == false ? 'Relay' : 'Direct');
+    fields.add([if (connection.length > 1) connection.last, kind].join(' '));
+  }
+
+  // Break only between readings. A long transport may need a line of its own.
+  _Label split(int at) => _Label([
+        fields.take(at).join(' · '),
+        fields.skip(at).join(' · '),
+      ].join('\n'), scaler);
+  var wrapped = split(fields.length == 2 ? 1 : 2);
+  if (fields.length == 4) {
+    final byRoute = split(3);
+    if (byRoute.size.width < wrapped.size.width) wrapped = byRoute;
+  }
+  return (rows: _Label(fields.join(' · '), scaler), column: wrapped);
+}
+
+_Labels _labels(
     QualityMonitorModel model, _Mode mode, TextScaler scaler) {
+  if (mode == _Mode.compact) return _compactLabels(model, scaler);
   final data = model.data;
   final connection = model.connectionLabels ?? const <String>[];
   List<String> readings(Map<String, String> values) => [
@@ -152,7 +199,7 @@ class MobileQualityMonitorState extends State<MobileQualityMonitor> {
   final fields = [
     '${data.fps ?? '-'} FPS',
     '$app${data.delay ?? '-'} ms',
-    if (mode != _Mode.compact) data.speed ?? '-',
+    data.speed ?? '-',
   ];
   final video = [
     if (mode == _Mode.detailed) ...[
@@ -210,12 +257,13 @@ class _Label {
   bool fits(Rect area) =>
       size.width <= area.width && size.height <= area.height;
 
+  double scaleFor(Rect area, {double maxWidth = double.infinity}) => math.min(
+      1.0,
+      math.min(math.min(maxWidth, area.width) / size.width,
+          area.height / size.height));
+
   Rect place(Rect area, Offset position, {double maxWidth = double.infinity}) {
-    final scale = math.min(
-        1.0,
-        math.min(math.min(maxWidth, area.width) / size.width,
-            area.height / size.height));
-    final box = size * scale;
+    final box = size * scaleFor(area, maxWidth: maxWidth);
     final dx = area.width - box.width;
     final dy = area.height - box.height;
     final x = math.min(8.0, dx / 2);
@@ -247,6 +295,11 @@ class _Label {
       );
 }
 
+_Label _fitCompact(_Labels labels, Rect area) =>
+    labels.rows.scaleFor(area) >= labels.column.scaleFor(area)
+        ? labels.rows
+        : labels.column;
+
 const _topRight = Offset(1, 0);
 
 class _MonitorLayout extends StatelessWidget {
@@ -259,7 +312,7 @@ class _MonitorLayout extends StatelessWidget {
   final FFI ffi;
   final double? canvasHeight;
   final _Options options;
-  final List<({_Label rows, _Label column})> labels;
+  final List<_Labels> labels;
 
   @override
   Widget build(BuildContext context) {
@@ -313,22 +366,22 @@ class _MonitorLayout extends StatelessWidget {
         Rect.fromLTRB(visible.right, area.top, area.right, area.bottom),
         Rect.fromLTRB(area.left, area.top, visible.left, area.bottom),
       ];
-      for (final (:rows, :column) in labels) {
-        for (final strip in horizontal) {
-          if (rows.fits(strip)) {
-            return rows.build(rows.place(strip, _topRight), options.opacity);
-          }
-        }
-        for (final strip in vertical) {
-          if (column.fits(strip)) {
-            return column.build(
-                column.place(strip, _topRight), options.opacity);
+      for (final (i, pair) in labels.indexed) {
+        // The last choice is always compact, including the Auto fallback.
+        for (final strip in [...horizontal, ...vertical]) {
+          final label = i == labels.length - 1
+              ? _fitCompact(pair, strip)
+              : horizontal.contains(strip) ? pair.rows : pair.column;
+          if (label.fits(strip)) {
+            return label.build(label.place(strip, _topRight), options.opacity);
           }
         }
       }
     }
-    final (:rows, :column) = position == null ? labels.last : labels.first;
-    final label = !rows.fits(area) && column.fits(area) ? column : rows;
+    final (:rows, :column) = labels.first;
+    final label = position == null || options.mode == _Mode.compact
+        ? _fitCompact(labels.last, area)
+        : !rows.fits(area) && column.fits(area) ? column : rows;
     return label.build(
         label.place(area, position ?? _topRight), options.opacity);
   }
@@ -351,8 +404,8 @@ class _EditorState extends State<_Editor> {
     final position = options.positions[orientation];
     void move(Offset? point) =>
         setState(() => options.positions[orientation] = point);
-    final label = _labels(widget.model, options.mode,
-        MediaQuery.textScalerOf(context)).rows;
+    final labels = _labels(widget.model, options.mode,
+        MediaQuery.textScalerOf(context));
     final theme = Theme.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -372,8 +425,12 @@ class _EditorState extends State<_Editor> {
             ),
             child: LayoutBuilder(builder: (context, bounds) {
               final area = Offset.zero & bounds.biggest;
+              final preview = Rect.fromLTWH(0, 0, area.width * .75, area.height);
+              final label = options.mode == _Mode.compact
+                  ? _fitCompact(labels, preview)
+                  : labels.rows;
               final rect = label.place(area, position ?? _topRight,
-                  maxWidth: area.width * .75);
+                  maxWidth: preview.width);
               // Keep vertical drags in the preview when the dialog scrolls.
               return RawGestureDetector(
                 gestures: {
@@ -399,7 +456,7 @@ class _EditorState extends State<_Editor> {
           ),
         ),
         const SizedBox(height: 8),
-        Text(translate('Drag the preview to move the monitor.'),
+        Text(translate('Drag to change position.'),
             style: theme.textTheme.bodySmall),
         Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -426,10 +483,6 @@ class _EditorState extends State<_Editor> {
               ),
           ],
         ),
-        Text(
-            translate(
-                'Auto uses empty space or falls back to a compact overlay.'),
-            style: theme.textTheme.bodySmall),
         const SizedBox(height: 12),
         Wrap(
           spacing: 6,
@@ -447,6 +500,9 @@ class _EditorState extends State<_Editor> {
               ),
           ],
         ),
+        if (position == null && options.mode != _Mode.compact)
+          Text(translate('Auto uses compact mode when space is limited.'),
+              style: theme.textTheme.bodySmall),
         const SizedBox(height: 8),
         Text('${translate('Background opacity')}: ${options.opacity}%'),
         Slider(
