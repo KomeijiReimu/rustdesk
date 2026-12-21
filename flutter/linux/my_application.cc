@@ -134,11 +134,6 @@ struct CmDropBar {
     fl_method_channel_invoke_method(bar->channel, "cancel", arg, nullptr, nullptr, nullptr);
   }
 
-  static gboolean FocusOut(GtkWidget* widget, GdkEventFocus*, CmDropBar* bar) {
-    Cancel(widget, bar);
-    return FALSE;
-  }
-
   static gboolean Drop(GtkWidget* widget, GdkDragContext* context, gint, gint,
                        guint time, CmDropBar* bar) {
     if (bar->pending) return FALSE;
@@ -241,9 +236,9 @@ struct CmDropBar {
     gtk_drag_dest_set(window, flags, &target, 1, GDK_ACTION_COPY);
     g_signal_connect(window, "drag-drop", G_CALLBACK(Drop), this);
     g_signal_connect(window, "drag-data-received", G_CALLBACK(Receive), this);
-    // GTK also emits drag-leave before a successful drop. A hover is not a
-    // selection, and leaving the hit area must allow the user to re-enter.
-    g_signal_connect(window, "focus-out-event", G_CALLBACK(FocusOut), this);
+    // X11 PointerRoot can send focus-out on pointer exit even to this
+    // non-activating target. Neither that nor drag-leave ends a session;
+    // the controller handles real focus loss and the CM sends hide(token).
     g_signal_connect(window, "destroy", G_CALLBACK(Cancel), this);
 #ifdef GDK_WINDOWING_X11
     if (GDK_IS_X11_DISPLAY(display)) {
