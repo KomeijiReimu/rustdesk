@@ -1,0 +1,73 @@
+name: Candidate APK isolated startup
+on:
+  push:
+    branches: [qa/check-15513]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  smoke:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { api: 34, baseline: 0 }
+          - { api: 35, baseline: 0 }
+    env:
+      QA_ANDROID_API: ${{ matrix.api }}
+      QA_ANDROID_BASELINE: ${{ matrix.baseline }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Check the exact candidate archive before extracting it
+        if: matrix.baseline == 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17439382404 --jq '.workflow_run.id')" = 50800282097
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17439382404/zip > candidate.zip
+          echo 'a5e359a1e05b63902ba3eb8563bb23a46824ab57a5e3e0fabc0d3d5cb464b3b9  candidate.zip' | sha256sum -c -
+          unzip -q candidate.zip -d candidate
+      - name: Bind APK to source and expected application identity
+        if: matrix.baseline == 0
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test "$(cat COMMIT.txt)" = e892fff080dc7999845ccbf5840172ab4f2915fa
+          apk=rustdesk-1.5.5-13-arm64-v8a-qa.apk
+          sha256sum "$apk" | tee actual.sha256
+          cmp actual.sha256 SHA256SUMS
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" | grep -E '^Signer #1 certificate SHA-256 digest: [[:xdigit:]]{64}$'
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | grep -F "package: name='com.carriez.flutter_hbb.qa15513' versionCode='1050513' versionName='1.5.5-13'"
+          echo "SMOKE_APK=candidate/$apk" >> "$GITHUB_ENV"
+      - name: Bind the 1.5.5-12 reference to the original published arm64 package
+        if: matrix.baseline == 1 || matrix.api == 35
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 'https://github.com/KomeijiReimu/rustdesk/releases/download/1.5.5-12/rustdesk-1.5.5-aarch64.apk' -o previous.apk
+          echo 'f1730778823ee0387cc21e7260fb89081f5ee4406fc06d0f840813bc511742f7  previous.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify previous.apk
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging previous.apk | grep -F "package: name='com.carriez.flutter_hbb' "
+          if [[ "$QA_ANDROID_BASELINE" = 1 ]]; then
+            echo 'SMOKE_APK=previous.apk' >> "$GITHUB_ENV"
+          else
+            mv previous.apk candidate/release-12.apk
+          fi
+      - name: Prepare KVM and a disposable image before disconnecting
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' "system-images;android-$QA_ANDROID_API;google_apis;x86_64"
+      - name: Install and launch offline using ARM translation
+        timeout-minutes: 9
+        env:
+          QA_RUNNER_ENV: ${{ runner.environment }}
+        run: bash qa15513/android-smoke.sh "$SMOKE_APK"
