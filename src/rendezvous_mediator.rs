@@ -368,6 +368,8 @@ impl RendezvousMediator {
                                 *timeout.write().unwrap() = FAST_RETRY_TIMEOUT;
                             }
                             let err = format!("rendezvous mediator error: {err}");
+                            #[cfg(target_os = "linux")]
+                            crate::platform::linux::server_session::rendezvous_error(&err);
                             // When user reboot, there might be below error, waiting too long
                             // (CONNECT_TIMEOUT 18s) will make user think there is bug
                             if err.contains("10054") || err.contains("11001") {

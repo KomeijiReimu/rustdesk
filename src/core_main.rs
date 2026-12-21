@@ -377,6 +377,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             }
         } else if args[0] == "--tray" {
+            #[cfg(target_os = "linux")]
+            crate::platform::linux::server_session::start_tray();
+            #[cfg(not(target_os = "linux"))]
             if !crate::check_process("--tray", true) {
                 crate::tray::start_tray();
             }
@@ -397,13 +400,12 @@ pub fn core_main() -> Option<CoreMainAction> {
             log::info!("start --server with user {}", crate::username());
             #[cfg(target_os = "linux")]
             {
+                if let Err(err) = crate::platform::linux::server_session::watch_service(&args) {
+                    log::error!("Invalid server session: {err}");
+                    return None;
+                }
                 hbb_common::allow_err!(crate::platform::check_autostart_config());
-                std::process::Command::new("pkill")
-                    .arg("-f")
-                    .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
-                    .status()
-                    .ok();
-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+                hbb_common::allow_err!(crate::platform::linux::server_session::spawn_tray());
             }
             #[cfg(windows)]
             crate::privacy_mode::restore_reg_connectivity(true, false);

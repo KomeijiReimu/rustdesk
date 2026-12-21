@@ -3,6 +3,7 @@ use crate::server::uinput::session as uinput_session;
 use desktop::Desktop;
 pub use base::platform::linux::*;
 
+pub(crate) mod server_session;
 pub(crate) mod terminal;
 
 #[cfg(feature = "drm")]
@@ -1103,9 +1104,19 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
         .map(|id| format!("{LOGIND_SESSION_ARG}{id}"));
     let mut args = vec!["--server"];
     args.extend(session.as_deref());
-    match desktop.filter(|desktop| !desktop.uses_service_environment()) {
+    let user = desktop.filter(|desktop| !desktop.uses_service_environment());
+    let owner = format!(
+        "{}{}",
+        server_session::OWNER,
+        user.map_or("0", |d| d.uid.as_str())
+    );
+    args.push(&owner);
+    if std::env::var_os("RUSTDESK_LEGACY_IDLE_RESTART").as_deref() == Some(OsStr::new("1")) {
+        args.push("--legacy-idle-restart");
+    }
+    match user {
         Some(desktop) => {
-            let mut envs = vec![];
+            let mut envs = vec![("RUSTDESK_SERVICE_SESSION", desktop.sid.clone())];
             if !desktop.display.is_empty() {
                 envs.push(("DISPLAY", desktop.display.clone()));
             }
@@ -1148,13 +1159,16 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
                 envs,
             )
         }
-        None => Ok(Some(crate::run_me(args)?)),
+        None => Ok(Some(Command::new(std::env::current_exe()?)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?)),
     }
 }
 
 #[inline]
 fn start_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
-    // should_start_server checked before force_stop_server() and the DRM greeter grace, so a
+    // should_start_server checked before the handover delay and the DRM greeter grace, so a
     // sleep requested in between would otherwise still get a --server.
     if is_system_preparing_for_sleep() {
         return;
@@ -1177,8 +1191,7 @@ fn spawn_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
 /// `Some(child)` behind.
 ///
 /// A child that exits is detected as soon as it does; a healthy one costs the full grace, once per
-/// start. A server that dies LATER than this is a different (transient) failure, and the restart
-/// throttle in `should_start_server` already bounds that case.
+/// start. A server that dies later is handled by the normal service loop.
 #[cfg(feature = "drm")]
 fn server_survived_grace(server: &mut Option<Child>) -> bool {
     const GRACE: Duration = Duration::from_millis(1000);
@@ -1207,100 +1220,73 @@ fn server_survived_grace(server: &mut Option<Child>) -> bool {
 
 fn stop_server(server: &mut Option<Child>) {
     if let Some(mut ps) = server.take() {
-        allow_err!(ps.kill());
-        sleep_millis(30);
-        match ps.try_wait() {
-            Ok(Some(_status)) => {}
-            Ok(None) => {
-                let _res = ps.wait();
+        // Closing this launch's pipe reaches the actual --server even through sudo. Never
+        // match by name: another seat (or an independent server) can have the same uid.
+        drop(ps.stdin.take());
+        for attempt in 0..20 {
+            match ps.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(err) => {
+                    log::error!("failed to wait for server: {err}");
+                    return;
+                }
             }
-            Err(e) => log::error!("error attempting to wait: {e}"),
+            if attempt == 10 {
+                // Our unreaped child still owns this PID. sudo forwards SIGTERM.
+                if unsafe { hbb_common::libc::kill(ps.id() as _, hbb_common::libc::SIGTERM) } != 0 {
+                    log::warn!(
+                        "failed to terminate server: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            sleep_millis(50);
         }
+        allow_err!(ps.kill());
+        allow_err!(ps.wait());
     }
 }
 
 fn set_x11_env(desktop: &Desktop) {
     log::info!("DISPLAY: {}", desktop.display);
     log::info!("XAUTHORITY: {}", desktop.xauth);
-    if !desktop.display.is_empty() {
+    if desktop.display.is_empty() {
+        std::env::remove_var("DISPLAY");
+    } else {
         std::env::set_var("DISPLAY", &desktop.display);
     }
-    if !desktop.xauth.is_empty() {
+    if desktop.xauth.is_empty() {
+        std::env::remove_var("XAUTHORITY");
+    } else {
         std::env::set_var("XAUTHORITY", &desktop.xauth);
     }
 }
 
-#[inline]
-fn stop_rustdesk_servers() {
-    let _ = run_cmds(&format!(
-        r##"ps -ef | grep -E '{} +--server' | awk '{{print $2}}' | xargs -r kill -9"##,
-        crate::get_app_name().to_lowercase(),
-    ));
-}
-
 fn should_start_server(
-    try_x11: bool,
     is_display_changed: bool,
     uid: &mut String,
     desktop: &Desktop,
-    cm0: &mut bool,
-    last_restart: &mut Instant,
     server: &mut Option<Child>,
 ) -> bool {
-    let cm = get_cm();
-    let mut start_new = false;
-    let mut should_kill = false;
-
     if is_display_changed || desktop.uid != *uid && !desktop.uid.is_empty() {
         *uid = desktop.uid.clone();
-        if try_x11 {
-            set_x11_env(&desktop);
+        if !desktop.is_wayland() || desktop.uses_service_environment() || desktop.is_login_wayland() {
+            set_x11_env(desktop);
         }
-        should_kill = true;
+        stop_server(server);
     }
-
-    if !should_kill
-        && !cm
-        && ((*cm0 && last_restart.elapsed().as_secs() > 60)
-            || last_restart.elapsed().as_secs() > 3600)
-    {
-        let terminal_session_count = crate::ipc::get_terminal_session_count().unwrap_or(0);
-        if terminal_session_count > 0 {
-            // There are terminal sessions, so we don't restart the server.
-            // We also need to keep `cm0` unchanged, so that we can reach this branch the next time.
-            return false;
-        }
-        // restart server if new connections all closed, or every one hour,
-        // as a workaround to resolve "SpotUdp" (dns resolve)
-        // and x server get displays failure issue
-        should_kill = true;
-        log::info!("restart server");
-    }
-
-    if should_kill {
-        if let Some(ps) = server.as_mut() {
-            allow_err!(ps.kill());
-            sleep_millis(30);
-            *last_restart = Instant::now();
-        }
-    }
-
     if let Some(ps) = server.as_mut() {
         match ps.try_wait() {
-            Ok(Some(_)) => {
-                *server = None;
-                start_new = true;
+            Ok(Some(_)) => *server = None,
+            Ok(None) => return false,
+            Err(err) => {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn, "server status: {err}");
+                return false;
             }
-            _ => {}
         }
-    } else {
-        start_new = true;
     }
-    if start_new && is_system_preparing_for_sleep() {
-        start_new = false;
-    }
-    *cm0 = cm;
-    start_new
+    !is_system_preparing_for_sleep()
 }
 
 // A --server started while the system enters sleep probes the GPU encoders, and NVENC init during
@@ -1337,16 +1323,8 @@ fn is_system_preparing_for_sleep() -> bool {
     }
 }
 
-// to-do: stop_server(&mut user_server); may not stop child correctly
-// stop_rustdesk_servers() is just a temp solution here.
-fn force_stop_server() {
-    stop_rustdesk_servers();
-    sleep_millis(super::SERVICE_INTERVAL);
-}
-
 pub fn start_os_service() {
     check_if_stop_service();
-    stop_rustdesk_servers();
     let forced_display_server = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER")
         .ok()
         .filter(|value| !value.is_empty());
@@ -1371,8 +1349,6 @@ pub fn start_os_service() {
         println!("Failed to set Ctrl-C handler: {}", err);
     }
 
-    let mut cm0 = false;
-    let mut last_restart = Instant::now();
     #[cfg(feature = "drm")]
     let mut drm_capture = DrmCaptureSwitch::new();
     while running.load(Ordering::SeqCst) {
@@ -1385,7 +1361,6 @@ pub fn start_os_service() {
             desktop = Desktop::default();
             stop_server(&mut server);
             stop_server(&mut user_server);
-            force_stop_server();
         }
         desktop.refresh(&uinput_fallback);
         update_active_user_lookup_cache(&desktop);
@@ -1396,23 +1371,16 @@ pub fn start_os_service() {
         let mut input_at_refresh = uinput_changes.clone();
         let recover_input =
             desktop.take_uinput_restart(&mut input_at_refresh, forced_display_server.as_deref());
-        let session_changed = (desktop.uid == "0" && sid != desktop.sid) || recover_input;
+        // A new logind session can reuse both the uid and the old display number.
+        let session_changed = sid != desktop.sid || recover_input;
         let mut server_started = false;
         if root_desktop.is_some() || desktop.is_login_wayland() {
             // try kill subprocess "--server"
             stop_server(&mut user_server);
             // try start subprocess "--server"
             // A switch between root logins needs a new server bound to the selected session.
-            if should_start_server(
-                true,
-                session_changed,
-                &mut uid,
-                &desktop,
-                &mut cm0,
-                &mut last_restart,
-                &mut server,
-            ) {
-                force_stop_server();
+            if should_start_server(session_changed, &mut uid, &desktop, &mut server) {
+                sleep_millis(super::SERVICE_INTERVAL);
                 let can_start_root = || {
                     !is_system_preparing_for_sleep()
                         && desktop.allows_root_server_start(&uinput_changes, recover_input)
@@ -1466,21 +1434,12 @@ pub fn start_os_service() {
             xauth = desktop.xauth.clone();
 
             // try start subprocess "--server"
-            if should_start_server(
-                !desktop.is_wayland(),
-                is_display_changed,
-                &mut uid,
-                &desktop,
-                &mut cm0,
-                &mut last_restart,
-                &mut user_server,
-            ) {
-                force_stop_server();
+            if should_start_server(is_display_changed, &mut uid, &desktop, &mut user_server) {
+                sleep_millis(super::SERVICE_INTERVAL);
                 start_server(Some(&desktop), &mut user_server);
                 server_started = user_server.is_some();
             }
         } else {
-            force_stop_server();
             stop_server(&mut user_server);
             stop_server(&mut server);
         }
@@ -1498,12 +1457,8 @@ pub fn start_os_service() {
         sid = desktop.sid.clone();
     }
 
-    if let Some(ps) = user_server.take().as_mut() {
-        allow_err!(ps.kill());
-    }
-    if let Some(ps) = server.take().as_mut() {
-        allow_err!(ps.kill());
-    }
+    stop_server(&mut user_server);
+    stop_server(&mut server);
     log::info!("Exit");
 }
 
@@ -1632,15 +1587,17 @@ pub fn get_active_userid_cached() -> Option<u32> {
 }
 
 fn get_cm() -> bool {
-    // Runs twice a second in the service loop, so walk /proc rather than forking `ps aux`; that
-    // fork is also what the `CMD_PS` audit-message workaround this replaces was for.
     let cm = format!(
         "{} --cm",
         std::env::current_exe()
             .unwrap_or_default()
             .to_string_lossy()
     );
-    any_process(None, "cmdline", |cmdline| cmdline.contains(&cm))
+    any_process(
+        Some(hbb_common::users::get_effective_uid()),
+        "cmdline",
+        |cmdline| cmdline.contains(&cm),
+    )
 }
 
 pub fn is_login_wayland() -> bool {
@@ -1819,13 +1776,21 @@ where
     }
 
     let xdg = &format!("XDG_RUNTIME_DIR=/run/user/{uid}");
+    let mut sudo = Command::new("sudo");
+    if arg.first() == Some(&"--server") && arg.iter().any(|a| a.starts_with(server_session::OWNER)) {
+        // sudo -E must not fill missing values from the previous desktop.
+        for key in ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"] {
+            sudo.env_remove(key);
+        }
+        sudo.stdin(std::process::Stdio::piped());
+    }
     if *SUDO_E_PRESERVES_ENV {
         // Original logic: use sudo -E to preserve environment
         let mut args = vec![xdg, "-u", &username, cmd.to_str().unwrap_or("")];
         args.append(&mut arg.clone());
         // -E is required to preserve env
         args.insert(0, "-E");
-        let task = Command::new("sudo").envs(envs).args(args).spawn()?;
+        let task = sudo.envs(envs).args(args).spawn()?;
         Ok(Some(task))
     } else {
         // Fallback: sudo -u username env VAR=VALUE ... cmd args
@@ -1848,7 +1813,6 @@ where
             it.all(|c| c.is_ascii_alphanumeric() || c == '_')
         }
 
-        let mut sudo = Command::new("sudo");
         sudo.arg("-u").arg(&username).arg("--").arg("env").arg(xdg);
 
         for (k, v) in envs {
@@ -2962,6 +2926,10 @@ mod desktop {
                 return;
             }
 
+            // In particular the Wayland greeter returns early without discovering endpoints.
+            if self.sid != seat0_values[0] || self.uid != seat0_values[1] {
+                *self = Self::default();
+            }
             self.sid = seat0_values[0].clone();
             self.uid = seat0_values[1].clone();
             self.username = seat0_values[2].clone();

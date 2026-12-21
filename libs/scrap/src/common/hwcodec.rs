@@ -629,6 +629,7 @@ impl HwCodecConfig {
         }
         #[cfg(target_os = "linux")]
         {
+            linux_probe::on_demand();
             CONFIG.lock().unwrap().clone().unwrap_or_default()
         }
         #[cfg(target_os = "ios")]
@@ -654,6 +655,8 @@ impl HwCodecConfig {
 
     pub fn clear(vram: bool, encode: bool) {
         log::info!("clear hwcodec config, vram: {vram}, encode: {encode}");
+        #[cfg(target_os = "linux")]
+        linux_probe::failed();
         #[cfg(target_os = "android")]
         crate::android::ffi::clear_codec_info();
         #[cfg(not(target_os = "android"))]
@@ -683,6 +686,8 @@ impl HwCodecConfig {
 pub fn check_available_hwcodec() -> String {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     hwcodec::common::setup_parent_death_signal();
+    #[cfg(target_os = "linux")]
+    let cache = linux_probe::cache_path();
     let ctx = EncodeContext {
         name: String::from(""),
         mc_name: None,
@@ -714,7 +719,216 @@ pub fn check_available_hwcodec() -> String {
         signature: hwcodec::common::get_gpu_signature(),
     };
     log::debug!("{c:?}");
-    serde_json::to_string(&c).unwrap_or_default()
+    let result = serde_json::to_string(&c).unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    if let Some(path) = cache.filter(|path| linux_probe::cache_path().as_ref() == Some(path)) {
+        if let Err(err) = linux_probe::store(&path, &result) {
+            log::debug!("hwcodec cache unavailable: {err}");
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux_probe {
+    use super::{enable_hwcodec_option, start_check_process, HwCodecConfig, CONFIG, CONFIG_SET_BY_IPC};
+    use hbb_common::{
+        libc, log, serde_json,
+        sha2::{Digest, Sha256},
+        users,
+    };
+    use std::{
+        env, fs,
+        io::{self, Read, Write},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    static FROM_CACHE: AtomicBool = AtomicBool::new(false);
+    pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    // Only use kernel bookkeeping, never open a render node or call the vendor GPU API to
+    // validate a hit. Unknown drivers, non-PCI devices and privileged greeters defer to demand.
+    pub(super) fn cache_path() -> Option<PathBuf> {
+        let uid = users::get_effective_uid();
+        let dir = PathBuf::from(format!("/run/user/{uid}"));
+        let meta = dir.symlink_metadata().ok()?;
+        if uid == 0 || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+        if ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|name| {
+            env::var_os(name).unwrap_or_default().is_empty()
+        }) {
+            return None;
+        }
+        let mut key = Sha256::new();
+        key.update(uid.to_le_bytes());
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_SESSION_TYPE",
+            "XDG_SESSION_ID",
+            "RUSTDESK_SERVICE_SESSION",
+            "DRI_PRIME",
+            "LIBVA_DRIVER_NAME",
+            "LIBVA_DRIVERS_PATH",
+            "CUDA_VISIBLE_DEVICES",
+            "NVIDIA_VISIBLE_DEVICES",
+            "__NV_PRIME_RENDER_OFFLOAD",
+            "LD_LIBRARY_PATH",
+        ] {
+            key.update(format!("{name}={:?}\n", env::var_os(name)));
+        }
+        // The executable includes the linked codec build. Invalidate on system library updates.
+        for file in ["/proc/self/exe", "/etc/ld.so.cache"] {
+            let meta = fs::metadata(file).ok()?;
+            key.update(meta.dev().to_le_bytes());
+            key.update(meta.ino().to_le_bytes());
+            key.update(meta.ctime().to_le_bytes());
+            key.update(meta.ctime_nsec().to_le_bytes());
+        }
+        let mut cards = Vec::new();
+        for entry in fs::read_dir("/sys/class/drm").ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if !name
+                .strip_prefix("card")
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let id = fs::read_to_string(device.join("uevent")).ok()?;
+            if !id.contains("PCI_ID=") || !id.contains("DRIVER=") {
+                return None;
+            }
+            let module = device.join("driver/module");
+            let version = fs::read_to_string(module.join("srcversion"))
+                .or_else(|_| fs::read_to_string(module.join("version")))
+                .ok()?;
+            cards.push((name, id, version));
+        }
+        if cards.is_empty() {
+            return None;
+        }
+        cards.sort();
+        key.update(format!("{cards:?}"));
+        Some(dir.join(format!(".rustdesk-hwcodec-{:x}", key.finalize())))
+    }
+
+    fn decode(data: &str) -> Option<String> {
+        let (checksum, json) = data.split_once('\n')?;
+        if checksum != format!("{:x}", Sha256::digest(json.as_bytes())) {
+            return None;
+        }
+        let cfg: HwCodecConfig = serde_json::from_str(json).ok()?;
+        (!cfg.ram_encode.is_empty() || !cfg.ram_decode.is_empty()).then(|| json.to_owned())
+    }
+
+    fn load() -> Option<String> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(cache_path()?)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != users::get_effective_uid() || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+        let mut data = String::new();
+        file.take(256 * 1024).read_to_string(&mut data).ok()?;
+        decode(&data)
+    }
+
+    pub(super) fn store(path: &Path, json: &str) -> io::Result<()> {
+        let tmp = path.with_extension(format!("{}.new", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        write!(file, "{:x}\n{json}", Sha256::digest(json.as_bytes()))?;
+        fs::rename(tmp, path)
+    }
+
+    fn invalidate() {
+        if let Some(path) = cache_path() {
+            if let Err(err) = fs::remove_file(path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    log::debug!("failed to invalidate hwcodec cache: {err}");
+                }
+            }
+        }
+    }
+
+    pub(super) fn failed() {
+        invalidate();
+        // Retry a stale cache once. Repeated failures of a freshly probed codec must keep
+        // using the existing software fallback, not start a check per frame.
+        if FROM_CACHE.swap(false, Ordering::AcqRel) {
+            reset();
+            PENDING.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn prepare() {
+        if enable_hwcodec_option() && !HwCodecConfig::already_set() {
+            if let Some(config) = load() {
+                FROM_CACHE.store(true, Ordering::Release);
+                HwCodecConfig::set(config);
+            } else {
+                PENDING.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn on_demand() {
+        if PENDING.swap(false, Ordering::AcqRel) {
+            start_check_process();
+        }
+    }
+
+    pub fn reset() {
+        FROM_CACHE.store(false, Ordering::Release);
+        *CONFIG.lock().unwrap() = None;
+        *CONFIG_SET_BY_IPC.lock().unwrap() = false;
+    }
+
+    pub fn recheck() {
+        if RUNNING.load(Ordering::Acquire) {
+            return;
+        }
+        PENDING.store(false, Ordering::Release);
+        invalidate();
+        reset();
+        start_check_process();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_intact_nonempty_codec_results_can_skip_a_probe() {
+            let mut config = HwCodecConfig::default();
+            let encode = |config: &HwCodecConfig| {
+                let json = serde_json::to_string(config).unwrap();
+                format!("{:x}\n{json}", Sha256::digest(json.as_bytes()))
+            };
+            assert!(decode(&encode(&config)).is_none());
+            config.ram_encode.push(super::super::CodecInfo {
+                name: "h264_nvenc".into(),
+                ..Default::default()
+            });
+            let data = encode(&config);
+            let restored: HwCodecConfig = serde_json::from_str(&decode(&data).unwrap()).unwrap();
+            assert_eq!(restored.ram_encode[0].name, "h264_nvenc");
+            assert!(decode(&data.replace("h264_nvenc", "hevc_nvenc")).is_none());
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -723,7 +937,6 @@ pub fn start_check_process() {
         return;
     }
     use hbb_common::allow_err;
-    use std::sync::Once;
     let f = || {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(_) = exe.file_name().to_owned() {
@@ -759,8 +972,21 @@ pub fn start_check_process() {
             }
         };
     };
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        std::thread::spawn(f);
-    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::thread::spawn(f);
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::Ordering;
+        if !linux_probe::RUNNING.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                f();
+                linux_probe::RUNNING.store(false, Ordering::Release);
+            });
+        }
+    }
 }

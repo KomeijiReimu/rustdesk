@@ -994,7 +994,12 @@ fn no_displays(displays: &Vec<Display>) -> bool {
 #[inline]
 #[cfg(not(windows))]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
-    Ok(Display::all()?)
+    let displays = Display::all();
+    #[cfg(target_os = "linux")]
+    crate::platform::linux::server_session::display_result(
+        displays.as_ref().is_ok_and(|d| !d.is_empty()),
+    );
+    Ok(displays?)
 }
 
 #[inline]
