@@ -25,6 +25,22 @@ on:
       - "flatpak/**"
 
 jobs:
+  sctp-clock:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Check the production SCTP dependency and rollback handling
+        run: |
+          cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/dependencies.json"
+          jq -e --arg path "$GITHUB_WORKSPACE/libs/webrtc-sctp/Cargo.toml" \
+            '[.packages[] | select(.name == "webrtc-sctp") | .manifest_path] == [$path]' "$RUNNER_TEMP/dependencies.json"
+          cargo test --manifest-path libs/webrtc-sctp/Cargo.toml --lib association_internal_test::
+
   # ensure_cargo_fmt:
   #   name: Ensure 'cargo fmt' has been run
   #   runs-on: ubuntu-20.04
