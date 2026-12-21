@@ -3662,7 +3662,7 @@ impl Connection<'_> {
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
                     if !crate::platform::is_prelogin()
-                        && !err.to_string().contains(crate::platform::EXPLORER_EXE)
+                        && !err.is::<crate::platform::windows::UserShellNotReady>()
                         && !crate::hbbs_http::sync::is_pro()
                     {
                         allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
@@ -7210,6 +7210,26 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     false
 }
 
+// Windows can publish a username long before the interactive shell exists.
+// Keep this connection's initial queue, without retrying a connected IPC stream.
+#[cfg(windows)]
+async fn launch_cm_when_ready<T>(
+    events: &mpsc::UnboundedSender<ipc::Data>,
+    mut launch: impl FnMut() -> ResultType<T>,
+) -> Option<ResultType<T>> {
+    while !events.is_closed() {
+        let result = launch();
+        if !matches!(&result, Err(e) if e.is::<crate::platform::windows::UserShellNotReady>()) {
+            return Some(result);
+        }
+        tokio::select! {
+            _ = events.closed() => return None,
+            _ = sleep(1.) => {}
+        }
+    }
+    None
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
@@ -7221,9 +7241,17 @@ async fn start_ipc(
     use hbb_common::anyhow::anyhow;
 
     loop {
+        #[cfg(windows)]
+        if tx_from_cm.is_closed() { return Ok(()); }
         if !crate::platform::is_prelogin() {
             break;
         }
+        #[cfg(windows)]
+        tokio::select! {
+            _ = tx_from_cm.closed() => return Ok(()),
+            _ = sleep(1.) => {}
+        }
+        #[cfg(not(windows))]
         sleep(1.).await;
     }
     let mut stream = None;
@@ -7236,7 +7264,14 @@ async fn start_ipc(
         if crate::platform::is_root() {
             let mut res = Ok(None);
             for _ in 0..10 {
-                #[cfg(not(any(target_os = "linux")))]
+                #[cfg(windows)]
+                {
+                    let Some(result) = launch_cm_when_ready(&tx_from_cm, || {
+                        crate::platform::run_as_user(args.clone())
+                    }).await else { return Ok(()); };
+                    res = result;
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
                 {
                     log::debug!("Start cm");
                     res = crate::platform::run_as_user(args.clone());
@@ -8160,6 +8195,28 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn slow_windows_login_retains_cm_until_ready_or_disconnected() {
+        use hbb_common::anyhow::{anyhow, Error};
+        let (events, inbox) = mpsc::unbounded_channel();
+        let missing = || Error::msg(crate::platform::windows::UserShellNotReady).context("launch CM");
+        let mut attempts = 0;
+        let ready = launch_cm_when_ready(&events, || {
+            attempts += 1;
+            if attempts <= 90 { Err(missing()) } else { Ok(()) }
+        }).await;
+        assert!(matches!(ready, Some(Ok(()))));
+        let denied = launch_cm_when_ready(&events, || Err::<(), _>(anyhow!("access denied"))).await;
+        assert!(matches!(denied, Some(Err(_))));
+        let waiting = launch_cm_when_ready(&events, || Err::<(), _>(missing()));
+        let (result, ()) = tokio::join!(waiting, async {
+            sleep(2.).await;
+            drop(inbox);
+        });
+        assert!(result.is_none());
+    }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.

@@ -29,6 +29,23 @@ impl Drop for LocalPicture {
     }
 }
 
+impl LocalPicture {
+    fn failed(&self) -> bool {
+        self.delivery.failed.get().copied()
+            .unwrap_or_else(|| self.started.elapsed() >= TIMEOUT)
+    }
+
+    fn claim(&mut self, token: u64, renderer: Option<u32>) -> bool {
+        // TIMEOUT reports a fallback, not revocation. The initial request can
+        // spend that long queued behind a slow Windows desktop login.
+        if self.token != Some(token) || Some(self.pid) != renderer {
+            return false;
+        }
+        self.token = None;
+        true
+    }
+}
+
 impl Connection<'_> {
     fn local_picture_renderer(&self) -> Option<u32> {
         if !self.authorized
@@ -63,22 +80,15 @@ impl Connection<'_> {
     }
 
     pub(super) fn local_picture_failed(&self) -> bool {
-        self.local_picture.as_ref().is_some_and(|request| {
-            request.delivery.failed.get().copied()
-                .unwrap_or_else(|| request.started.elapsed() >= TIMEOUT)
-        })
+        self.local_picture.as_ref().is_some_and(LocalPicture::failed)
     }
 
     pub(super) fn local_picture_ready(&mut self, token: u64, image: Bytes) {
         let renderer = self.local_picture_renderer();
         let Some(request) = self.local_picture.as_mut() else { return };
-        if request.token != Some(token)
-            || Some(request.pid) != renderer
-            || request.started.elapsed() >= TIMEOUT
-        {
+        if !request.claim(token, renderer) {
             return;
         }
-        request.token = None;
         let (id, pid) = (self.inner.id, request.pid);
         let delivery = Arc::clone(&request.delivery);
         task::spawn_blocking(move || {
@@ -101,5 +111,31 @@ impl Connection<'_> {
             }
             delivery.failed.get_or_init(|| result.is_err());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_login_accepts_only_one_current_picture_after_fallback() {
+        let delivery = Arc::new(Delivery::default());
+        let mut picture = LocalPicture {
+            token: Some(13),
+            pid: 42,
+            started: Instant::now() - TIMEOUT,
+            delivery: delivery.clone(),
+        };
+        assert!(picture.failed());
+        assert!(!picture.claim(13, None));
+        assert!(!picture.claim(13, Some(41)));
+        assert!(!picture.claim(12, Some(42)));
+        assert!(picture.claim(13, Some(42)));
+        assert!(!picture.claim(13, Some(42)));
+        delivery.failed.set(false).unwrap();
+        assert!(!picture.failed());
+        drop(picture);
+        assert!(delivery.cancelled.load(Ordering::Acquire));
     }
 }

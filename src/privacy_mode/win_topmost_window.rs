@@ -99,7 +99,12 @@ pub(crate) fn waiting_for_login(err: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn waiting_for_desktop(err: &anyhow::Error) -> bool {
-    matches!(err.downcast_ref::<OpenError>(), Some(OpenError::DesktopNotReady))
+    // A username can precede both Explorer and the fallback shell. In that
+    // interval the desktop helper reports ERROR_INVALID_PARAMETER (PID 0).
+    matches!(
+        err.downcast_ref::<OpenError>(),
+        Some(OpenError::DesktopNotReady | OpenError::SessionNotReady { prelogin: false, code: 87 })
+    )
 }
 
 pub(crate) fn entry_interrupted(err: &anyhow::Error) -> bool {
@@ -930,9 +935,11 @@ mod tests {
             let waiting = token_error(code, Some(true));
             assert!(retryable_open_error(&waiting));
             assert!(waiting_for_login(&waiting));
+            assert!(!waiting_for_desktop(&waiting));
             let starting = token_error(code, Some(false));
             assert!(retryable_open_error(&starting));
             assert!(!waiting_for_login(&starting));
+            assert_eq!(waiting_for_desktop(&starting), code == 87);
             assert!(!retryable_open_error(&token_error(code, None)));
         }
         for code in [0, 5, 1314] {

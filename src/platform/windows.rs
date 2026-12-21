@@ -901,6 +901,15 @@ pub fn run_exe_in_cur_session(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct UserShellNotReady;
+
+impl std::fmt::Display for UserShellNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no process {EXPLORER_EXE}")
+    }
+}
+
 pub fn run_exe_in_session(
     exe: &str,
     arg: Vec<&str>,
@@ -926,12 +935,9 @@ pub fn run_exe_in_session(
     };
     if h.is_null() {
         if token_pid == 0 {
-            bail!(
-                "Failed to launch {:?} with session id {}: no process {}",
-                arg,
-                session_id,
-                EXPLORER_EXE
-            );
+            return Err(hbb_common::anyhow::Error::msg(UserShellNotReady).context(format!(
+                "Failed to launch {arg:?} with session id {session_id}: {UserShellNotReady}"
+            )));
         }
         bail!(
             "Failed to launch {:?} with session id {}: {}",
