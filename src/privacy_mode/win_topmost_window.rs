@@ -54,6 +54,7 @@ const PAINTED_OWNER: &[u8] = b"RustDesk.Privacy.PaintedOwner.2\0";
 enum OpenError {
     NoActiveConsole,
     DesktopNotReady,
+    Interrupted,
     SessionNotReady { prelogin: bool, code: i32 },
     CoverageTimeout {
         pid: u32,
@@ -67,6 +68,7 @@ impl std::fmt::Display for OpenError {
         match self {
             Self::NoActiveConsole => f.write_str("No active console session"),
             Self::DesktopNotReady => f.write_str("Cannot confirm privacy coverage on the active desktop"),
+            Self::Interrupted => f.write_str("Privacy mode entry interrupted locally"),
             Self::SessionNotReady { prelogin, code } => {
                 write!(f, "Privacy desktop not ready (prelogin={prelogin}, error={code})")
             }
@@ -94,6 +96,20 @@ pub(crate) fn waiting_for_login(err: &anyhow::Error) -> bool {
         err.downcast_ref::<OpenError>(),
         Some(OpenError::SessionNotReady { prelogin: true, .. })
     )
+}
+
+pub(crate) fn waiting_for_desktop(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<OpenError>(), Some(OpenError::DesktopNotReady))
+}
+
+pub(crate) fn entry_interrupted(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<OpenError>(), Some(OpenError::Interrupted))
+}
+
+fn entry_failure(error: anyhow::Error, stopped_by_rollback: bool) -> anyhow::Error {
+    // Before first paint there is no owner to receive the normal local-exit
+    // notification. An independent hook exit takes precedence over a retry.
+    if stopped_by_rollback { error } else { OpenError::Interrupted.into() }
 }
 
 fn token_error(code: i32, prelogin: Option<bool>) -> anyhow::Error {
@@ -475,7 +491,7 @@ impl PrivacyModeImpl {
             .and_then(|_| wait_find_privacy_hwnds(pid, PRIVACY_WINDOW_WAIT_MILLIS, Some(conn_id)))
             .and_then(|visible| {
                 if !super::win_input::is_active() {
-                    bail!("Privacy mode entry interrupted");
+                    bail!(OpenError::Interrupted);
                 }
                 visible
                     .first()
@@ -491,11 +507,7 @@ impl PrivacyModeImpl {
             Err(e) => {
                 let hidden = set_privacy_windows_visible(&hwnds, None);
                 let stopped = super::win_input::unhook()?;
-                hidden?;
-                if !stopped {
-                    bail!("Privacy mode entry interrupted");
-                }
-                Err(e)
+                Err(entry_failure(hidden.err().unwrap_or(e), stopped))
             }
         }
     }
@@ -929,9 +941,25 @@ mod tests {
     }
 
     #[test]
+    fn local_exit_before_first_paint_overrides_a_concurrent_desktop_retry() {
+        let stopped = entry_failure(OpenError::DesktopNotReady.into(), false);
+        assert!(entry_interrupted(&stopped));
+        assert!(!retryable_open_error(&stopped));
+        let locked = entry_failure(OpenError::DesktopNotReady.into(), true);
+        assert!(!entry_interrupted(&locked));
+        assert!(waiting_for_desktop(&locked));
+    }
+
+    #[test]
     fn desktop_transition_or_confirmed_broker_exit_permit_retry() {
         assert!(retryable_open_error(&OpenError::NoActiveConsole.into()));
-        assert!(retryable_open_error(&OpenError::DesktopNotReady.into()));
+        let locked = anyhow::Error::from(OpenError::DesktopNotReady);
+        assert!(retryable_open_error(&locked));
+        assert!(waiting_for_desktop(&locked));
+        assert!(!waiting_for_login(&locked));
+        assert!(!waiting_for_desktop(&OpenError::NoActiveConsole.into()));
+        assert!(!waiting_for_desktop(&token_error(5, Some(false))));
+        assert!(!waiting_for_desktop(&token_error(1008, Some(true))));
         for exited in [false, true] {
             let error = OpenError::CoverageTimeout {
                 pid: 123,

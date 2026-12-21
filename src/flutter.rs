@@ -2515,6 +2515,9 @@ pub mod sessions {
 
         #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {
+            #[cfg(any(windows, target_os = "linux"))]
+            use crate::client::io_loop::file_drag::Event::WindowClosed;
+
             let mut receivers = Vec::new();
             let (desktop_id, display_id) = (SessionID::new_v4(), SessionID::new_v4());
             for (id, kind) in [
@@ -2563,12 +2566,23 @@ pub mod sessions {
                 .insert(option.into(), "Y".into());
             crate::flutter_ffi::session_close(display_id);
             for (_, kind, rx) in &mut receivers {
-                assert!(*kind == ConnType::DEFAULT_CONN || rx.try_recv().is_err());
+                // Each removed window cancels its own drag. Only the last one
+                // should also close the connection and its sibling sessions.
+                #[cfg(any(windows, target_os = "linux"))]
+                if *kind == ConnType::DEFAULT_CONN {
+                    assert!(matches!(rx.try_recv(), Ok(Data::WindowsFileDrag(WindowClosed(id))) if id == display_id));
+                }
+                assert!(rx.try_recv().is_err(), "early close: {kind:?}");
             }
             crate::flutter_ffi::session_close(desktop_id);
             for (id, kind, mut rx) in receivers {
+                #[cfg(any(windows, target_os = "linux"))]
+                if kind == ConnType::DEFAULT_CONN {
+                    assert!(matches!(rx.try_recv(), Ok(Data::WindowsFileDrag(WindowClosed(id))) if id == desktop_id));
+                }
                 let closed = matches!(rx.try_recv(), Ok(Data::Close));
                 assert_eq!(closed, id == "close-test-a", "{id} {kind:?}");
+                assert!(rx.try_recv().is_err(), "extra event: {id} {kind:?}");
                 SESSIONS.write().unwrap().remove(&(id.into(), kind));
             }
             let mut options = OVERWRITE_LOCAL_SETTINGS.write().unwrap();

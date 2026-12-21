@@ -14,12 +14,16 @@ enum Work {
     Check,
     Repair,
     WaitLogin,
+    #[cfg(windows)]
+    WaitUnlock,
     Close,
 }
 
 pub(super) enum Outcome {
     Verified(String, bool, bool),
     WaitLogin,
+    #[cfg(windows)]
+    WaitUnlock,
     WaitDesktop(bool, bool),
     Reopen,
     Retry,
@@ -49,6 +53,7 @@ pub(super) struct State {
     due: Option<Instant>,
     running: Option<Running>,
     last: Option<PrivacyStatus>,
+    legacy_open_pending: bool,
     #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     picture: Option<Running>,
     picture_failed: bool,
@@ -56,6 +61,39 @@ pub(super) struct State {
 }
 
 impl State {
+    // Older clients persist the on/off reply as their preference. Inherited
+    // protection was already advertised in PeerInfo, not requested by a toggle.
+    fn legacy_reply(&mut self, state: &str, requested_on: bool) -> Option<Legacy> {
+        let reply = match state {
+            "starting" => {
+                self.legacy_open_pending = true;
+                return None;
+            }
+            "stopping" => {
+                self.legacy_open_pending = false;
+                return None;
+            }
+            "active" | "image_failed" if self.legacy_open_pending => Legacy::PrvOnSucceeded,
+            "unsupported" if self.legacy_open_pending => Legacy::PrvNotSupported,
+            "failed" if self.legacy_open_pending => Legacy::PrvOnFailed,
+            "failed" if !requested_on => Legacy::PrvOffFailed,
+            "off" if requested_on => Legacy::PrvOffByPeer,
+            "off" => Legacy::PrvOffSucceeded,
+            // Rejection of another request does not cancel already queued work.
+            "denied" => return Some(Legacy::PrvOnFailedDenied),
+            _ => return None,
+        };
+        self.legacy_open_pending = false;
+        Some(reply)
+    }
+
+    fn wait_to_open(&mut self, work: Work) {
+        // A delayed activation must not displace a controller that connected
+        // while the desktop was unavailable. No startup retry was attempted.
+        self.manual = false;
+        self.next = work;
+    }
+
     fn consume_login(&mut self, login: Option<&TogglePrivacyMode>) -> Option<TogglePrivacyMode> {
         if self.login_handled { return None; }
         let request = login.filter(|t| t.on)?;
@@ -187,6 +225,16 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
     if work == Work::WaitLogin && task::spawn_blocking(crate::platform::is_prelogin).await.unwrap_or(true) {
         return Outcome::WaitLogin;
     }
+    #[cfg(windows)]
+    if work == Work::WaitUnlock {
+        // Check once per connection tick without starting another broker or
+        // holding CHANGES while the secure desktop is selected.
+        match task::spawn_blocking(crate::platform::windows::desktop_changed).await {
+            Ok(true) => return Outcome::WaitUnlock,
+            Ok(false) => {}
+            Err(_) => return Outcome::Failed,
+        }
+    }
     let Ok(_permit) = CHANGES.acquire().await else { return Outcome::Failed; };
     if cancelled.load(Ordering::Acquire) { return Outcome::Gone; }
     if !can_open(id, manual) { return Outcome::Deferred; }
@@ -268,10 +316,13 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
                 Outcome::Failed
             }
             Some(Err(err)) => {
+                #[cfg(windows)]
+                if mode::win_topmost_window::entry_interrupted(&err) { return Outcome::Gone; }
                 hbb_common::throttled_log!(Duration::from_secs(10), warn, "Privacy activation failed: {err}");
                 #[cfg(windows)]
                 {
                     if mode::win_topmost_window::waiting_for_login(&err) { return Outcome::WaitLogin; }
+                    if mode::win_topmost_window::waiting_for_desktop(&err) { return Outcome::WaitUnlock; }
                     if mode::win_topmost_window::retryable_open_error(&err) { return Outcome::Retry; }
                 }
                 Outcome::Failed
@@ -382,17 +433,8 @@ impl Connection<'_> {
             msg.set_privacy_status(status);
             msg
         } else {
-            let legacy = match state {
-                "active" | "image_failed" => Legacy::PrvOnSucceeded,
-                "off" => Legacy::PrvOffSucceeded,
-                "unsupported" => Legacy::PrvNotSupported,
-                "denied" => Legacy::PrvOnFailedDenied,
-                "failed" if !request.on => Legacy::PrvOffFailed,
-                "failed" => Legacy::PrvOnFailed,
-                "unknown" | "partial" => Legacy::PrvOffUnknown,
-                _ => return,
-            };
-            crate::common::make_privacy_mode_msg(legacy, request.impl_key.clone())
+            let Some(legacy) = self.protection.legacy_reply(state, request.on) else { return; };
+            crate::common::make_privacy_mode_msg(legacy, status.impl_key)
         };
         self.inner.send(message.into());
     }
@@ -481,8 +523,13 @@ impl Connection<'_> {
                 }
             }
             Outcome::WaitLogin => {
-                self.protection.next = Work::WaitLogin;
+                self.protection.wait_to_open(Work::WaitLogin);
                 self.report_protection("login", false, false);
+            }
+            #[cfg(windows)]
+            Outcome::WaitUnlock => {
+                self.protection.wait_to_open(Work::WaitUnlock);
+                self.report_protection("deferred", false, false);
             }
             Outcome::WaitDesktop(screen, input) => {
                 // Skipping repair while the secure desktop is selected is not
@@ -516,9 +563,9 @@ impl Connection<'_> {
                 self.report_protection("unknown", false, false);
             }
             Outcome::Closed(true) | Outcome::Gone => {
-                self.protection.intent.on = false;
                 self.clear_protection_pictures();
                 self.report_protection("off", false, false);
+                self.protection.intent.on = false;
             }
             #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
             Outcome::Picture(..) => unreachable!(),
@@ -538,8 +585,9 @@ impl Connection<'_> {
             self.report_protection("retrying", false, false);
             self.retry_protection(Work::Open);
         } else {
-            self.protection.intent.on = false;
+            // The platform, not a client's OFF request, ended this protection.
             self.report_protection("off", false, false);
+            self.protection.intent.on = false;
         }
     }
 }
@@ -588,6 +636,47 @@ impl Connection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_probes_do_not_rewrite_preferences_or_repeat_switch_replies() {
+        let mut state = State::default();
+        state.inherit("existing", None);
+        for check in ["active", "unknown", "partial", "retrying", "active", "image_failed"] {
+            assert_eq!(state.legacy_reply(check, true), None);
+        }
+        assert_eq!(state.legacy_reply("off", true), Some(Legacy::PrvOffByPeer));
+        assert_eq!(state.legacy_reply("starting", true), None);
+        assert_eq!(state.legacy_reply("off", true), Some(Legacy::PrvOffByPeer));
+        for check in ["starting", "login", "deferred", "unknown", "partial"] {
+            assert_eq!(state.legacy_reply(check, true), None);
+        }
+        assert_eq!(state.legacy_reply("active", true), Some(Legacy::PrvOnSucceeded));
+        assert_eq!(state.legacy_reply("partial", true), None);
+        assert_eq!(state.legacy_reply("active", true), None);
+        assert_eq!(state.legacy_reply("starting", true), None);
+        assert_eq!(state.legacy_reply("failed", true), Some(Legacy::PrvOnFailed));
+        assert_eq!(state.legacy_reply("starting", true), None);
+        assert_eq!(state.legacy_reply("stopping", false), None);
+        assert_eq!(state.legacy_reply("active", true), None);
+        assert_eq!(state.legacy_reply("off", false), Some(Legacy::PrvOffSucceeded));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secure_desktop_wait_outlasts_the_retry_budget_and_can_be_cancelled() {
+        let mut state = State::default();
+        state.intent = TogglePrivacyMode { request_id: 17, on: true, ..Default::default() };
+        state.manual = true;
+        state.retries = 2;
+        for _ in 0..90 {
+            state.wait_to_open(Work::WaitUnlock);
+            assert!(state.next == Work::WaitUnlock && !state.manual);
+            assert_eq!(state.retries, 2);
+            assert_eq!(state.intent.request_id, 17);
+        }
+        state.cancel();
+        assert!(state.next == Work::Idle);
+    }
 
     #[test]
     fn revocation_while_waiting_for_a_desktop_consumes_login_once() {

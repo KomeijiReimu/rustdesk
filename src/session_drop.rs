@@ -62,6 +62,16 @@ pub(crate) struct Output {
     pub(crate) event: Option<Vec<(&'static str, String)>>,
 }
 
+impl Output {
+    // This is a local refusal, not a terminal event for the in-flight offer.
+    pub(crate) fn busy() -> Self {
+        Self {
+            frame: None,
+            event: Some(vec![("state", "busy".into()), ("offer", "0".into())]),
+        }
+    }
+}
+
 fn frame(offer_id: u64, message: Union) -> FileDrag {
     FileDrag {
         offer_id,
@@ -195,6 +205,9 @@ impl Transfer {
 
     pub(crate) fn local(&mut self, action: &str, offer: u64, paths: Vec<String>) -> Output {
         if self.offer != offer {
+            if action == "send" && offer == 0 {
+                return Output::busy();
+            }
             return Output::default();
         }
         match action {
@@ -546,6 +559,15 @@ mod tests {
         assert_eq!(value(&offer, "file"), "source");
         assert_eq!(value(&offer, "count"), "3");
         assert_eq!(value(&offer, "bytes"), bytes.len().to_string());
+        // A second picker may finish at either end before the first transfer
+        // completes. Neither endpoint may replace it or send a cancellation.
+        for endpoint in [&mut a, &mut b] {
+            let refused = endpoint.local("send", 0, vec![source.to_str().unwrap().into()]);
+            assert_eq!(value(&refused, "state"), "busy");
+            assert_eq!(value(&refused, "offer"), "0");
+            assert!(refused.frame.is_none());
+            assert_eq!(endpoint.offer, id);
+        }
         assert!(b.local("cancel", id ^ 1, vec![]).frame.is_none());
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
         #[cfg(target_os = "linux")]

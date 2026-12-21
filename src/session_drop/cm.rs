@@ -246,6 +246,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         }
         let local_selection = matches!(action, Action::Send(_));
         if local_selection && self.drop_bar.is_some() {
+            notify(self.conn_id, Output::busy());
             return Ok(());
         }
         #[cfg(target_os = "linux")]
