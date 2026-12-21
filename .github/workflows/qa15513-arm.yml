@@ -1,0 +1,82 @@
+name: Mac ARM native candidate checks
+on:
+  push:
+    branches: [qa/check-15513-arm]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: macos-15
+    timeout-minutes: 125
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      VCPKG_CMAKE_VERSION: '4.3.0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+          ref: 2a8c0babf43b60d303ff1c79eac86ba583766529
+      - name: Match release inputs and confirm an ARM host
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = 2a8c0babf43b60d303ff1c79eac86ba583766529
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          brew install llvm create-dmg gnu-sed
+          command -v pkg-config || brew install pkg-config
+          curl -fsSL --retry 3 https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip -o nasm.zip
+          echo '0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm.zip' | shasum -a 256 -c -
+          unzip -oq nasm.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: '3.44.9'
+          cache: false
+      - name: Use the candidate engine settings, patches and locked dependencies
+        run: |
+          set -euo pipefail
+          flutter config --no-enable-swift-package-manager
+          sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$(dirname "$(which flutter)")/../packages/flutter/lib/src/scheduler/binding.dart"
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          cd flutter && flutter pub get --enforce-lockfile
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.81'
+          targets: aarch64-apple-darwin
+          components: rustfmt
+      - name: Restore the same generated bridge as the macOS 26 job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17450475978/zip > "$RUNNER_TEMP/bridge.zip"
+          echo "f0ce019b178c77cc0f8771a58856a074f5c4c51abb3102c446504927b9fa5bb5  $RUNNER_TEMP/bridge.zip" | shasum -a 256 -c -
+          unzip -qo "$RUNNER_TEMP/bridge.zip"
+      - working-directory: flutter
+        run: flutter test --timeout 60s -r expanded
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+      - run: '"$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"'
+      - name: Build arm64 RustDesk and run library and clipboard tests
+        run: |
+          set -euo pipefail
+          export MACOSX_DEPLOYMENT_TARGET=12.3
+          sed -i -e 's/MACOSX_DEPLOYMENT_TARGET=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=12.3/' build.py flutter/macos/Runner.xcodeproj/project.pbxproj
+          sed -i -e "s/platform :osx, '.*'/platform :osx, '12.3'/" flutter/macos/Podfile
+          sed -i -e 's/osx_minimum_system_version = ".*"/osx_minimum_system_version = "12.3"/' Cargo.toml
+          flags=(--flutter --hwcodec --unix-file-copy-paste --screencapturekit)
+          ./build.py "${flags[@]}"
+          xcrun lipo flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk -verify_arch arm64
+          features=$(./build.py "${flags[@]}" --print-features)
+          cargo test --locked --release --lib --features "$features"
+          cargo test --locked --release -p clipboard --features unix-file-copy-paste
