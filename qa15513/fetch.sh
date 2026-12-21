@@ -4,6 +4,8 @@ set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "$RUNNER_ENVIRONMENT" = github-hosted
 test "$GITHUB_REPOSITORY" = KomeijiReimu/rustdesk
+trap 'printf "Package check failed at line %d in %s\n" "$LINENO" "${FUNCNAME[0]:-main}" >&2' ERR
+set -E
 root=https://github.com/KomeijiReimu/rustdesk/releases/download
 verify_file() {
     local expected=$1 path=$2 got
@@ -12,7 +14,10 @@ verify_file() {
     else
         got=$(sha256sum "$path")
     fi
-    [[ $expected =~ ^[a-f0-9]{64}$ && ${got%% *} == "$expected" ]]
+    if [[ ! $expected =~ ^[a-f0-9]{64}$ || ${got%% *} != "$expected" ]]; then
+        echo "Digest mismatch for $path" >&2
+        return 1
+    fi
 }
 download() {
     local path=$1 sha=$2 size=$3 name=${1##*/}
@@ -66,6 +71,7 @@ archive() {
     gh api "repos/KomeijiReimu/rustdesk/actions/artifacts/$id/zip" > "$dest.zip"
     verify_file "$sha" "$dest.zip"
     extract_zip "$dest.zip" "$dest"
+    printf 'ARTIFACT_VERIFIED %s %s\n' "$id" "$name"
 }
 old_exe() {
     case $1 in
@@ -118,9 +124,14 @@ case $1 in
         mv 1.5.5-13/rustdesk-1.5.5-x86_64.exe new-install.exe
     else
         archive candidate-1.5.5-13-windows-x64 candidate
-        test "$(tr -d '\r\n' < candidate/COMMIT.txt)" = "$(cat qa15513/revision.txt)"
-        (cd candidate && actual=$(sha256sum rustdesk-1.5.5-13-x86_64-install.exe) && test "$actual" = "$(tr -d '\r' < SHA256SUMS)" && echo "$actual")
-        mv candidate/rustdesk-1.5.5-13-x86_64-install.exe new-install.exe
+        test "$(tr -d '\r\n' < candidate/COMMIT.txt)" = "$(tr -d '\r\n' < qa15513/revision.txt)"
+        exe=rustdesk-1.5.5-13-x86_64-install.exe
+        manifest=$(tr -d '\r' < candidate/SHA256SUMS)
+        expected=${manifest%% *}
+        test "$manifest" = "$expected  $exe"
+        verify_file "$expected" "candidate/$exe"
+        printf 'CANDIDATE_VERIFIED %s %s\n' "$expected" "$exe"
+        mv "candidate/$exe" new-install.exe
     fi
     ;;
   candidate-apk)
