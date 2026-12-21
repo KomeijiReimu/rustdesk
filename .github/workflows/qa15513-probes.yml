@@ -23,16 +23,16 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: candidate-1.5.5-13-android-arm64-qa
-          run-id: 50777983290
+          run-id: 50781520674
           github-token: ${{ github.token }}
           path: candidate
       - name: Bind APK to source and expected application identity
         working-directory: candidate
         run: |
           set -euo pipefail
-          test "$(cat COMMIT.txt)" = 1122cd8a3bdf4a6a1aeaa9ae3edb25c908f9ba88
+          test "$(cat COMMIT.txt)" = 52ded9c22a363f478468d89c0f48a348db410cc0
           apk=rustdesk-1.5.5-13-arm64-v8a-qa.apk
-          echo "0a39cd14dae3d51816074e539cbf2695db51b0cd833631a2f3117d9317988741  $apk" | sha256sum -c -
+          echo "4b3b934d9fc0ff4c6e962e60b269fdc55f8741ba096449567d8194c6f741fdcb  $apk" | sha256sum -c -
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | grep -F "package: name='com.carriez.flutter_hbb.qa15513' versionCode='1050513' versionName='1.5.5-13'"
       - name: Prepare KVM and a disposable image before disconnecting

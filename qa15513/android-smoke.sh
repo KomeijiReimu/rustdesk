@@ -96,16 +96,78 @@ stage='arm64-v8a translation unsupported'
 [[ $(guest getprop ro.dalvik.vm.native.bridge) == libndk_translation.so ]]
 printf 'Android smoke: API %s KVM and arm64-v8a native bridge available\n' "$QA_ANDROID_API" >&3
 
-stage='enable airplane mode'
-guest cmd connectivity airplane-mode enable >/dev/null
-stage='disable Wi-Fi'
-guest svc wifi disable >/dev/null
-stage='disable cellular data'
-guest svc data disable >/dev/null
+# sys.boot_completed can precede SIM initialization. Only cycle the radios
+# before the APK exists, and only inside the verified loopback namespace.
+sync_radios() {
+    local sim attempt
+    isolated pre-install
+    stage='reset airplane mode before installation'
+    guest cmd connectivity airplane-mode disable
+    stage='wait for phone service'
+    for attempt in {1..25}; do
+        sim=$(guest getprop gsm.sim.state)
+        if [[ $sim =~ (^|,)(READY|LOADED|ABSENT|PIN_REQUIRED|PUK_REQUIRED)(,|$) ]] &&
+            guest service check phone | grep -q 'phone: found'; then break; fi
+        sleep 1
+    done
+    # Give the phone service time to register its airplane-mode receiver.
+    sleep 2
+    stage='enable airplane mode'
+    guest cmd connectivity airplane-mode enable
+    stage='disable Wi-Fi'
+    guest svc wifi disable
+    stage='disable cellular data'
+    guest svc data disable
+}
+
+# Read one current registry snapshot per slot. A missing SIM alone does not
+# prove power-off. For stale/out-of-service records, require positive evidence
+# from the modem power state or ServiceStateTracker, not absence of a network.
+cellular_status() {
+    local sims
+    sims=$(guest getprop gsm.sim.state)
+    guest 'dumpsys telephony.registry && echo __PHONE__ && dumpsys phone' | awk -v sims="$sims" '
+        function off(s) {return s ~ /voiceregstate[ =:]+(3([^0-9]|$)|(state_)?power_off)/}
+        BEGIN {split(sims, sim, ","); slot=0}
+        {s=tolower($0)}
+        /^__PHONE__$/ {phone=1; next}
+        !phone && s ~ /^[[:space:]]*phone[[:space:]]*id[ =:]+[0-9]+/ {
+            sub(/^[^0-9]*/, "", s); slot=s+0; next
+        }
+        !phone && s ~ /^[[:space:]]*mservicestate[ =:]/ && !(slot in service) {
+            service[slot]=off(s); next
+        }
+        !phone && s ~ /^[[:space:]]*mdataconnectionstate[ =:]/ && !(slot in data) {
+            data[slot]=(s ~ /state[ =:]+(0|-1|disconnected|data_disconnected)([^a-z0-9_]|$)/); next
+        }
+        phone && s ~ /^[[:space:]]*mss[ =:]+.*voiceregstate/ {tracker++; if (off(s)) trackerOff++}
+        s ~ /^[[:space:]]*mradio(power)?state[ =:]+/ {
+            isOff=(s ~ /state[ =:]+(0|radio_(power_)?off|off)([^a-z0-9_]|$)/)
+            if (s ~ /state[ =:]+(1|radio_(power_)?on|on)([^a-z0-9_]|$)/) powerOn++
+            if (phone) {modems++; if (isOff) modemOff++}
+            else if (!(slot in power)) power[slot]=isOff
+        }
+        END {
+            for (i in service) {
+                if (!(i in data)) missing++; else if (!data[i]) connected++
+                if (sim[i+1]=="ABSENT") empty++; else active++
+                if (service[i] || power[i]) {powered++; if (sim[i+1]!="ABSENT") activeOff++}
+            }
+            for (i in data) if (!(i in service)) missing++
+            slots=active+empty
+            state="unconfirmed"
+            if (!slots || missing) state="unknown"
+            else if (connected) state="connected"
+            else if (powerOn) state="on"
+            else if ((active ? activeOff==active : powered==slots) ||
+                     (modems==slots && modemOff==slots) || (tracker==slots && trackerOff==slots)) state="off"
+            printf "%s active=%d empty=%d registry-off=%d data-not-off=%d missing=%d modem-off=%d/%d power-on=%d tracker-off=%d/%d\n", state, active, empty, powered, connected, missing, modemOff, modems, powerOn, trackerOff, tracker
+        }'
+}
 # The guest can retain an Ethernet/default route to the emulator's virtual
 # NAT. Its host process has only lo; check the actual guest radios separately.
 offline() {
-    local airplane wifi cellular attempt
+    local airplane wifi cellular counts attempt
     isolated "$1"
     for attempt in {1..15}; do
         stage="$1: airplane mode query"
@@ -114,24 +176,23 @@ offline() {
         wifi=$(guest dumpsys wifi | awk '
             !seen && tolower($0) ~ /^[[:space:]]*wi-?fi is / {print tolower($3); seen=1}')
         stage="$1: cellular status query"
-        # API 30 TelephonyRegistry current state, not its historical log.
-        # STATE_POWER_OFF=3, DATA_DISCONNECTED=0 (or UNKNOWN=-1 when off).
-        cellular=$(guest dumpsys telephony.registry | awk '
-            /^[[:space:]]*mServiceState=/ {radio++; if ($0 !~ /mVoiceRegState=3([^0-9]|$)/) on=1}
-            /^[[:space:]]*mDataConnectionState=/ {data++; if ($0 !~ /=(0|-1)([^0-9]|$)/) connected=1}
-            END {if (!radio || !data) print "unknown"; else if (on) print "on";
-                 else if (connected) print "connected"; else print "off"}')
+        counts=$(cellular_status)
+        cellular=${counts%% *}
         if [[ $airplane != 1 ]]; then stage="$1: airplane mode not confirmed"
         elif [[ -z $wifi ]]; then stage="$1: Wi-Fi state unavailable"
         elif [[ $wifi != disabled ]]; then stage="$1: Wi-Fi off not confirmed"
         elif [[ $cellular == unknown ]]; then stage="$1: cellular state unavailable"
-        elif [[ $cellular == on ]]; then stage="$1: cellular radio not powered off"
-        elif [[ $cellular != off ]]; then stage="$1: cellular data not disconnected"
+        elif [[ $cellular == connected ]]; then stage="$1: cellular data not disconnected"
+        elif [[ $cellular != off ]]; then stage="$1: cellular power-off not confirmed"
         else return 0; fi
+        if (( attempt == 1 || attempt == 15 )); then
+            printf 'Android smoke: %s; cellular %s\n' "$stage" "$counts" >&3
+        fi
         sleep 1
     done
     return 1
 }
+sync_radios
 offline pre-install
 printf 'Android smoke: namespace lo only, no IPv4/IPv6 default; airplane mode on, Wi-Fi and cellular off\n' >&3
 pkg=com.carriez.flutter_hbb.qa15513
