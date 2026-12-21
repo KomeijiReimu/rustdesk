@@ -1,0 +1,64 @@
+name: Candidate Windows picture transport
+on:
+  push:
+    branches: [qa/check-15513]
+permissions:
+  contents: read
+jobs:
+  picture:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify isolated test overlay and candidate source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/tree.index"
+          git read-tree HEAD
+          git rm --cached -r -- qa15513 .github/workflows/qa15513-picture.yml
+          test "$(git write-tree)" = b074ed78ed1a553a722fb60f9091ca7529925127
+          echo 'Candidate e892fff080dc7999845ccbf5840172ab4f2915fa'
+      - name: Build the separate off-screen receiver using the production rendering header
+        run: ./qa15513/picture/build.ps1
+      - name: Compile the CM reader and Windows image transport; send and check six messages
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.75.0 --profile minimal
+          python - <<'PY'
+          from pathlib import Path
+          def extract(file, start, end, folder='src/privacy_mode'):
+              text = Path(folder, file + '.rs').read_text(encoding='utf-8')
+              assert text.count(start) == 1
+              return text[text.index(start):text.index(end, text.index(start))]
+          def save(name, data):
+              Path('qa15513/picture', name).write_text(data, encoding='utf-8')
+          save('qa-validate.rs', extract('screen_image', 'const MAX_PAYLOAD:', '#[derive(Default)]'))
+          save('qa-picture-read.rs', extract('preview_cm', 'fn read_picture()', 'impl<T: InvokeUiCM>'))
+          save('qa-message.rs', extract('win_topmost_window', 'const PAINTED_OWNER:', '\n') + '\n' +
+              extract('win_topmost_window', 'fn filter_visible_hwnds(', 'fn set_privacy_windows_visible('))
+          save('qa-shell.rs', extract('windows', '#[derive(Debug)]\npub(crate) struct UserShellNotReady;',
+              'pub fn run_exe_in_session(', 'src/platform'))
+          save('qa-launch.rs', extract('connection', 'async fn launch_cm_when_ready<T>(',
+              '#[cfg(not(any(target_os = "android", target_os = "ios")))]', 'src/server'))
+          PY
+          cat >> libs/base/Cargo.toml <<'EOF'
+
+          [[test]]
+          name = "qa_picture"
+          edition = "2021"
+          path = "../../qa15513/picture/transfer.rs"
+
+          [dev-dependencies]
+          winapi = { version = "0.3", features = ["winuser", "windef"] }
+          EOF
+          cargo +1.75.0 test --locked -p base --test qa_picture -- --nocapture | tee result.log
+          grep -F 'test result: ok. 2 passed; 0 failed;' result.log
+          grep -F 'Recovered the queued local picture after a delayed shell and fallback' result.log
