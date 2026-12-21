@@ -339,7 +339,6 @@ impl<T: InvokeUiSession> Remote<T> {
                         // on the original transports without changing relay settings.
                         allow_lan && pk.is_some() && !lc.force_relay && lc.other_server.is_none(),
                         &rendezvous_server,
-                        direct,
                     );
                     lc.lan_challenge = self
                         .lan_attempt

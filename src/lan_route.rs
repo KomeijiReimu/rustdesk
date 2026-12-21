@@ -186,7 +186,6 @@ pub(crate) struct Controller {
     root: sign::PublicKey,
     nonce: Bytes,
     scope: Scope,
-    compare_required: bool,
 }
 
 impl Controller {
@@ -195,7 +194,6 @@ impl Controller {
         key: &str,
         allowed: bool,
         server: &str,
-        compare_required: bool,
     ) -> Option<Self> {
         if !allowed || !eligible(peer) || key == config::RS_PUB_KEY {
             return None;
@@ -204,7 +202,6 @@ impl Controller {
             root: crate::get_rs_pk(key)?,
             nonce: rand::random::<[u8; 32]>().to_vec().into(),
             scope: Scope::new(server),
-            compare_required,
         })
     }
 
@@ -217,7 +214,7 @@ impl Controller {
         if !eligible(peer)
             || !self.scope.allowed()
             || offer.stage.enum_value() != Ok(Stage::OFFER)
-            || (self.compare_required && !offer.compare)
+            || !offer.compare
             || offer.endpoint.is_empty()
             || policy::verify(&self.root, &self.nonce, &offer.host_challenge, &offer.grant).is_err()
         {
@@ -256,16 +253,11 @@ impl Controller {
             return Ok(false);
         }
         send(peer, stage(Stage::READY)).await?;
-        let commit = if offer.compare {
-            peer.set_max_packet_length(SAMPLE_FRAME);
-            lan.channel.set_max_packet_length(SAMPLE_FRAME);
-            let commit = timeout(DECISION, echo_and_decide(peer, &mut lan.channel)).await??;
-            peer.set_max_packet_length(usize::MAX);
-            lan.channel.set_max_packet_length(usize::MAX);
-            commit
-        } else {
-            decision(timeout(DECISION, receive(peer)).await??, true)?
-        };
+        peer.set_max_packet_length(SAMPLE_FRAME);
+        lan.channel.set_max_packet_length(SAMPLE_FRAME);
+        let commit = timeout(DECISION, echo_and_decide(peer, &mut lan.channel)).await??;
+        peer.set_max_packet_length(usize::MAX);
+        lan.channel.set_max_packet_length(usize::MAX);
         if !commit {
             return Ok(false);
         }
@@ -330,6 +322,15 @@ async fn echo_and_decide(peer: &mut Stream, candidate: &mut Stream) -> ResultTyp
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) async fn measure(stream: &mut Stream, deadline: Instant) -> ResultType<Option<quality::Samples>> {
+    measure_series(stream, deadline, false).await
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn measure_series(
+    stream: &mut Stream,
+    deadline: Instant,
+    limit_writes: bool,
+) -> ResultType<Option<quality::Samples>> {
     use rand::RngCore;
 
     let mut times = [Duration::ZERO; quality::SIZES.len()];
@@ -341,7 +342,13 @@ pub(crate) async fn measure(stream: &mut Stream, deadline: Instant) -> ResultTyp
         if start >= deadline {
             return Ok(None);
         }
-        send(stream, sample(Stage::PROBE, payload.clone())).await?;
+        let write = send(stream, sample(Stage::PROBE, payload.clone()));
+        if limit_writes {
+            // Unlike a missing echo, an interrupted write makes the stream unusable.
+            timeout_at(deadline, write).await??;
+        } else {
+            write.await?;
+        }
         // Only one echo can be outstanding. Framed TCP and WebRTC retain
         // partial reads, and the remote-session loop ignores a late LanRoute.
         let Ok(reply) = timeout_at(deadline, receive(stream)).await else {
@@ -358,17 +365,19 @@ pub(crate) async fn measure(stream: &mut Stream, deadline: Instant) -> ResultTyp
 
 #[cfg(not(target_os = "ios"))]
 async fn compare(peer: &mut Stream, lan: &mut Candidate) -> ResultType<bool> {
-    let deadline = Instant::now() + Duration::from_millis(700);
+    // Leave a full COMMIT/ABORT write and network slack inside the READY window.
+    let start = Instant::now();
+    let cutoff = start + DECISION - PROBE;
+    let deadline = (start + Duration::from_millis(700)).min(cutoff);
     let candidate = &mut lan.channel;
     candidate.set_max_packet_length(SAMPLE_FRAME);
-    // A cancelled write here discards the candidate. On the existing stream
-    // only reads may expire recoverably; every write error propagates.
-    let Ok(Ok(Some(new))) = timeout_at(deadline, measure(candidate, deadline)).await else {
+    let Ok(Some(new)) = measure_series(candidate, deadline, true).await else {
         return Ok(false);
     };
     candidate.set_max_packet_length(usize::MAX);
+    let deadline = (Instant::now() + Duration::from_millis(1600)).min(cutoff);
     peer.set_max_packet_length(SAMPLE_FRAME);
-    let current = measure(peer, deadline).await?;
+    let current = measure_series(peer, deadline, true).await?;
     peer.set_max_packet_length(usize::MAX);
     Ok(current.is_some_and(|current| quality::prefer_candidate(current, new)))
 }
@@ -421,6 +430,7 @@ pub(crate) async fn upgrade(
 ) -> ResultType<Upgrade> {
     let client = &login.lan_challenge;
     if client.len() != 32
+        || !login.lan_quality
         || !eligible(peer)
         || !scope.allowed()
         || Config::get_option(keys::OPTION_WHITELIST)
@@ -455,7 +465,7 @@ pub(crate) async fn upgrade(
             endpoint,
             host_challenge: nonce.to_vec().into(),
             grant: grant.into(),
-            compare: login.lan_quality,
+            compare: true,
             ..stage(Stage::OFFER)
         },
     )
@@ -471,8 +481,9 @@ pub(crate) async fn upgrade(
                 .is_some()
             && policy::permitted()
             && scope.allowed()
-            && (!login.lan_quality
-                || (compare(peer, &mut lan).await? && policy::permitted() && scope.allowed()))
+            && compare(peer, &mut lan).await?
+            && policy::permitted()
+            && scope.allowed()
         {
             send(peer, stage(Stage::COMMIT)).await?;
             if network::tcp_socket(peer).is_none() {
@@ -516,9 +527,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn prefer_lan_over_slow_relay_but_keep_faster_tcp() -> ResultType<()> {
+        for (lan_ms, current_ms, switch) in [(5, 240, true), (50, 1, false)] {
+            let (mut host, mut client) = pair().await?;
+            let (channel, mut candidate) = pair().await?;
+            let mut lan = Candidate { channel };
+            let echo = async {
+                for (stream, ms) in [(&mut candidate, lan_ms), (&mut client, current_ms)] {
+                    for size in quality::SIZES {
+                        let mut echo = receive(stream).await?;
+                        assert_eq!(echo.lan_route().sample.len(), size);
+                        echo.mut_lan_route().stage = Stage::ECHO.into();
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        stream.send(&echo).await?;
+                    }
+                }
+                Ok(())
+            };
+            let (selected, ()) = timeout(DECISION, async {
+                tokio::try_join!(compare(&mut host, &mut lan), echo)
+            })
+            .await??;
+            assert_eq!(selected, switch);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn only_abort_is_valid_before_both_series_finish() -> ResultType<()> {
         let (mut host, mut client) = pair().await?;
-        let (_idle, mut candidate) = pair().await?;
+        let (channel, mut candidate) = pair().await?;
+        let mut lan = Candidate { channel };
+        assert!(!compare(&mut host, &mut lan).await?);
         send(&mut host, stage(Stage::ABORT)).await?;
         assert!(!timeout(PROBE, echo_and_decide(&mut client, &mut candidate)).await??);
         send(&mut host, stage(Stage::COMMIT)).await?;
@@ -551,8 +591,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn expired_measurement_leaves_one_framed_echo_and_consumes_abort() -> ResultType<()> {
         let (mut host, mut client) = pair().await?;
-        let deadline = Instant::now() + Duration::from_millis(100);
-        assert!(measure(&mut host, deadline).await?.is_none());
+        let (channel, mut candidate) = pair().await?;
+        let mut lan = Candidate { channel };
+        let (selected, complete) = timeout(DECISION, async {
+            tokio::try_join!(compare(&mut host, &mut lan), echo_samples(&mut candidate))
+        })
+        .await??;
+        assert!(complete && !selected);
         send(&mut host, stage(Stage::ABORT)).await?;
         assert!(!timeout(PROBE, echo_samples(&mut client)).await??);
         client.send(&Message::new()).await?;
