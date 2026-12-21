@@ -316,6 +316,8 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
                 Outcome::Failed
             }
             Some(Err(err)) => {
+                #[cfg(windows)]
+                if mode::win_topmost_window::entry_interrupted(&err) { return Outcome::Gone; }
                 hbb_common::throttled_log!(Duration::from_secs(10), warn, "Privacy activation failed: {err}");
                 #[cfg(windows)]
                 {
@@ -561,9 +563,9 @@ impl Connection<'_> {
                 self.report_protection("unknown", false, false);
             }
             Outcome::Closed(true) | Outcome::Gone => {
-                self.protection.intent.on = false;
                 self.clear_protection_pictures();
                 self.report_protection("off", false, false);
+                self.protection.intent.on = false;
             }
             #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
             Outcome::Picture(..) => unreachable!(),
@@ -642,6 +644,8 @@ mod tests {
         for check in ["active", "unknown", "partial", "retrying", "active", "image_failed"] {
             assert_eq!(state.legacy_reply(check, true), None);
         }
+        assert_eq!(state.legacy_reply("off", true), Some(Legacy::PrvOffByPeer));
+        assert_eq!(state.legacy_reply("starting", true), None);
         assert_eq!(state.legacy_reply("off", true), Some(Legacy::PrvOffByPeer));
         for check in ["starting", "login", "deferred", "unknown", "partial"] {
             assert_eq!(state.legacy_reply(check, true), None);
