@@ -45,6 +45,9 @@ class _Peer extends FfiModel {
 
 class _FakeFFI extends Fake implements FFI {
   @override
+  bool closed = false;
+
+  @override
   UuidValue get sessionId => _sessionId;
 
   @override

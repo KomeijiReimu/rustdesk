@@ -2311,6 +2311,15 @@ jobs:
         with:
           name: ${{ matrix.job.target }}
 
+      - name: Keep FFmpeg compatible with the Ubuntu 18.04 x64 build container
+        if: matrix.job.arch == 'x86_64'
+        run: |
+          # Host glibc redirects FFmpeg's fcntl to fcntl64 (glibc 2.28+). On x86_64
+          # fcntl already uses 64-bit offsets. Use the same archive for the cdylib and tests.
+          avutil="$VCPKG_ROOT/installed/x64-linux/lib/libavutil.a"
+          objcopy --redefine-sym fcntl64=fcntl "$avutil" "$avutil.compat"
+          mv "$avutil.compat" "$avutil"
+
       - name: Restore bridge files
         if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

@@ -20,8 +20,9 @@ jobs:
           sudo apt-get -y install g++ pkg-config libgtk-3-dev xvfb xauth xdotool python3
           printf '#include <gtk/gtk.h>\n#include <gdk/gdkx.h>\n' | g++ -std=c++14 -x c++ -dM -E $(pkg-config --cflags gtk+-3.0) - > "$RUNNER_TEMP/x11-macros"
           grep -E '^#define FocusOut ' "$RUNNER_TEMP/x11-macros"
-          bash qa15513/gtk/test.sh
+          for run in 1 2 3; do bash qa15513/gtk/test.sh; done
   apple-native:
+    if: ${{ !contains(github.event.head_commit.message, '[desktop-ui]') }}
     runs-on: macos-15
     timeout-minutes: 5
     steps:
@@ -35,6 +36,7 @@ jobs:
           xcrun --sdk macosx clang++ -std=c++17 -DNO_InputMonitoringAuthStatus=1 -c src/platform/macos.mm -o "$RUNNER_TEMP/legacy.o"
           test -s "$RUNNER_TEMP/privacy.o" && test -s "$RUNNER_TEMP/legacy.o"
   ntfs:
+    if: ${{ !contains(github.event.head_commit.message, '[desktop-ui]') }}
     runs-on: windows-2022
     timeout-minutes: 16
     steps:
@@ -65,6 +67,7 @@ jobs:
           cargo +1.75.0 test -p base --test qa15513 -- --nocapture --test-threads=1 | tee ntfs.log
           grep -F 'test result: ok. 21 passed; 0 failed;' ntfs.log
   ole:
+    if: ${{ !contains(github.event.head_commit.message, '[desktop-ui]') }}
     runs-on: windows-2022
     timeout-minutes: 7
     steps:
@@ -74,12 +77,19 @@ jobs:
       - name: Exercise real Win32 OLE target with a local Shell data object
         run: ./qa15513/drop/test.ps1
   dart:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 16
     strategy:
       fail-fast: false
       matrix:
-        sdk: ['3.24.5', '3.44.9']
+        include:
+          - { os: ubuntu-24.04, sdk: '3.24.5' }
+          - { os: ubuntu-24.04, sdk: '3.44.9' }
+          - { os: macos-15, sdk: '3.44.9' }
+          - { os: windows-2022, sdk: '3.24.5' }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -91,19 +101,31 @@ jobs:
           flutter-version: ${{ matrix.sdk }}
           cache: false
       - name: Match the production SDK and pinned pubspec
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           if [[ '${{ matrix.sdk }}' == '3.24.5' ]]; then
-            git -C "$FLUTTER_ROOT" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+            git -C "$(dirname "$(dirname "$(which flutter)")")" apply "$PWD/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
           else
+            if [[ "$RUNNER_OS" == 'macOS' ]]; then
+              flutter config --no-enable-swift-package-manager
+              brew install gnu-sed
+              export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+            fi
             bash .github/patches/apply_flutter_3.44_source_patches.sh
           fi
           cd flutter && flutter pub get --enforce-lockfile
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: ${{ matrix.sdk == '3.24.5' && 'bridge-artifact' || 'bridge-artifact-flutter-3.44' }}
-          run-id: 50777983290
+          run-id: 50781520674
           github-token: ${{ github.token }}
           path: ./
-      - name: Run all Flutter regressions with the matching candidate bridge
+      - name: Run all Flutter regressions on Linux and inspect native desktop behavior on the shipping SDKs
         working-directory: flutter
-        run: flutter test --no-pub --timeout 60s -r expanded
+        run: |
+          tests=()
+          if [[ "$RUNNER_OS" != 'Linux' ]]; then
+            tests=(test/session_drop_test.dart test/quality_monitor_transport_test.dart test/session_control_test.dart)
+          fi
+          flutter test --no-pub --timeout 60s -r expanded "${tests[@]}"

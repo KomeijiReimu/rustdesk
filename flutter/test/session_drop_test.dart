@@ -18,7 +18,7 @@ import 'package:flutter_hbb/models/model.dart'
     show CanvasModel, Display, FFI, FfiModel;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart' show Client, ServerModel;
-import 'package:flutter_test/flutter_test.dart' hide isLinux;
+import 'package:flutter_test/flutter_test.dart' hide isLinux, isWindows;
 import 'package:path/path.dart' as path;
 
 class _Binding extends Fake implements RustdeskImpl {
@@ -234,7 +234,10 @@ void main() {
     ]);
   });
 
-  testWidgets('a native drop sends once without showing or resizing the CM',
+  final cmDropSupported = isWindows || isLinux;
+  testWidgets(cmDropSupported
+      ? 'a native drop sends once without showing or resizing the CM'
+      : 'an unsupported CM rejects the drop without opening a native window',
       (tester) async {
     const wm = MethodChannel('window_manager');
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -273,6 +276,8 @@ void main() {
       model.addConnection({'client': jsonEncode(client.toJson())});
     }
 
+    // Isolate drop requests from the ordinary CM startup reveal on macOS.
+    if (!cmDropSupported) model.hideCm = true;
     connect(7);
     await tester.pump();
     model.hideCm = false;
@@ -283,6 +288,12 @@ void main() {
     model.onSessionDrag(drag);
     await tester.pump();
     expect(cm.dialogManager.hasOpenDialogs.value, isFalse);
+    if (!cmDropSupported) {
+      expect(model.sessionDropBarActive, isFalse);
+      expect(calls, ['minimize']);
+      expect(bridge.cmDrops.single, [7, 'unavailable', _offer['offer'], []]);
+      return;
+    }
     final files = [path.absolute('local file.txt'), path.absolute('folder')];
     final drop = {'token': _offer['offer'], 'paths': files, 'droppedAt': '70123'};
     expect(await _barEvent(tester, 'drop', {...drop, 'token': '1'}), isFalse);
@@ -299,7 +310,9 @@ void main() {
     expect(model.sessionDropBarActive, isFalse);
   });
 
-  testWidgets('legacy show restores the CM and requires a separate local Send',
+  testWidgets(cmDropSupported
+      ? 'legacy show restores the CM and requires a separate local Send'
+      : 'an unsupported CM rejects legacy show without restoring or sending',
       (tester) async {
     const wm = MethodChannel('window_manager');
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -328,6 +341,7 @@ void main() {
       navigatorKey: globalKey,
       home: const Scaffold(),
     ));
+    if (!cmDropSupported) model.hideCm = true;
     for (final id in [7, 8]) {
       final client = Client(id, true, false, false, 'A', 'peer$id', true, false, false)
         ..file = true
@@ -357,6 +371,15 @@ void main() {
     bridge.cmDrops.clear();
     visible = true;
     minimized = true;
+    if (!cmDropSupported) {
+      unawaited(show());
+      await tester.pump(const Duration(seconds: 4));
+      expect(minimized, isTrue);
+      expect(cm.dialogManager.hasOpenDialogs.value, isFalse);
+      expect(find.text('Drop files to send to peer7'), findsNothing);
+      expect(bridge.cmDrops.single, [7, 'unavailable', '', []]);
+      return;
+    }
     final files = [path.absolute('report.txt')];
     for (final (local, state) in const [
       (false, AppLifecycleState.resumed),
@@ -390,7 +413,9 @@ void main() {
     expect(bridge.cmDrops.single, [7, 'send', '', files]);
   });
 
-  testWidgets('late native replies and stale drag ends cannot rebind a drop',
+  testWidgets(cmDropSupported
+      ? 'late native replies and stale drag ends cannot rebind a drop'
+      : 'drag end after an unsupported request does not contact the native bar',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     final previous = desktopType;
@@ -432,6 +457,12 @@ void main() {
     await tester.pump();
     drag('1', state: 'drag_end');
     await tester.pump();
+    if (!cmDropSupported) {
+      expect(calls, isEmpty);
+      expect(model.sessionDropBarActive, isFalse);
+      expect(bridge.cmDrops.single, [7, 'unavailable', '1', []]);
+      return;
+    }
     expect(calls, ['show:1', 'hide:1']);
     drag('2');
     drag('1', state: 'drag_end');
