@@ -1,0 +1,89 @@
+name: Candidate isolated X11 and loopback QA
+on:
+  push:
+    branches: [qa/check-15513-linux]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Confirm candidate tree before adding test-only modules
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/content.index"
+          git read-tree HEAD
+          git rm --cached -r -- qa15513 .github/workflows/qa15513-linux.yml
+          test "$(git write-tree)" = a01b24152e5062deb6b86fbf17033b8994d30e60
+          echo 'Candidate 3b4c9e3df72945a4d916cb957d41b0d4f177c4cb'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          run-id: 50794234309
+          github-token: ${{ github.token }}
+          path: ./
+      - name: Prepare hosted X11 and build dependencies
+        run: |
+          sudo apt-get -y update
+          sudo apt-get install -y clang cmake gcc g++ libasound2-dev libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev \
+            libva-dev libvdpau-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxdo-dev libxfixes-dev libayatana-appindicator3-dev nasm xvfb xauth xfonts-base xinput
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+      - name: Compile instrumented tests against the generated bridge
+        run: |
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"
+          cat qa15513/shield.rs >> src/privacy_mode/linux/screen.rs
+          cat qa15513/loopback.rs >> src/lan_route.rs
+          cat qa15513/discovery.rs >> src/common/api_backoff.rs
+          printf '\n#[cfg(test)] pub(crate) fn qa_driver_guard() -> std::sync::MutexGuard<\x27static, Option<Box<dyn PrivacyMode>>> { PRIVACY_MODE.lock().unwrap() }\n' >> src/privacy_mode.rs
+          cat qa15513/latency.rs >> src/server/connection/protection.rs
+          cat qa15513/service.rs >> src/platform/linux/server_session.rs
+          cat qa15513/enospc.rs >> src/session_drop/receive.rs
+          echo '#[cfg(test)] pub(crate) fn qa_publish(owner: Option<(i32, String)>) { *DISPLAY_OWNER.lock().unwrap() = owner; }' >> src/privacy_mode.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('src/server/connection/protection.rs')
+          data = source.read_text()
+          for old, new in [('#[cfg(windows)]\npub(super) async fn restore_idle_displays()', '#[cfg(test)]\npub(super) async fn restore_idle_displays()'),
+                           ('super::display_service::restore_resolutions()', 'qa_display::restore_resolutions()'),
+                           ('crate::virtual_display_manager::reset_all()', 'qa_display::reset_all()')]:
+              assert data.count(old) == 1
+              data = data.replace(old, new)
+          source.write_text(data + '\n' + Path('qa15513/reconnect.rs').read_text())
+          PY
+          cargo test --locked -p rustdesk --lib --features flutter --no-run
+      - name: Check X11 pixels, input, service handover, reconnects, disk full, deadlines and API attempts
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY
+          export XDG_SESSION_TYPE=x11
+          export QA_LIMITED_VOLUME="$RUNNER_TEMP/qa-limited"
+          mkdir -m 700 "$QA_LIMITED_VOLUME"
+          sudo -n mount -t tmpfs -o "size=4M,nodev,nosuid,noexec,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$QA_LIMITED_VOLUME"
+          trap 'sudo -n umount "$QA_LIMITED_VOLUME"' EXIT
+          test "$(findmnt -n -o FSTYPE -M "$QA_LIMITED_VOLUME")" = tmpfs
+          xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp +extension Composite' bash -ec '
+            xinput list
+            cargo test --offline --locked -p rustdesk --lib --features flutter -- qa15513_ --nocapture --test-threads=1
+          ' | tee "$RUNNER_TEMP/desktop.log"
+          grep -F 'test result: ok. 8 passed; 0 failed;' "$RUNNER_TEMP/desktop.log"
