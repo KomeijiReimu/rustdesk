@@ -1,0 +1,65 @@
+name: macOS native library checks on Intel
+on:
+  push:
+    branches: [qa/check-15513-core-mac]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  core:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: macos-26-intel
+    timeout-minutes: 135
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      VCPKG_CMAKE_VERSION: '4.3.0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+          ref: 2a8c0babf43b60d303ff1c79eac86ba583766529
+      - name: Select the same SDK and assembler as the x64 build
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = 2a8c0babf43b60d303ff1c79eac86ba583766529
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          lib=$(dirname "$(xcrun --sdk macosx --find clang)")/../lib
+          test -r "$lib/libclang.dylib"
+          printf 'LIBCLANG_PATH=%s\nSDKROOT=%s\nCC=/usr/bin/clang\nCXX=/usr/bin/clang++\n' "$lib" "$sdk" >> "$GITHUB_ENV"
+          command -v pkg-config || brew install pkg-config
+          curl -fsSL --retry 3 https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip -o nasm.zip
+          echo '0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm.zip' | shasum -a 256 -c -
+          unzip -oq nasm.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+      - name: Restore verified native bridge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17450475978/zip > "$RUNNER_TEMP/bridge.zip"
+          echo "f0ce019b178c77cc0f8771a58856a074f5c4c51abb3102c446504927b9fa5bb5  $RUNNER_TEMP/bridge.zip" | shasum -a 256 -c -
+          unzip -qo "$RUNNER_TEMP/bridge.zip"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.81'
+          targets: x86_64-apple-darwin
+          components: rustfmt
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+      - run: '"$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"'
+      - name: Exercise the same core features as the ARM job, on Intel hardware
+        run: |
+          set -euo pipefail
+          export MACOSX_DEPLOYMENT_TARGET=12.3
+          sed -i -e 's/osx_minimum_system_version = ".*"/osx_minimum_system_version = "12.3"/' Cargo.toml
+          features=$(./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --print-features)
+          echo "$features"
+          cargo test --locked --release --lib --features "$features"
+          cargo test --locked --release -p clipboard --features unix-file-copy-paste
