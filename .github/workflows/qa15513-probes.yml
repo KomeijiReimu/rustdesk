@@ -13,20 +13,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [30, 35]
+        include:
+          - { api: 30, baseline: 1 }
+          - { api: 30, baseline: 0 }
+          - { api: 34, baseline: 0 }
     env:
       QA_ANDROID_API: ${{ matrix.api }}
+      QA_ANDROID_BASELINE: ${{ matrix.baseline }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: matrix.baseline == 0
         with:
           name: candidate-1.5.5-13-android-arm64-qa
           run-id: 50781520674
           github-token: ${{ github.token }}
           path: candidate
       - name: Bind APK to source and expected application identity
+        if: matrix.baseline == 0
         working-directory: candidate
         run: |
           set -euo pipefail
@@ -35,6 +41,16 @@ jobs:
           echo "4b3b934d9fc0ff4c6e962e60b269fdc55f8741ba096449567d8194c6f741fdcb  $apk" | sha256sum -c -
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | grep -F "package: name='com.carriez.flutter_hbb.qa15513' versionCode='1050513' versionName='1.5.5-13'"
+          echo "SMOKE_APK=candidate/$apk" >> "$GITHUB_ENV"
+      - name: Bind the 1.5.5-12 reference to the original published arm64 package
+        if: matrix.baseline == 1
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 'https://github.com/KomeijiReimu/rustdesk/releases/download/1.5.5-12/rustdesk-1.5.5-aarch64.apk' -o previous.apk
+          echo 'f1730778823ee0387cc21e7260fb89081f5ee4406fc06d0f840813bc511742f7  previous.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify previous.apk
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging previous.apk | grep -F "package: name='com.carriez.flutter_hbb' "
+          echo 'SMOKE_APK=previous.apk' >> "$GITHUB_ENV"
       - name: Prepare KVM and a disposable image before disconnecting
         run: |
           set -euo pipefail
@@ -46,4 +62,4 @@ jobs:
         timeout-minutes: 9
         env:
           QA_RUNNER_ENV: ${{ runner.environment }}
-        run: bash qa15513/android-smoke.sh candidate/rustdesk-1.5.5-13-arm64-v8a-qa.apk
+        run: bash qa15513/android-smoke.sh "$SMOKE_APK"

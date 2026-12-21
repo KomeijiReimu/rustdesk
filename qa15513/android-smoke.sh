@@ -12,6 +12,12 @@ apk=$(realpath -- "$1")
 export ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 export QA_ANDROID_API=${QA_ANDROID_API:-30}
 case $QA_ANDROID_API in 30|34|35) ;; *) die 'expected API 30, 34 or 35' ;; esac
+export QA_ANDROID_BASELINE=${QA_ANDROID_BASELINE-0}
+case $QA_ANDROID_BASELINE in
+    0) pkg=com.carriez.flutter_hbb.qa15513 ;;
+    1) pkg=com.carriez.flutter_hbb ;;
+    *) die 'QA_ANDROID_BASELINE must be 0 or 1' ;;
+esac
 image="system-images;android-$QA_ANDROID_API;google_apis;x86_64"
 emulator=$ANDROID_HOME/emulator/emulator
 adb=$ANDROID_HOME/platform-tools/adb
@@ -26,7 +32,7 @@ if [[ ! ${QA_SMOKE_HOME:-} ]]; then
     trap 'rm -rf -- "$QA_SMOKE_HOME"' EXIT
     # Only create namespaces as root. ADB, emulator and APK all stay inside;
     # exiting PID 1 also kills any surviving emulator/ADB children.
-    sudo -n --preserve-env=GITHUB_ACTIONS,QA_RUNNER_ENV,RUNNER_OS,RUNNER_ARCH,ImageOS,ANDROID_HOME,QA_SMOKE_HOME,JAVA_HOME,QA_ANDROID_API \
+    sudo -n --preserve-env=GITHUB_ACTIONS,QA_RUNNER_ENV,RUNNER_OS,RUNNER_ARCH,ImageOS,ANDROID_HOME,QA_SMOKE_HOME,JAVA_HOME,QA_ANDROID_API,QA_ANDROID_BASELINE \
         unshare --net --pid --fork --kill-child --mount-proc /bin/bash -ec '
             ip link set lo up
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups --no-new-privs /bin/bash "$@"
@@ -195,7 +201,6 @@ offline() {
 sync_radios
 offline pre-install
 printf 'Android smoke: namespace lo only, no IPv4/IPv6 default; airplane mode on, Wi-Fi and cellular off\n' >&3
-pkg=com.carriez.flutter_hbb.qa15513
 # Only allow fixed evidence labels, known symbols and validated app stack frames
 # out of this collector. In particular, never copy exception messages or IDs.
 diagnose() {
@@ -216,7 +221,7 @@ def belongs(name):
     return name == pkg or name.startswith(pkg + ':')
 
 pids = {observed} if observed.isdecimal() else set()
-reporters, starts, records = set(), set(), []
+starts, records = set(), []
 for line in read('shell', 'ps', '-A', '-o', 'PID,NAME').splitlines():
     fields = line.split()
     if len(fields) == 2 and belongs(fields[1]):
@@ -263,16 +268,74 @@ for line in logs.splitlines():
                 evidence.add('launched-process-name-differs')
     if tag == 'AndroidRuntime' and msg.startswith('Process: ' + pkg + ','):
         pids.add(source)
-    if tag == 'DEBUG' and ('>>> ' + pkg + ' <<<' in msg or msg == 'Cmdline: ' + pkg):
-        reporters.add(source)
-    records.append((source, tag, msg))
+    if tag != 'DEBUG':
+        records.append((source, msg))
 if len(starts) > 1:
     evidence.add('multiple-main-process-starts')
 
-# A fatal tombstone is emitted by a different process. Include only a reporter
-# whose header identified this app, not a system-wide search for errors.
-text = '\n'.join(msg for source, tag, msg in records if source in pids or
-                 (tag == 'DEBUG' and source in reporters))
+# Bind each crash-buffer report to the exact process header, not just to a
+# matching substring or reporter PID. Reset on a new report or process.
+active, tombstones = {}, []
+for line in read('logcat', '-d', '-b', 'crash', '-v', 'brief', 'DEBUG:F', '*:S').splitlines():
+    entry = re.fullmatch(r'F/DEBUG\s*\(\s*([0-9]+)\):\s*(.*)', line)
+    if not entry:
+        continue
+    source, msg = entry.groups()
+    if msg.startswith(('*** ***', 'Cmdline:', 'pid:')):
+        active.pop(source, None)
+        header = re.fullmatch(r'pid:\s*([0-9]+),\s*tid:\s*[0-9]+,.*>>>\s*(\S+)\s*<<<\s*', msg)
+        if header and header[2] == pkg and (not pids or header[1] in pids):
+            active[source] = []
+            tombstones.append(active[source])
+    elif source in active:
+        active[source].append(msg)
+
+modules = {'libndk_translation.so', 'libhoudini.so', 'libnativebridge.so', 'libflutter.so',
+           'libapp.so', 'librustdesk.so', 'libvulkan.so', 'libEGL.so', 'libGLESv2.so',
+           'libart.so', 'libc.so', 'libc++_shared.so', 'libdl.so', 'libm.so', 'linker64'}
+for report in tombstones:
+    # Only debuggerd backtrace PCs are module-relative. Never print registers,
+    # fault addresses, symbol names, build IDs, file paths or unknown modules.
+    frames, top, tracing = [], 'unknown', False
+    for msg in report:
+        if msg.rstrip() == 'backtrace:':
+            tracing = True
+            continue
+        if not tracing:
+            continue
+        frame = re.fullmatch(r'#([0-9]{2,3})\s+pc\s+([0-9a-fA-F]{1,16})\s+(\S+)(?:\s.*)?', msg)
+        if not frame:
+            break
+        number, offset = int(frame[1]), int(frame[2], 16)
+        module = frame[3].rsplit('/', 1)[-1].rsplit('!', 1)[-1]
+        if number >= 16 or offset > 0xffffffff or module not in modules:
+            continue
+        if number == 0:
+            top = 'yes' if module in ('libndk_translation.so', 'libhoudini.so') else 'no'
+        frames.append(f'#{number:02d} {module} pc+0x{offset:x}')
+    print('Android smoke: app tombstone frame-0-in-translator=' + top + '; ' +
+          (', '.join(frames) or 'no allowlisted relative PCs'))
+    for code in ('ILL_ILLOPC', 'ILL_ILLOPN', 'ILL_ILLADR', 'ILL_ILLTRP', 'ILL_PRVOPC', 'ILL_PRVREG', 'ILL_COPROC', 'ILL_BADSTK'):
+        if any(msg.startswith('signal 4 (SIGILL)') and '(' + code + ')' in msg for msg in report):
+            evidence.add('SIGILL:' + code)
+
+if not tombstones and 'exit:native-crash' in evidence:
+    evidence.add('app-tombstone-unavailable')
+app_text = '\n'.join(msg for source, msg in records if source in pids)
+text = app_text + ''.join('\n' + msg for report in tombstones for msg in report)
+# A SIGILL alone does not identify a missing CPU feature. Only classify
+# unsupported operations if an explicit diagnostic names the operation.
+unsupported = {
+    'instruction': r'instruction|opcode', 'syscall': r'syscall|system call',
+    'CPU-feature': r'cpu (?:feature|extension)|isa extension', 'ABI': r'abi|architecture',
+    'relocation': r'relocation', 'signal': r'signal', 'ioctl': r'ioctl',
+}
+for kind, words in unsupported.items():
+    if re.search(r'\b(?:unsupported|unimplemented) (?:arm64 |aarch64 )?(?:' + words +
+                 r')\b|\b(?:' + words + r')\b.{0,48}\b(?:not supported|unsupported|not implemented)\b', text, re.I):
+        evidence.add('unsupported:' + kind)
+if tombstones and 'SIGILL' in text and not any(label.startswith('unsupported:') for label in evidence):
+    evidence.add('unsupported:undetermined')
 patterns = {
     'bridge-rejection': r'(ndk.translation|native.?bridge|arm64|aarch64).{0,100}(unsupported|not supported|failed|cannot|incompatible)|unsupported (abi|instruction)',
     'bridge-stack-frame': r'#\d+\s+pc\s+.*libndk_translation\.so',
@@ -290,14 +353,12 @@ patterns = {
 for label, pattern in patterns.items():
     if re.search(pattern, text, re.I):
         evidence.add(label)
-for symbol in ('SIGILL', 'SIGSEGV', 'SIGABRT', 'SIGBUS', 'SIGTRAP', 'SIGFPE', 'SIGKILL', 'SIGSYS',
-               'libndk_translation.so', 'libnativebridge.so', 'libflutter.so', 'libapp.so', 'librustdesk.so',
-               'libvulkan.so', 'libEGL.so', 'libGLESv2.so', 'libart.so', 'libc.so', 'libc++_shared.so'):
+for symbol in ('SIGILL', 'SIGSEGV', 'SIGABRT', 'SIGBUS', 'SIGTRAP', 'SIGFPE', 'SIGKILL', 'SIGSYS', *modules):
     if symbol in text:
         evidence.add(symbol)
-for name in re.findall(r'^(?:Caused by: )?((?:java|android|androidx|kotlin|io\.flutter)\.[A-Za-z0-9_$.]{1,100}(?:Exception|Error))(?=:|$)', text, re.M):
+for name in re.findall(r'^(?:Caused by: )?((?:java|android|androidx|kotlin|io\.flutter)\.[A-Za-z0-9_$.]{1,100}(?:Exception|Error))(?=:|$)', app_text, re.M):
     evidence.add('exception:' + name)
-for name, number in re.findall(r'^at (com\.carriez\.flutter_hbb\.[A-Za-z_$][A-Za-z0-9_$]{0,75})\.[\w$<>]+\([\w$]+\.(?:kt|java):(\d{1,6})\)$', text, re.M):
+for name, number in re.findall(r'^at (com\.carriez\.flutter_hbb\.[A-Za-z_$][A-Za-z0-9_$]{0,75})\.[\w$<>]+\([\w$]+\.(?:kt|java):(\d{1,6})\)$', app_text, re.M):
     evidence.add('frame:' + name + ':' + number)
 print('Android smoke: evidence (not a diagnosis): ' + (', '.join(sorted(evidence)) or 'no matching evidence'))
 PY
