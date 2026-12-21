@@ -96,6 +96,10 @@ pub(crate) fn waiting_for_login(err: &anyhow::Error) -> bool {
     )
 }
 
+pub(crate) fn waiting_for_desktop(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<OpenError>(), Some(OpenError::DesktopNotReady))
+}
+
 fn token_error(code: i32, prelogin: Option<bool>) -> anyhow::Error {
     // The existing token helper reports ERROR_INVALID_PARAMETER when there
     // is no user shell yet. Never treat access denial as a login transition.
@@ -931,7 +935,13 @@ mod tests {
     #[test]
     fn desktop_transition_or_confirmed_broker_exit_permit_retry() {
         assert!(retryable_open_error(&OpenError::NoActiveConsole.into()));
-        assert!(retryable_open_error(&OpenError::DesktopNotReady.into()));
+        let locked = anyhow::Error::from(OpenError::DesktopNotReady);
+        assert!(retryable_open_error(&locked));
+        assert!(waiting_for_desktop(&locked));
+        assert!(!waiting_for_login(&locked));
+        assert!(!waiting_for_desktop(&OpenError::NoActiveConsole.into()));
+        assert!(!waiting_for_desktop(&token_error(5, Some(false))));
+        assert!(!waiting_for_desktop(&token_error(1008, Some(true))));
         for exited in [false, true] {
             let error = OpenError::CoverageTimeout {
                 pid: 123,
