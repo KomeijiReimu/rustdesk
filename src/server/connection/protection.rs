@@ -218,11 +218,36 @@ fn verify(id: i32, key: String) -> Outcome {
     }
 }
 
+// Serialize display changes, not the network loops. A close only needs the
+// platform owner lock, never a pending service or driver probe.
+static CHANGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+#[cfg(windows)]
+pub(super) async fn restore_idle_displays() {
+    fn idle() -> bool {
+        !mode::is_in_privacy_mode()
+            && !AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_type == AuthConnType::Remote)
+    }
+
+    let Ok(permit) = CHANGES.acquire().await else { return; };
+    if let Err(error) = task::spawn_blocking(move || {
+        // A successor can register while this job waits or restores resolutions.
+        // Keep its cover from starting until the last wildcard unplug is done.
+        let _permit = permit;
+        if !idle() { return; }
+        super::display_service::restore_resolutions();
+        if idle() {
+            if let Err(error) = crate::virtual_display_manager::reset_all() {
+                log::warn!("Failed to reset idle virtual displays: {error}");
+            }
+        }
+    }).await {
+        log::warn!("Display cleanup worker failed: {error}");
+    }
+}
+
 async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, display: usize,
     cancelled: Arc<AtomicBool>) -> Outcome {
-    // Serialize activation and rollback, not the network loops. A close only
-    // needs the platform owner lock, never a pending service or driver probe.
-    static CHANGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     if work == Work::Check {
         return task::spawn_blocking(move || verify(id, request.impl_key)).await.unwrap_or(Outcome::Failed);
     }
