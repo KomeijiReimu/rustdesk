@@ -22,11 +22,7 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn open() -> ResultType<Self> {
-        Self::open_on(None)
-    }
-
-    pub(super) fn open_on(parent: Option<(&str, i32)>) -> ResultType<Self> {
+    pub(super) fn open_on(parent: Option<(&str, i32)>, check: &dyn Fn() -> ResultType<()>) -> ResultType<Self> {
         let (conn, screen) = RustConnection::connect(parent.map(|(display, _)| display))?;
         if let Some((_, pid)) = parent {
             ensure!(super::guest::xorg_pid(&conn)? == pid, "X server changed");
@@ -125,6 +121,7 @@ impl Input {
                     XIEventMask::default()
                 }
             };
+            check()?;
             let reply = conn
                 .xinput_xi_grab_device(
                     root,

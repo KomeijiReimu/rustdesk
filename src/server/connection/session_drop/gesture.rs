@@ -30,7 +30,25 @@ struct Press {
     admission: u64,
     started: Instant,
     token: u64,
-    released: Option<Instant>,
+    released: Option<u64>,
+}
+
+// Shared with the native CM drop target on the same host. Neither wall-clock
+// corrections nor a delayed method channel/IPC dispatch can change this pair.
+fn monotonic_millis() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        Some(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use hbb_common::libc;
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+            return None;
+        }
+        Some(ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000)
+    }
 }
 
 impl Gestures {
@@ -54,9 +72,10 @@ impl Press {
             && self.started.elapsed() < Duration::from_secs(120)
     }
 
-    fn claim(&self, token: u64, admission: u64) -> bool {
+    fn claim(&self, token: u64, admission: u64, dropped_at: u64, now: u64) -> bool {
         token != 0 && self.token == token && self.valid(admission)
-            && self.released.is_some_and(|at| at.elapsed() < Duration::from_millis(900))
+            && dropped_at != 0 && dropped_at <= now
+            && self.released.is_some_and(|at| (at..at.saturating_add(900)).contains(&dropped_at))
     }
 
     fn mouse(&mut self, kind: i32, button: i32) {
@@ -64,7 +83,11 @@ impl Press {
             self.pressed = button == MOUSE_BUTTON_LEFT;
             self.released = None;
         } else if kind == MOUSE_TYPE_UP {
-            self.released = (self.pressed && button == MOUSE_BUTTON_LEFT).then(Instant::now);
+            self.released = if self.pressed && button == MOUSE_BUTTON_LEFT {
+                monotonic_millis()
+            } else {
+                None
+            };
             self.pressed = false;
         }
     }
@@ -132,21 +155,22 @@ impl Connection<'_> {
 
     // The CM claims only after its native file target has actually received a
     // drop. The server never receives paths and the peer never sees this token.
-    pub(in crate::server::connection) fn claim_drop_gesture(&mut self, token: u64) {
+    // A stale callback is ignored; only a failed *current* claim ends the
+    // controller's prompt, so it doesn't wait for the two-minute timeout.
+    pub(in crate::server::connection) fn claim_drop_gesture(&mut self, token: u64, dropped_at: u64) -> bool {
         let Some(press) = &self.session_drop.gestures.pending else {
-            return;
+            return true;
         };
         if press.token != token || token == 0 {
-            return;
+            return true;
         }
         if !self.can_drag_out()
-            || !self
-                .drop_admission()
-                .is_some_and(|id| press.claim(token, id))
+            || !self.drop_admission().zip(monotonic_millis())
+                .is_some_and(|(id, now)| press.claim(token, id, dropped_at, now))
             || !interactive()
         {
             self.end_drop_gesture();
-            return;
+            return false;
         }
         self.session_drop.gestures.granted = Some((token, press.admission, Instant::now()));
         self.session_drop.gestures.pending = None;
@@ -154,6 +178,7 @@ impl Connection<'_> {
             token,
             phase: DropGesture::Grant,
         });
+        true
     }
 
     pub(super) fn bind_drop_offer(&mut self, frame: &mut FileDrag, peer: bool) -> bool {
@@ -234,7 +259,9 @@ mod tests {
             });
             gestures.pointer(&point(MOUSE_TYPE_DOWN, 1, 1));
             gestures.pointer(&point(MOUSE_TYPE_UP, 100, 1));
-            assert!(!gestures.pending.as_ref().unwrap().claim(admission, admission + 1));
+            let press = gestures.pending.as_ref().unwrap();
+            let released = press.released.unwrap();
+            assert!(!press.claim(admission, admission + 1, released, released));
             assert_eq!(gestures.cancel(), Some(admission));
             gestures.pointer(&point(MOUSE_TYPE_UP, 100, 1));
             assert!(gestures.cancel().is_none());
@@ -250,16 +277,25 @@ mod tests {
             token: 14,
             released: None,
         };
-        assert!(!press.claim(14, 42));
+        assert!(!press.claim(14, 42, 100, 100));
         press.mouse(MOUSE_TYPE_UP, MOUSE_BUTTON_LEFT);
-        assert!(!press.claim(14, 42));
+        assert!(!press.claim(14, 42, 100, 100));
         press.mouse(MOUSE_TYPE_DOWN, MOUSE_BUTTON_LEFT);
-        assert!(!press.claim(14, 42));
+        assert!(!press.claim(14, 42, 100, 100));
         press.mouse(MOUSE_TYPE_UP, MOUSE_BUTTON_LEFT);
-        assert!(press.claim(14, 42));
-        assert!(!press.claim(15, 42));
-        assert!(!press.claim(14, 43));
-        press.released = Some(Instant::now() - Duration::from_secs(2));
-        assert!(!press.claim(14, 42));
+        let at = press.released.unwrap();
+        assert!(press.claim(14, 42, at, at));
+        // Two seconds of queueing must not invalidate an immediate drop.
+        assert!(press.claim(14, 42, at + 5, at + 2000));
+        assert!(!press.claim(15, 42, at, at));
+        assert!(!press.claim(14, 43, at, at));
+        assert!(!press.claim(14, 42, at - 1, at));
+        assert!(!press.claim(14, 42, at + 900, at + 2000));
+        assert!(!press.claim(14, 42, at + 50, at));
+        press.mouse(MOUSE_TYPE_DOWN, MOUSE_BUTTON_LEFT);
+        assert!(!press.claim(14, 42, at, at));
+        press.released = Some(at);
+        press.started -= Duration::from_secs(120);
+        assert!(!press.claim(14, 42, at, at));
     }
 }

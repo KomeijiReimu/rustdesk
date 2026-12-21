@@ -11,7 +11,7 @@ use hbb_common::{anyhow::anyhow, bail, lazy_static, tokio::sync::oneshot, Result
 use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
 };
 
 #[cfg(windows)]
@@ -265,9 +265,17 @@ pub(crate) fn get_supported_impl(impl_key: &str) -> String {
 }
 
 #[cfg(windows)]
+pub(crate) fn release_prepared_display(index: u32) {
+    if let Err(error) = crate::virtual_display_manager::plug_out_monitor(index as i32, false, false) {
+        hbb_common::log::warn!("Cancelled privacy display cleanup failed: {error}");
+    }
+}
+
+#[cfg(windows)]
 pub fn prepare_virtual_display(
     impl_key: &str,
     conn_id: i32,
+    cancelled: Arc<AtomicBool>,
 ) -> ResultType<Option<oneshot::Receiver<ResultType<Option<u32>>>>> {
     const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
     if impl_key != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
@@ -284,15 +292,17 @@ pub fn prepare_virtual_display(
         .spawn(move || {
             let result =
                 crate::virtual_display_manager::amyuni_idd::prepare_privacy_monitor(|| {
-                    tx.is_closed()
+                    tx.is_closed() || cancelled.load(Ordering::Acquire)
                 });
-            if let Err(Err(error)) = tx.send(result) {
-                hbb_common::throttled_log!(
+            match tx.send(result) {
+                Err(Ok(Some(index))) => release_prepared_display(index),
+                Err(Err(error)) => hbb_common::throttled_log!(
                     LOG_INTERVAL,
                     debug,
                     "Privacy mode preparation ended after cancellation: {}",
                     error
-                );
+                ),
+                _ => {}
             }
         })?;
     Ok(Some(rx))
@@ -301,18 +311,20 @@ pub fn prepare_virtual_display(
 pub async fn turn_on_privacy(
     impl_key: &str,
     conn_id: i32,
+    cancelled: Arc<AtomicBool>,
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     {
-        return Some(linux::activate(conn_id).await);
+        return Some(linux::activate(conn_id, cancelled).await);
     }
     #[cfg(not(all(target_os = "linux", feature = "flutter")))]
     {
         turn_on_privacy_async(
             impl_key.to_string(),
             conn_id,
+            cancelled,
             #[cfg(windows)]
             prepared_display,
             #[cfg(windows)]
@@ -326,6 +338,7 @@ pub async fn turn_on_privacy(
 async fn turn_on_privacy_async(
     impl_key: String,
     conn_id: i32,
+    cancelled: Arc<AtomicBool>,
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
@@ -334,6 +347,7 @@ async fn turn_on_privacy_async(
         let res = turn_on_privacy_sync(
             &impl_key,
             conn_id,
+            &cancelled,
             #[cfg(windows)]
             prepared_display,
             #[cfg(windows)]
@@ -352,11 +366,20 @@ async fn turn_on_privacy_async(
 fn turn_on_privacy_sync(
     impl_key: &str,
     conn_id: i32,
+    cancelled: &AtomicBool,
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     // Check if privacy mode is already on or occupied by another one
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    // A cancelled waiter must neither replace a successor nor strand the
+    // display it prepared before acquiring the platform lock.
+    if cancelled.load(Ordering::Acquire) {
+        drop(privacy_mode_lock);
+        #[cfg(windows)]
+        if let Some(index) = prepared_display { release_prepared_display(index); }
+        return Some(Ok(false));
+    }
 
     // Check or switch privacy mode implementation
     // Windows has already resolved the requested mode and checked the live
@@ -401,6 +424,12 @@ fn turn_on_privacy_sync(
         }
     }
 
+    if cancelled.load(Ordering::Acquire) {
+        drop(privacy_mode_lock);
+        #[cfg(windows)]
+        if let Some(index) = prepared_display { release_prepared_display(index); }
+        return Some(Ok(false));
+    }
     let privacy_mode = privacy_mode_lock.as_mut()?;
     #[cfg(windows)]
     if let Some(index) = prepared_display {
@@ -715,7 +744,7 @@ pub(crate) fn coverage(id: i32, key: &str) -> (bool, bool) {
         } else {
             image_broker_pid(id).is_some_and(|pid| win_topmost_window::check_screen_coverage(pid, id).is_ok())
         };
-        return (screen, win_input::is_active());
+        return (screen, win_input::covers_input_desktop() == Some(true));
     }
     #[cfg(target_os = "macos")]
     return macos::coverage();
@@ -726,4 +755,11 @@ pub(crate) fn coverage(id: i32, key: &str) -> (bool, bool) {
     }
     #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "flutter"))))]
     (false, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn wait_for_privacy_desktop() -> bool {
+    // Missing hooks can be repaired. Existing hooks on a temporarily inactive
+    // desktop should be left in place until the user returns to that desktop.
+    crate::platform::windows::desktop_changed() || win_input::covers_input_desktop() == Some(false)
 }

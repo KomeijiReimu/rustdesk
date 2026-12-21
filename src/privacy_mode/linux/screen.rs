@@ -30,6 +30,8 @@ pub(super) struct Screen {
     formats: HashMap<Visualid, render::Pictformat>,
     damage: damage::Damage,
     changes: xfixes::Region,
+    // Keep root capture excluded until after the overlay connection is gone.
+    _permit: super::Root,
 }
 
 impl Drop for Screen {
@@ -211,27 +213,42 @@ impl Screen {
         Ok(())
     }
 
-    pub(super) fn open() -> ResultType<Self> {
+    pub(super) fn open(
+        check: &dyn Fn() -> ResultType<()>,
+        acquire: impl FnOnce() -> ResultType<super::Root>,
+    ) -> ResultType<Self> {
         ensure!(
             env::var_os("WAYLAND_DISPLAY").is_none()
                 && env::var("XDG_SESSION_TYPE").map_or(true, |s| s == "x11"),
             "Privacy requires a local native X11 session"
         );
-        Self::install(connect(&env::var("DISPLAY")?)?, true)
+        Self::install(connect(&env::var("DISPLAY")?)?, true, check, acquire)
     }
 
-    pub(super) fn shield(guest: &super::guest::Guest) -> ResultType<(Self, i32)> {
+    pub(super) fn shield(
+        guest: &super::guest::Guest,
+        check: &dyn Fn() -> ResultType<()>,
+        acquire: impl FnOnce() -> ResultType<super::Root>,
+    ) -> ResultType<(Self, i32)> {
         let conn = connect(&guest.parent)?;
         let pid = super::guest::xorg_pid(&conn)?;
         guest.check_window(&conn)?;
-        Ok((Self::install(conn, false)?, pid))
+        Ok((Self::install(conn, false, check, acquire)?, pid))
     }
 
     pub(super) fn check_guest(&self, guest: &super::guest::Guest) -> ResultType<()> {
         guest.check_window(&self.conn)
     }
 
-    fn install(conn: RustConnection, capture: bool) -> ResultType<Self> {
+    fn install(
+        conn: RustConnection,
+        capture: bool,
+        check: &dyn Fn() -> ResultType<()>,
+        acquire: impl FnOnce() -> ResultType<super::Root>,
+    ) -> ResultType<Self> {
+        // A partially installed connection must drop before the permit too.
+        let permit;
+        let conn = conn;
         let screen = &conn.setup().roots[0];
         let root = screen.root;
         let selection = conn.intern_atom(false, b"_NET_WM_CM_S0")?.reply()?.atom;
@@ -291,11 +308,14 @@ impl Screen {
 
         // Only the ownership check and shield installation need exclusivity.
         // No client enumeration, image upload or user callbacks under the grab.
+        permit = acquire()?;
+        check()?;
         conn.grab_server()?.check()?;
         ensure!(
             conn.get_selection_owner(selection)?.reply()?.owner == NONE,
             "X11 compositor already active"
         );
+        check()?;
         composite::redirect_subwindows(&conn, root, composite::Redirect::MANUAL)?.check()?;
         conn.set_selection_owner(owner, selection, CURRENT_TIME)?
             .check()?;
@@ -318,6 +338,7 @@ impl Screen {
             formats,
             damage,
             changes,
+            _permit: permit,
         };
         let conn = &this.conn;
         xfixes::set_window_shape_region(conn, overlay, shape::SK::INPUT, 0, 0, changes)?.check()?;

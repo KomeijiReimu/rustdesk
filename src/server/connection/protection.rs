@@ -20,7 +20,7 @@ enum Work {
 pub(super) enum Outcome {
     Verified(String, bool, bool),
     WaitLogin,
-    WaitDesktop,
+    WaitDesktop(bool, bool),
     Reopen,
     Retry,
     Deferred,
@@ -56,6 +56,26 @@ pub(super) struct State {
 }
 
 impl State {
+    fn consume_login(&mut self, login: Option<&TogglePrivacyMode>) -> Option<TogglePrivacyMode> {
+        if self.login_handled { return None; }
+        let request = login.filter(|t| t.on)?;
+        self.login_handled = true;
+        Some(request.clone())
+    }
+
+    fn inherit(&mut self, implementation: &str, login: Option<&TogglePrivacyMode>) {
+        self.login_handled = true;
+        // Even an opt-out advertises a request ID. Bind inherited updates to
+        // it so a delayed exit for the old cover can't cancel a manual switch.
+        self.intent = TogglePrivacyMode {
+            request_id: login.map_or(0, |request| request.request_id),
+            impl_key: implementation.to_owned(),
+            on: true,
+            ..Default::default()
+        };
+        self.next = Work::Check;
+    }
+
     #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     fn cancel_upload(&mut self) {
         if let Some(job) = self.picture.take() {
@@ -75,6 +95,25 @@ impl State {
         self.next = Work::Idle;
         self.due = None;
         self.retries = 0;
+    }
+
+    fn close(&mut self, id: i32) {
+        // Release a committed cover immediately, even if the old task is still
+        // probing the service. Do not acknowledge off until setup has unwound.
+        let previous = self.running.take();
+        let task = tokio::spawn(async move {
+            let released = task::spawn_blocking(move || release(id)).await.unwrap_or(false);
+            if let Some(previous) = previous {
+                if let Err(err) = previous.task.await {
+                    log::warn!("Privacy teardown after cancellation: {err}");
+                    return Outcome::Closed(false);
+                }
+            }
+            Outcome::Closed(released && mode::get_privacy_mode_conn_id() != Some(id))
+        });
+        self.running = Some(Running {
+            started: Instant::now(), cancelled: Arc::new(AtomicBool::new(false)), task, closing: true,
+        });
     }
 
     pub(super) async fn completed(&mut self) -> Outcome {
@@ -144,9 +183,6 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
     if work == Work::Check {
         return task::spawn_blocking(move || verify(id, request.impl_key)).await.unwrap_or(Outcome::Failed);
     }
-    if work == Work::Close {
-        return Outcome::Closed(task::spawn_blocking(move || release(id)).await.unwrap_or(false));
-    }
     #[cfg(windows)]
     if work == Work::WaitLogin && task::spawn_blocking(crate::platform::is_prelogin).await.unwrap_or(true) {
         return Outcome::WaitLogin;
@@ -159,11 +195,12 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
             // A transient desktop change can resolve during the backoff. Don't
             // remove a working cover or reopen after a local exit or handoff.
             let current = verify(id, request.impl_key);
-            if !matches!(current, Outcome::Verified(_, false, _) | Outcome::Verified(_, _, false)) {
+            let Outcome::Verified(_, screen, input) = current else { return current; };
+            if screen && input {
                 return current;
             }
             #[cfg(windows)]
-            if crate::platform::windows::desktop_changed() { return Outcome::WaitDesktop; }
+            if mode::wait_for_privacy_desktop() { return Outcome::WaitDesktop(screen, input); }
             if cancelled.load(Ordering::Acquire) { return Outcome::Gone; }
             match mode::turn_off_owned(id, None, true) {
                 Some(Ok(true)) => Outcome::Reopen,
@@ -186,7 +223,7 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
                 hbb_common::bail!("Virtual display service not running");
             }
             let rx = if permission.load(Ordering::Acquire) { None }
-                else { mode::prepare_virtual_display(&selected, id)? };
+                else { mode::prepare_virtual_display(&selected, id, permission)? };
             Ok::<_, hbb_common::anyhow::Error>((selected, rx))
         }).await;
         match prepare {
@@ -201,21 +238,22 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
     if cancelled.load(Ordering::Acquire) || !can_open(id, manual) {
         #[cfg(windows)]
         if let Some(index) = prepared {
-            let _ = task::spawn_blocking(move || {
-                if let Err(e) = crate::virtual_display_manager::plug_out_monitor(index as i32, false, false) {
-                    log::warn!("Cancelled privacy display cleanup failed: {e}");
-                }
-            }).await;
+            if let Err(e) = task::spawn_blocking(move || mode::release_prepared_display(index)).await {
+                log::warn!("Privacy display cleanup task failed: {e}");
+            }
         }
         return Outcome::Deferred;
     }
-    let result = mode::turn_on_privacy(&key, id,
+    let result = mode::turn_on_privacy(&key, id, cancelled.clone(),
         #[cfg(windows)] prepared,
         #[cfg(windows)] request.image_pending,
     ).await;
     task::spawn_blocking(move || {
         match result {
             Some(Ok(true)) => {
+                if cancelled.load(Ordering::Acquire) {
+                    return if release(id) { Outcome::Gone } else { Outcome::Failed };
+                }
                 let err = mode::check_privacy_mode_err(id, display, 5_000);
                 if err.is_empty() {
                     let outcome = match mode::commit_display(id, manual, &cancelled) {
@@ -259,17 +297,14 @@ impl Connection<'_> {
     }
 
     pub(super) fn schedule_login_privacy(&mut self) {
-        if self.protection.login_handled || !self.is_authed_remote_conn() { return; }
-        let Some(request) = self.lr.restore_privacy.as_ref().filter(|r| r.on).cloned() else { return; };
+        if !self.is_authed_remote_conn() { return; }
+        let Some(request) = self.protection.consume_login(self.lr.restore_privacy.as_ref()) else { return; };
         self.request_protection(request, true);
     }
 
     pub(super) fn resume_inherited_protection(&mut self) {
         let Some(inherited) = self.inherited_privacy.as_ref() else { return; };
-        self.protection.login_handled = true;
-        self.protection.intent = TogglePrivacyMode { impl_key: inherited.implementation.clone(),
-            on: true, ..Default::default() };
-        self.protection.next = Work::Check;
+        self.protection.inherit(&inherited.implementation, self.lr.restore_privacy.as_ref());
         self.drive_protection();
     }
 
@@ -289,7 +324,16 @@ impl Connection<'_> {
 
     pub(super) fn revoke_protection(&mut self) {
         if self.protection.next != Work::Idle || mode::get_privacy_mode_conn_id() == Some(self.inner.id) {
-            self.request_protection(TogglePrivacyMode::default(), false);
+            self.request_protection(TogglePrivacyMode {
+                request_id: self.protection.intent.request_id,
+                ..Default::default()
+            }, false);
+        } else if self.is_authed_remote_conn() && !self.closed {
+            // A Windows desktop picker may still be open. Restoring the
+            // permission must not implicitly restore the revoked login intent.
+            if let Some(request) = self.protection.consume_login(self.lr.restore_privacy.as_ref()) {
+                self.send_protection_status(&request, "denied", false, false);
+            }
         }
     }
 
@@ -310,11 +354,6 @@ impl Connection<'_> {
             return;
         }
         self.cancel_protection_work();
-        if !t.on && self.protection.running.as_ref().is_some_and(|job| !job.closing) {
-            // Cancellation has invalidated commit_display. Keep the old worker
-            // alive for rollback, but don't make revocation wait for it.
-            self.protection.running.take();
-        }
         self.protection.intent = t;
         self.protection.manual = !automatic;
         self.protection.next = if self.protection.intent.on { Work::Open } else { Work::Close };
@@ -360,6 +399,10 @@ impl Connection<'_> {
 
     pub(super) fn drive_protection(&mut self) {
         if self.closed || self.protection.next == Work::Idle { return; }
+        if self.protection.next == Work::Close && !self.protection.running.as_ref().is_some_and(|r| r.closing) {
+            self.protection.close(self.inner.id);
+            return;
+        }
         if let Some(job) = &self.protection.running {
             // A first virtual display can legitimately need 20s of driver
             // stabilization. A deadline is not a cancellation or a confirmation.
@@ -382,7 +425,7 @@ impl Connection<'_> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(run(id, work, self.protection.intent.clone(),
             self.protection.manual && work == Work::Open, self.display_idx, cancelled.clone()));
-        self.protection.running = Some(Running { started: Instant::now(), cancelled, task, closing: work == Work::Close });
+        self.protection.running = Some(Running { started: Instant::now(), cancelled, task, closing: false });
     }
 
     fn retry_protection(&mut self, work: Work) {
@@ -441,12 +484,12 @@ impl Connection<'_> {
                 self.protection.next = Work::WaitLogin;
                 self.report_protection("login", false, false);
             }
-            Outcome::WaitDesktop => {
+            Outcome::WaitDesktop(screen, input) => {
                 // Skipping repair while the secure desktop is selected is not
                 // a failed attempt. Continue observing until it switches back.
                 self.protection.retries = self.protection.retries.saturating_sub(1);
                 self.protection.next = Work::Check;
-                self.report_protection("partial", false, false);
+                self.report_protection("partial", screen, input);
             }
             Outcome::Reopen => {
                 self.clear_protection_pictures();
@@ -547,6 +590,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn revocation_while_waiting_for_a_desktop_consumes_login_once() {
+        let mut state = State::default();
+        let login = TogglePrivacyMode { on: true, request_id: 73, ..Default::default() };
+        assert_eq!(state.consume_login(Some(&login)).unwrap().request_id, 73);
+        assert!(state.consume_login(Some(&login)).is_none());
+        assert!(State::default().consume_login(Some(&login)).is_some());
+    }
+
+    #[test]
+    fn inherited_cover_uses_the_successors_login_id_even_when_auto_start_is_off() {
+        let mut state = State::default();
+        let opt_out = TogglePrivacyMode { request_id: 42, ..Default::default() };
+        state.inherit("existing", Some(&opt_out));
+        assert_eq!(state.intent.request_id, 42);
+        assert!(state.intent.on && state.login_handled && state.next == Work::Check);
+        assert_eq!(state.intent.impl_key, "existing");
+        state.inherit("existing", None);
+        assert_eq!(state.intent.request_id, 0);
+    }
+
+    #[test]
     fn protection_requires_both_screen_and_input() {
         for (screen, input) in [(false, false), (true, false), (false, true)] {
             assert_eq!(verified_state(screen, input, false), "partial");
@@ -569,5 +633,20 @@ mod tests {
         assert!(cancelled.load(Ordering::Acquire));
         assert!(tx.send(Outcome::Gone).is_ok());
         assert!(matches!(state.completed().await, Outcome::Gone));
+    }
+
+    #[tokio::test]
+    async fn off_waits_for_the_cancelled_setup_without_blocking_the_caller() {
+        let mut state = State::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.running = Some(Running {
+            started: Instant::now(), cancelled: Arc::new(AtomicBool::new(false)), closing: false,
+            task: tokio::spawn(async move { rx.await.unwrap() }),
+        });
+        state.cancel();
+        state.close(i32::MAX);
+        assert!(tokio::time::timeout(Duration::from_millis(25), state.completed()).await.is_err());
+        assert!(tx.send(Outcome::Gone).is_ok());
+        assert!(matches!(state.completed().await, Outcome::Closed(true)));
     }
 }

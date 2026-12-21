@@ -1,4 +1,4 @@
-use super::{InvokeUiSession, Remote, Stream};
+use super::{InvokeUiSession, Permission, Remote, Stream};
 use base::message_proto::{
     back_notification::PrivacyModeState, option_message::BoolOption, Message, OptionMessage,
     PrivacyStatus, TogglePrivacyMode,
@@ -185,6 +185,25 @@ impl<T: InvokeUiSession> Remote<T> {
             && self.handler.sender.read().unwrap().is_some()
     }
 
+    fn suppress_privacy_restore(&self) {
+        // Initial permission denials precede PeerInfo; only a live session can be revoked.
+        if self.is_connected && self.handler.is_default() && self.current_privacy_round() {
+            self.handler.lc.write().unwrap().privacy_restore_suppressed = true;
+        }
+    }
+
+    pub(super) fn privacy_permission_denied(&mut self, permission: Option<Permission>) {
+        let revoked = match permission {
+            Some(Permission::Keyboard) => *self.handler.server_keyboard_enabled.read().unwrap(),
+            Some(Permission::PrivacyMode) => !self.privacy_retry.permission_denied,
+            _ => return,
+        };
+        if revoked {
+            self.suppress_privacy_restore();
+        }
+        self.stop_privacy_retries();
+    }
+
     fn publish_pending(&mut self, state: &str, target: String) {
         // A requested switch is not evidence that the old cover was replaced.
         let active = self.privacy_retry.active_impl.as_ref();
@@ -210,13 +229,10 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.current_privacy_round() {
             return;
         }
-        let (login, inherited) = {
-            let mut lc = self.handler.lc.write().unwrap();
-            let inherited = lc.peer_info.as_ref()
-                .map(|pi| pi.inherited_privacy_impl.clone())
-                .unwrap_or_default();
-            (lc.privacy_login.take(), inherited)
-        };
+        let login = crate::client::PRIVACY_LOGIN.try_with(|slot| slot.borrow().clone()).ok().flatten();
+        let inherited = self.handler.lc.read().unwrap().peer_info.as_ref()
+            .map(|pi| pi.inherited_privacy_impl.clone())
+            .unwrap_or_default();
         let managed = self.privacy_retry.managed;
         if let Some(toggle) = login.as_ref().filter(|_| managed) {
             self.privacy_retry.sent(toggle);
@@ -250,6 +266,7 @@ impl<T: InvokeUiSession> Remote<T> {
         &mut self,
         peer: &mut Stream,
         mut toggle: TogglePrivacyMode,
+        manual: bool,
     ) {
         if !self.is_connected || !self.handler.is_default() || !self.current_privacy_round() {
             return;
@@ -262,6 +279,9 @@ impl<T: InvokeUiSession> Remote<T> {
             self.privacy_retry.cancel();
             self.publish_privacy(local_status("denied", toggle.impl_key, false), false);
             return;
+        }
+        if manual && toggle.on {
+            self.handler.lc.write().unwrap().privacy_restore_suppressed = false;
         }
         #[cfg(feature = "flutter")]
         {
@@ -288,8 +308,17 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub(super) fn receive_privacy_status(&mut self, mut status: PrivacyStatus) {
+        // accept() consumes the request on off. A capability-only login and an
+        // acknowledgement of our own off are not local exits by the host.
+        let remote_stop = (status.state == "stopping" || (status.state == "off" && !status.on))
+            && (self.privacy_retry.request.as_ref().is_some_and(|r| r.toggle.on)
+                || ((status.request_id == 0 || self.privacy_retry.allow_inherited)
+                    && self.privacy_retry.active_impl.is_some()));
         if !self.is_connected || !self.handler.is_default() || !self.privacy_retry.accept(&status) {
             return;
+        }
+        if remote_stop {
+            self.suppress_privacy_restore();
         }
         match status.state.as_str() {
             "active" if !status.on || !status.screen || !status.input => {
@@ -330,7 +359,7 @@ impl<T: InvokeUiSession> Remote<T> {
 
     pub(super) async fn privacy_timer(&mut self, peer: &mut Stream) {
         if let Some(toggle) = self.privacy_retry.legacy_restore.take() {
-            self.send_privacy_request(peer, toggle).await;
+            self.send_privacy_request(peer, toggle, false).await;
             return;
         }
         match self.privacy_retry.take() {
@@ -354,6 +383,9 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         if self.privacy_retry.managed && !matches!(state, PrvOffByPeer | PrvOffUnknown) {
             return;
+        }
+        if state == PrvOffByPeer {
+            self.suppress_privacy_restore();
         }
         // Old hosts only echo the ID on retryable failure. Ignore acknowledgements
         // for the opposite direction while the latest switch is in flight.

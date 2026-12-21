@@ -284,7 +284,7 @@ void main() {
     await tester.pump();
     expect(cm.dialogManager.hasOpenDialogs.value, isFalse);
     final files = [path.absolute('local file.txt'), path.absolute('folder')];
-    final drop = {'token': _offer['offer'], 'paths': files};
+    final drop = {'token': _offer['offer'], 'paths': files, 'droppedAt': '70123'};
     expect(await _barEvent(tester, 'drop', {...drop, 'token': '1'}), isFalse);
     expect(bridge.cmDrops, isEmpty);
     expect(await _barEvent(tester, 'drop', drop), isTrue);
@@ -293,7 +293,7 @@ void main() {
     model.onSessionDrag(drag);
     await tester.pump();
     expect(bridge.cmDrops, [
-      [7, 'drag', _offer['offer'], files]
+      [7, 'drag', '${_offer['offer']},70123', files]
     ]);
     expect(calls, ['minimize', 'show:${_offer['offer']}', 'hide:${_offer['offer']}']);
     expect(model.sessionDropBarActive, isFalse);
@@ -460,14 +460,18 @@ void main() {
     await tester.pump();
     client.file = false;
     final files = [path.absolute('file.txt')];
-    expect(await _barEvent(tester, 'drop', {'token': '6', 'paths': files}), isFalse);
+    expect(await _barEvent(tester, 'drop', {'token': '6', 'paths': files, 'droppedAt': '70123'}), isFalse);
     client.file = true;
     drag('7');
     await tester.pump();
     bridge.failDrag = true;
-    expect(await _barEvent(tester, 'drop', {'token': '7', 'paths': files}), isFalse);
+    expect(await _barEvent(tester, 'drop', {'token': '7', 'paths': files, 'droppedAt': '70123'}), isFalse);
+    bridge.failDrag = false;
+    drag('8');
+    await tester.pump();
+    expect(await _barEvent(tester, 'drop', {'token': '8', 'paths': files}), isFalse);
     expect(bridge.cmDrops, [
-      for (final token in ['2', '3', '4', '5', '6', '7'])
+      for (final token in ['2', '3', '4', '5', '6', '7', '8'])
         [7, 'unavailable', token, []],
     ]);
     expect(model.sessionDropBarActive, isFalse);

@@ -2930,6 +2930,12 @@ struct ConnToken {
     session_id: u64,
 }
 
+// Approval and password login can race on one connection. The host may accept
+// either request. Keep the correlation slot on that I/O future, not the shared lc.
+tokio::task_local! {
+    static PRIVACY_LOGIN: std::cell::RefCell<Option<TogglePrivacyMode>>;
+}
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
@@ -2986,7 +2992,8 @@ pub struct LoginConfigHandler {
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
-    privacy_login: Option<TogglePrivacyMode>,
+    // Shared by reconnect rounds of this session, never stored in PeerConfig.
+    privacy_restore_suppressed: bool,
     pub(crate) privacy_on: bool,
     password_source: PasswordSource, // where the sent password comes from
     shared_password: Option<String>, // Store the shared password
@@ -3064,6 +3071,7 @@ impl LoginConfigHandler {
 
         self.id = id;
         self.conn_type = conn_type;
+        self.privacy_restore_suppressed = false;
         self.login_method = Default::default();
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
@@ -3908,14 +3916,25 @@ impl LoginConfigHandler {
             request_id: rand::random::<u64>().max(1),
             impl_key: self.get_option("privacy-mode-impl-key"),
             // Presence advertises support. False never requests removal of inherited privacy.
-            on: self.config.privacy_mode.v && !self.config.view_only.v,
+            on: self.config.privacy_mode.v
+                && !self.config.view_only.v
+                && !self.privacy_restore_suppressed,
             ..Default::default()
         })
     }
 
-    fn session_login_msg(&mut self, username: String, password: String, hash: Vec<u8>) -> Message {
-        let message = self.create_login_msg(username, password, hash);
-        self.privacy_login = message.login_request().restore_privacy.as_ref().cloned();
+    fn session_login_msg(&self, username: String, password: String, hash: Vec<u8>) -> Message {
+        let mut message = self.create_login_msg(username, password, hash);
+        if let Some(toggle) = message.mut_login_request().restore_privacy.as_mut() {
+            let _ = PRIVACY_LOGIN.try_with(|slot| {
+                let mut sent = slot.borrow_mut();
+                if let Some(previous) = sent.as_ref() {
+                    // Only the ID survives resubmission; never replay stale permissions or options.
+                    toggle.request_id = previous.request_id;
+                }
+                *sent = Some(toggle.clone());
+            });
+        }
         message
     }
 
@@ -5024,7 +5043,7 @@ async fn send_login(
     peer: &mut Stream,
 ) -> ResultType<()> {
     let msg_out = lc
-        .write()
+        .read()
         .unwrap()
         .session_login_msg(os_username, os_password, password);
     let msg_out = trust.login(msg_out).await?;
@@ -5094,7 +5113,7 @@ async fn send_switch_login_request(
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
         lr: hbb_common::protobuf::MessageField::some(
-            lc.write()
+            lc.read()
                 .unwrap()
                 .session_login_msg("".to_owned(), "".to_owned(), vec![])
                 .login_request()
@@ -6017,8 +6036,8 @@ mod trusted_devices_tests;
 mod auto_login_tests {
     use super::*;
 
-    #[test]
-    fn login_restores_privacy_without_a_custom_image_only_for_control_sessions() {
+    #[tokio::test]
+    async fn login_restores_privacy_without_a_custom_image_only_for_control_sessions() {
         crate::trusted_devices::tests::initialize_config();
         let mut login = LoginConfigHandler::default();
         login.id = uuid::Uuid::new_v4().to_string();
@@ -6027,12 +6046,34 @@ mod auto_login_tests {
         let manual = login.manual_privacy_message(key.into(), true);
         let manual_id = manual.misc().toggle_privacy_mode().request_id;
         assert_ne!(manual_id, 0);
-        let request = login.session_login_msg(String::new(), String::new(), vec![]);
+        let (request, resend) = PRIVACY_LOGIN.scope(Default::default(), async {
+            let request = login.session_login_msg(String::new(), String::new(), vec![]);
+            login.config.view_only.v = true;
+            let resend = login.session_login_msg(String::new(), String::new(), vec![1; 32]);
+            login.config.view_only.v = false;
+            (request, resend)
+        }).await;
         let restore = request.login_request().restore_privacy.as_ref().unwrap();
         assert!(restore.on && !restore.image_pending);
         assert_eq!(restore.impl_key, key);
         assert_ne!(restore.request_id, 0);
         assert_ne!(restore.request_id, manual_id);
+        let resent = resend.login_request().restore_privacy.as_ref().unwrap();
+        assert_eq!(resent.request_id, restore.request_id);
+        assert!(!resent.on && !resent.image_pending);
+
+        login.privacy_restore_suppressed = true;
+        let reconnect = PRIVACY_LOGIN.scope(Default::default(), async {
+            login.session_login_msg(String::new(), String::new(), vec![])
+        }).await;
+        let probe = reconnect.login_request().restore_privacy.as_ref().unwrap();
+        assert!(!probe.on && probe.request_id != 0);
+        assert_ne!(probe.request_id, restore.request_id);
+        assert!(login.get_toggle_option("privacy-mode"));
+        let id = login.id.clone();
+        let mut login = LoginConfigHandler::default();
+        login.initialize(id, ConnType::DEFAULT_CONN, None, false, None, None, None, "");
+        assert!(login.privacy_preference().unwrap().on);
 
         login.config.view_only.v = true;
         assert!(!login.privacy_preference().unwrap().on);

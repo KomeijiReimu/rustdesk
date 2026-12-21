@@ -1070,7 +1070,9 @@ impl Connection<'_> {
                             }
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
-                        ipc::Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim } => conn.claim_drop_gesture(token),
+                        ipc::Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim { dropped_at } } => {
+                            if !conn.claim_drop_gesture(token, dropped_at) && !conn.session_drop_unavailable().await { break; }
+                        }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         ipc::Data::SessionDropFrame { frame } => {
                             if !conn.route_session_drop(frame, false).await { break; }
@@ -7294,9 +7296,9 @@ async fn start_ipc(
                     Ok(Some(data)) => {
                         match data {
                             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
-                            ipc::Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim } => {
+                            claim @ ipc::Data::SessionDropGesture { phase: ipc::DropGesture::Claim { .. }, .. } => {
                                 if !file_cm { bail!("Unverified session drop CM"); }
-                                tx_from_cm.send(Data::SessionDropGesture { token, phase: ipc::DropGesture::Claim })?;
+                                tx_from_cm.send(claim)?;
                             }
                             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                             ipc::Data::SessionDropGesture { .. } => bail!("Invalid session drop direction"),

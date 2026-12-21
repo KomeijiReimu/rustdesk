@@ -220,7 +220,9 @@ class ServerModel with ChangeNotifier {
     if (call.method != 'drop' || args is! Map || args['token'] != bar.token) return false;
     try {
       final paths = args['paths'];
+      final droppedAt = args['droppedAt'];
       if (!bar._visible || !_canUseDropArea(bar.client) || !bar._expiry.isActive ||
+          droppedAt is! String || !RegExp(r'^[1-9][0-9]{0,18}$').hasMatch(droppedAt) ||
           paths is! List || paths.isEmpty || !paths.every((p) =>
               p is String && path.isAbsolute(p) && !p.contains('\x00'))) {
         endSessionDrag(unavailable: true);
@@ -230,7 +232,7 @@ class ServerModel with ChangeNotifier {
       // still pairs it with the mouse release on the authorized connection.
       endSessionDrag();
       await bind.cmDrop(connId: bar.client.id, action: 'drag',
-          offer: bar.token, paths: paths.cast<String>());
+          offer: '${bar.token},$droppedAt', paths: paths.cast<String>());
       return true;
     } catch (_) {
       if (_bar == bar) endSessionDrag();

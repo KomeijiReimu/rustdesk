@@ -383,6 +383,11 @@ class FfiModel with ChangeNotifier {
     _clearPrivacyMode();
   }
 
+  // Native recovery cannot return from legacy to a usable desktop in this
+  // round. Round-zero peers and ordinary login prompts are not terminal.
+  bool get _privacyDesktopEnded =>
+      recovery.round != 0 && recovery.phase == 'legacy';
+
   void _clearPrivacyMode() {
     if (cachedPeerData.updatePrivacyMode.isEmpty) return;
     cachedPeerData.updatePrivacyMode = {};
@@ -408,6 +413,8 @@ class FfiModel with ChangeNotifier {
         recovery.phase == 'paused' ||
         recovery.phase == 'failed') {
       sessionControl.reset();
+      _clearPrivacyMode();
+    } else if (_privacyDesktopEnded) {
       _clearPrivacyMode();
     }
     if (recovery.phase == 'image' &&
@@ -1995,12 +2002,14 @@ class FfiModel with ChangeNotifier {
       {bool live = false}) {
     final ffi = parent.target;
     if (ffi == null || ffi.closed || ffi.sessionId != sessionId) return;
-    final current = cachedPeerData.updatePrivacyMode;
-    if (!live &&
-        (current.isNotEmpty ||
-            (evt['round'] != null && evt['round'] != '${recovery.round}'))) {
+    // Discard late monitor snapshots, live reports and image restore hints
+    // alike. A new round may restore protection before its first image.
+    if (_privacyDesktopEnded ||
+        (evt['round'] != null && evt['round'] != '${recovery.round}')) {
       return;
     }
+    final current = cachedPeerData.updatePrivacyMode;
+    if (!live && current.isNotEmpty) return;
     // The compatibility notification follows the actual report. A legacy
     // inherited mode is useful until we have a full report for this round.
     if (evt['name'] == 'privacy_status' ||

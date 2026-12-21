@@ -642,6 +642,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         let mut drop_query = drop_cm::InputQuery::default();
+        // run() ends on login, authorization or disconnect; no picture
+        // result may follow the pipe into another login.
+        #[cfg(windows)]
+        let mut pictures = preview_cm::PictureReads::default();
 
         self.running = false;
         loop {
@@ -695,6 +699,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.cm.new_message(self.conn_id, text);
                                 }
                                 Data::SwitchPermission { name, enabled } => {
+                                    #[cfg(windows)]
+                                    pictures.permission(&name, enabled);
                                     // Keep this branch scoped to privacy mode rollback.
                                     // Other CM permission toggles are updated optimistically by the UI itself.
                                     // The backend currently sends SwitchPermission back to CM only when
@@ -731,11 +737,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(all(windows, feature = "flutter"))]
                                 Data::PrivacyPreviewRequest(token) => {
-                                    if self.privacy_preview(token).await.is_err() { break; }
+                                    self.request_picture(&mut pictures, preview_cm::Picture::Preview, token);
                                 }
                                 #[cfg(windows)]
                                 Data::PrivacyLocalPictureRequest(token) => {
-                                    if self.privacy_local_picture(token).await.is_err() { break; }
+                                    self.request_picture(&mut pictures, preview_cm::Picture::Local, token);
                                 }
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropInput { request, time } => drop_query.complete(request, time),
@@ -894,7 +900,20 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         _ => {}
                     }
                 }
+                _kind = async {
+                    #[cfg(windows)]
+                    { pictures.ready().await }
+                    #[cfg(not(windows))]
+                    { std::future::pending::<()>().await }
+                }, if cfg!(windows) && self.rx.is_empty() => {
+                    #[cfg(windows)]
+                    if self.finish_picture(&mut pictures, _kind).await.is_err() { break; }
+                }
                 Some(data) = self.rx.recv() => {
+                    #[cfg(windows)]
+                    if matches!(&data, Data::Close | Data::Disconnected) {
+                        pictures.close();
+                    }
                     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                     if let Data::SessionDropDrain(done) = data {
                         self.close_session_drop();
@@ -919,6 +938,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                     #[cfg(windows)]
                     if let Data::SwitchPermission { name, enabled } = &data {
+                        pictures.permission(name, *enabled);
                         if name == "keyboard" { self.file_drag_keyboard = *enabled; }
                         #[cfg(feature = "flutter")]
                         if name == "privacy_mode" {

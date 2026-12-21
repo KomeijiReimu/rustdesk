@@ -94,6 +94,8 @@ struct CmFileDrop {
 
   GdkDragContext* context;
   guint32 time;
+  // Same clock as CLOCK_MONOTONIC in the server. Selection data can be slow.
+  const gint64 dropped_at = g_get_monotonic_time() / 1000;
   bool accepted = false;
 };
 
@@ -111,23 +113,16 @@ struct CmDropBar {
   GtkWidget* window = nullptr;
   std::string token;
   std::unique_ptr<CmFileDrop> pending;
-  guint leave_source = 0;
 
   static void OwnerDestroyed(GtkWidget*, CmDropBar* bar) {
     bar->owner = nullptr;
     bar->Close();
   }
 
-  void ClearLeave() {
-    if (leave_source) g_source_remove(leave_source);
-    leave_source = 0;
-  }
-
   void Close() {
     if (!window) return;
     GtkWidget* old = window;
     window = nullptr;
-    ClearLeave();
     g_signal_handlers_disconnect_by_data(old, this);
     pending.reset();
     if (!gtk_widget_in_destruction(old)) gtk_widget_destroy(old);
@@ -142,17 +137,6 @@ struct CmDropBar {
   static gboolean FocusOut(GtkWidget* widget, GdkEventFocus*, CmDropBar* bar) {
     Cancel(widget, bar);
     return FALSE;
-  }
-
-  static void Leave(GtkWidget*, GdkDragContext*, guint, CmDropBar* bar) {
-    // GTK also emits drag-leave immediately before a successful drag-drop.
-    if (bar->pending || bar->leave_source) return;
-    bar->leave_source = g_idle_add([](gpointer data) -> gboolean {
-      auto* bar = static_cast<CmDropBar*>(data);
-      bar->leave_source = 0;
-      Cancel(bar->window, bar);
-      return G_SOURCE_REMOVE;
-    }, bar);
   }
 
   static gboolean Drop(GtkWidget* widget, GdkDragContext* context, gint, gint,
@@ -170,7 +154,6 @@ struct CmDropBar {
     GdkAtom target = gtk_drag_dest_find_target(widget, context, nullptr);
     if (!native_drop || target == GDK_NONE ||
         !(gdk_drag_context_get_actions(context) & GDK_ACTION_COPY)) return FALSE;
-    bar->ClearLeave();
     bar->pending = std::make_unique<CmFileDrop>(context, time);
     gtk_drag_get_data(widget, context, target, time);
     return TRUE;
@@ -186,6 +169,8 @@ struct CmDropBar {
     }
     g_autoptr(FlValue) args = fl_value_new_map();
     fl_value_set_string_take(args, "token", fl_value_new_string(bar->token.c_str()));
+    fl_value_set_string_take(args, "droppedAt",
+        fl_value_new_string(std::to_string(bar->pending->dropped_at).c_str()));
     fl_value_set_string_take(args, "paths", fl_value_ref(paths));
     CmFileDrop* drop = bar->pending.release();
     bar->Close();
@@ -256,7 +241,8 @@ struct CmDropBar {
     gtk_drag_dest_set(window, flags, &target, 1, GDK_ACTION_COPY);
     g_signal_connect(window, "drag-drop", G_CALLBACK(Drop), this);
     g_signal_connect(window, "drag-data-received", G_CALLBACK(Receive), this);
-    g_signal_connect(window, "drag-leave", G_CALLBACK(Leave), this);
+    // GTK also emits drag-leave before a successful drop. A hover is not a
+    // selection, and leaving the hit area must allow the user to re-enter.
     g_signal_connect(window, "focus-out-event", G_CALLBACK(FocusOut), this);
     g_signal_connect(window, "destroy", G_CALLBACK(Cancel), this);
 #ifdef GDK_WINDOWING_X11
