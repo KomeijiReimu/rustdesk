@@ -1,4 +1,4 @@
-name: Candidate macOS Flutter regressions
+name: Candidate APK isolated startup
 on:
   push:
     branches: [qa/check-15513]
@@ -6,37 +6,44 @@ permissions:
   contents: read
   actions: read
 jobs:
-  mac:
+  smoke:
     if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
-    runs-on: macos-26-intel
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 35]
     env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
+      QA_ANDROID_API: ${{ matrix.api }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-          submodules: recursive
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-        with:
-          flutter-version: '3.44.9'
-          channel: stable
-          cache: false
-      - name: Match the ARM runner's Flutter SDK, patches and lockfile on Intel
-        run: |
-          set -euo pipefail
-          flutter config --no-enable-swift-package-manager
-          sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$(dirname "$(which flutter)")/../packages/flutter/lib/src/scheduler/binding.dart"
-          brew install gnu-sed
-          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
-          bash .github/patches/apply_flutter_3.44_source_patches.sh
-          cd flutter && flutter pub get --enforce-lockfile
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: bridge-artifact-flutter-3.44
-          run-id: 50781520674
+          name: candidate-1.5.5-13-android-arm64-qa
+          run-id: 50777983290
           github-token: ${{ github.token }}
-          path: ./
-      - name: Verify macOS platform branches and the rest of the Flutter tests
-        working-directory: flutter
-        run: flutter test --no-pub --timeout 60s -r expanded
+          path: candidate
+      - name: Bind APK to source and expected application identity
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test "$(cat COMMIT.txt)" = 1122cd8a3bdf4a6a1aeaa9ae3edb25c908f9ba88
+          apk=rustdesk-1.5.5-13-arm64-v8a-qa.apk
+          echo "0a39cd14dae3d51816074e539cbf2695db51b0cd833631a2f3117d9317988741  $apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | grep -F "package: name='com.carriez.flutter_hbb.qa15513' versionCode='1050513' versionName='1.5.5-13'"
+      - name: Prepare KVM and a disposable image before disconnecting
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' "system-images;android-$QA_ANDROID_API;google_apis;x86_64"
+      - name: Install and launch offline using ARM translation
+        timeout-minutes: 9
+        env:
+          QA_RUNNER_ENV: ${{ runner.environment }}
+        run: bash qa15513/android-smoke.sh candidate/rustdesk-1.5.5-13-arm64-v8a-qa.apk

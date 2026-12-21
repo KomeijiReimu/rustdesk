@@ -10,12 +10,14 @@ die() { printf 'Android smoke: FAIL (%s)\n' "$1" >&2; exit 1; }
 [[ $# == 1 && -f $1 && -s $1 && -r $1 ]] || die 'expected one verified APK'
 apk=$(realpath -- "$1")
 export ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-image='system-images;android-30;google_apis;x86_64'
+export QA_ANDROID_API=${QA_ANDROID_API:-30}
+case $QA_ANDROID_API in 30|34|35) ;; *) die 'expected API 30, 34 or 35' ;; esac
+image="system-images;android-$QA_ANDROID_API;google_apis;x86_64"
 emulator=$ANDROID_HOME/emulator/emulator
 adb=$ANDROID_HOME/platform-tools/adb
 avdmanager=$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager
 [[ -x $emulator && -x $adb && -x $avdmanager && -f $ANDROID_HOME/${image//;/\/}/system.img ]] ||
-    die 'missing SDK tools or API 30 google_apis x86_64 image'
+    die 'missing SDK tools or selected google_apis x86_64 image'
 [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || die 'KVM unavailable or inaccessible'
 
 if [[ ! ${QA_SMOKE_HOME:-} ]]; then
@@ -24,7 +26,7 @@ if [[ ! ${QA_SMOKE_HOME:-} ]]; then
     trap 'rm -rf -- "$QA_SMOKE_HOME"' EXIT
     # Only create namespaces as root. ADB, emulator and APK all stay inside;
     # exiting PID 1 also kills any surviving emulator/ADB children.
-    sudo -n --preserve-env=GITHUB_ACTIONS,QA_RUNNER_ENV,RUNNER_OS,RUNNER_ARCH,ImageOS,ANDROID_HOME,QA_SMOKE_HOME,JAVA_HOME \
+    sudo -n --preserve-env=GITHUB_ACTIONS,QA_RUNNER_ENV,RUNNER_OS,RUNNER_ARCH,ImageOS,ANDROID_HOME,QA_SMOKE_HOME,JAVA_HOME,QA_ANDROID_API \
         unshare --net --pid --fork --kill-child --mount-proc /bin/bash -ec '
             ip link set lo up
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups --no-new-privs /bin/bash "$@"
@@ -44,6 +46,11 @@ finish() {
     local rc=$?
     if (( rc != 0 )); then
         printf 'Android smoke: FAIL (%s; exit=%d)\n' "$stage" "$rc" >&3
+        if [[ ${launch_attempted:-} == yes ]]; then
+            # Let crash_dump finish; never relaunch or replace the failure code.
+            sleep 2 || :
+            diagnose || printf 'Android smoke: diagnostic collector unavailable\n' >&3
+        fi
     fi
     if [[ -n ${emu_pid:-} ]]; then kill "$emu_pid" || :; fi
 }
@@ -87,7 +94,7 @@ avd=$(device emu avd name | tr -d '\r')
 stage='arm64-v8a translation unsupported'
 [[ ,$(guest getprop ro.product.cpu.abilist64), == *,arm64-v8a,* ]]
 [[ $(guest getprop ro.dalvik.vm.native.bridge) == libndk_translation.so ]]
-printf 'Android smoke: KVM and arm64-v8a native bridge available\n' >&3
+printf 'Android smoke: API %s KVM and arm64-v8a native bridge available\n' "$QA_ANDROID_API" >&3
 
 stage='enable airplane mode'
 guest cmd connectivity airplane-mode enable >/dev/null
@@ -128,6 +135,112 @@ offline() {
 offline pre-install
 printf 'Android smoke: namespace lo only, no IPv4/IPv6 default; airplane mode on, Wi-Fi and cellular off\n' >&3
 pkg=com.carriez.flutter_hbb.qa15513
+# Only allow fixed evidence labels, known symbols and validated app stack frames
+# out of this collector. In particular, never copy exception messages or IDs.
+diagnose() {
+    python3 -I - "$adb" "$pkg" "${pid:-}" >&3 <<'PY'
+import re, subprocess, sys
+
+adb, pkg, observed = sys.argv[1:]
+evidence = set()
+def read(*args):
+    try:
+        return subprocess.check_output([adb, '-s', 'emulator-5554', *args],
+            stderr=subprocess.DEVNULL, timeout=12).decode(errors='replace')
+    except (OSError, subprocess.SubprocessError):
+        evidence.add('incomplete-diagnostics')
+        return ''
+
+def belongs(name):
+    return name == pkg or name.startswith(pkg + ':')
+
+pids = {observed} if observed.isdecimal() else set()
+reporters, starts, records = set(), set(), []
+for line in read('shell', 'ps', '-A', '-o', 'PID,NAME').splitlines():
+    fields = line.split()
+    if len(fields) == 2 and belongs(fields[1]):
+        pids.add(fields[0])
+        evidence.add('main-process-present' if fields[1] == pkg else 'secondary-process-present')
+
+# ApplicationExitInfo is package-scoped on API 30+. No other APK runs were
+# made in this fresh AVD. Reasons remain useful even after log rotation.
+reasons = {1:'self-exit', 2:'signal', 3:'low-memory', 4:'app-crash', 5:'native-crash',
+           6:'ANR', 7:'init-failure', 9:'excessive-resources', 12:'dependency-died'}
+for line in read('shell', 'dumpsys', 'activity', 'exit-info', pkg).splitlines():
+    reason = re.search(r'\breason=(\d+)\b', line)
+    if reason:
+        evidence.add('exit:' + reasons.get(int(reason[1]), 'other'))
+        status = re.search(r'\bstatus=(\d+)\b', line)
+        if reason[1] in ('2', '5') and status:
+            evidence.add({4:'SIGILL', 5:'SIGTRAP', 6:'SIGABRT', 7:'SIGBUS', 8:'SIGFPE',
+                          9:'SIGKILL', 11:'SIGSEGV', 31:'SIGSYS'}.get(int(status[1]), 'other-native-status'))
+    process = re.search(r'\bpid=(\d+)\b.*?\bprocess=([^\s,]+)', line)
+    if process:
+        pids.add(process[1])
+        if process[2] != pkg:
+            evidence.add('exit-process-name-differs')
+
+logs = read('logcat', '-d', '-b', 'events', '-b', 'crash', '-b', 'main', '-b', 'system', '-v', 'brief', '*:V')
+for line in logs.splitlines():
+    entry = re.match(r'^[VDIWEFA]/([^ (]+)\s*\(\s*(\d+)\):\s*(.*)', line)
+    if not entry:
+        continue
+    tag, source, msg = entry.groups()
+    if tag in ('am_proc_start', 'am_proc_died', 'am_crash', 'am_anr', 'am_kill'):
+        fields = msg.strip('[]').split(',')
+        if len(fields) < 4:
+            continue
+        name = fields[3 if tag == 'am_proc_start' else 2].strip()
+        if not belongs(name) and not (tag == 'am_proc_start' and pkg + '/' in msg):
+            continue
+        pids.add(fields[1].strip())
+        evidence.add(tag)
+        if tag == 'am_proc_start':
+            if name == pkg:
+                starts.add(fields[1].strip())
+            else:
+                evidence.add('launched-process-name-differs')
+    if tag == 'AndroidRuntime' and msg.startswith('Process: ' + pkg + ','):
+        pids.add(source)
+    if tag == 'DEBUG' and ('>>> ' + pkg + ' <<<' in msg or msg == 'Cmdline: ' + pkg):
+        reporters.add(source)
+    records.append((source, tag, msg))
+if len(starts) > 1:
+    evidence.add('multiple-main-process-starts')
+
+# A fatal tombstone is emitted by a different process. Include only a reporter
+# whose header identified this app, not a system-wide search for errors.
+text = '\n'.join(msg for source, tag, msg in records if source in pids or
+                 (tag == 'DEBUG' and source in reporters))
+patterns = {
+    'bridge-rejection': r'(ndk.translation|native.?bridge|arm64|aarch64).{0,100}(unsupported|not supported|failed|cannot|incompatible)|unsupported (abi|instruction)',
+    'bridge-stack-frame': r'#\d+\s+pc\s+.*libndk_translation\.so',
+    'ELF-ABI-mismatch': r'wrong ELF class|unexpected e_machine|instead of EM_|bad ELF|incompatible ELF',
+    'native-load-failure': r'dlopen failed|UnsatisfiedLinkError|could not load native',
+    'missing-native-symbol': r'cannot locate symbol|undefined symbol',
+    'JNI-failure': r'JNI DETECTED ERROR|JNI_ERR|No implementation found for|JNI_OnLoad|RegisterNatives failed',
+    'Java-fatal': r'FATAL EXCEPTION', 'Dart-unhandled': r'Unhandled Exception|Dart Error',
+    'Flutter-engine': r'flutter/runtime|flutter/shell|flutter engine|Dart VM|dart isolate',
+    'Impeller': r'impeller', 'Vulkan': r'vulkan|VK_ERROR_|vkCreate', 'EGL-GLES': r'\bEGL|OpenGL|GLES',
+    'graphics-failure': r'VK_ERROR_|EGL_BAD_|EGL_NOT_INITIALIZED|EGL_CONTEXT_LOST|(?:failed|unable to|could not).{0,80}(?:vulkan|EGL|impeller|GLES)',
+    'Flutter-init-failure': r'(?:failed|could not|unable to).{0,80}(?:flutter|dart VM|isolate|kernel blob)|FlutterJNI.loadLibrary failed',
+    'resource-pressure': r'OutOfMemoryError|out of memory|cannot allocate memory|ENOMEM|pthread_create failed|No space left|too many open files',
+}
+for label, pattern in patterns.items():
+    if re.search(pattern, text, re.I):
+        evidence.add(label)
+for symbol in ('SIGILL', 'SIGSEGV', 'SIGABRT', 'SIGBUS', 'SIGTRAP', 'SIGFPE', 'SIGKILL', 'SIGSYS',
+               'libndk_translation.so', 'libnativebridge.so', 'libflutter.so', 'libapp.so', 'librustdesk.so',
+               'libvulkan.so', 'libEGL.so', 'libGLESv2.so', 'libart.so', 'libc.so', 'libc++_shared.so'):
+    if symbol in text:
+        evidence.add(symbol)
+for name in re.findall(r'^(?:Caused by: )?((?:java|android|androidx|kotlin|io\.flutter)\.[A-Za-z0-9_$.]{1,100}(?:Exception|Error))(?=:|$)', text, re.M):
+    evidence.add('exception:' + name)
+for name, number in re.findall(r'^at (com\.carriez\.flutter_hbb\.[A-Za-z_$][A-Za-z0-9_$]{0,75})\.[\w$<>]+\([\w$]+\.(?:kt|java):(\d{1,6})\)$', text, re.M):
+    evidence.add('frame:' + name + ':' + number)
+print('Android smoke: evidence (not a diagnosis): ' + (', '.join(sorted(evidence)) or 'no matching evidence'))
+PY
+}
 stage='offline arm64-v8a install'
 device install --abi arm64-v8a "$apk" >/dev/null
 stage='installed package or primary ABI mismatch'
@@ -140,9 +253,10 @@ stage='missing or unexpected launcher component'
 stage='dismiss keyguard'
 guest wm dismiss-keyguard >/dev/null
 stage='clear smoke log buffers'
-device logcat -b crash -b events -b main -c >/dev/null
+device logcat -b crash -b events -b main -b system -c >/dev/null
 offline pre-launch
 stage='am start command'
+launch_attempted=yes
 launch_rc=0
 launch=$(guest am start -W --user 0 "${intent[@]}" -n "$component" 2>&1) || launch_rc=$?
 case "$launch" in
@@ -154,8 +268,18 @@ if (( launch_rc != 0 )); then exit "$launch_rc"; fi
 stage='am start did not report success'
 grep -Eq '^Status:[[:space:]]+ok[[:space:]]*$' <<<"$launch"
 printf 'Android smoke: installed arm64-v8a package and launched resolved activity\n' >&3
+# Allow first visibility to lag am start, but never retry a lost PID or restart
+# the app. The event checks below cover crashes/restarts before the first PID.
+stage='initial launcher process query'
+for _ in {1..12}; do
+    pid_rc=0
+    pid=$(guest pidof "$pkg") || pid_rc=$?
+    if (( pid_rc == 0 )) && [[ -n $pid ]]; then break; fi
+    if (( pid_rc > 1 )); then exit "$pid_rc"; fi
+    sleep 1
+done
 stage='launcher process missing'
-pid=$(guest pidof "$pkg")
+[[ -n $pid && $pid_rc == 0 ]]
 stage='unexpected launcher process count'
 [[ $pid =~ ^[0-9]+$ ]]
 for _ in {1..15}; do
@@ -168,11 +292,15 @@ done
 stage='activity state query'
 activities=$(guest dumpsys activity activities)
 stage='launcher not resumed'
-grep -F 'ResumedActivity:' <<<"$activities" | grep -F "$component"
+grep -E 'ResumedActivity[:=]' <<<"$activities" | grep -F "$component"
 stage='read crash and event logs'
 events=$(device logcat -d -b crash -b events -v brief 'am_crash:I' 'am_anr:I' 'am_proc_died:I' 'AndroidRuntime:E' 'DEBUG:F' '*:S')
 stage='package crash, process death or ANR detected'
 [[ $events != *"$pkg"* ]]
+stage='read process start events'
+starts=$(device logcat -d -b events -v raw 'am_proc_start:I' '*:S')
+stage='launcher restarted before initial process observation'
+awk -F, -v pkg="$pkg" -v pid="$pid" '$4 == pkg && ($2 != pid || ++seen > 1) {exit 1}' <<<"$starts"
 stage='read process runtime logs'
 runtime=$(device logcat -d -b main -b crash --pid="$pid" -v brief '*:E')
 stage='fatal signal, native load failure or unhandled exception detected'
