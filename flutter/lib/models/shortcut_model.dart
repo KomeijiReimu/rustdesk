@@ -627,7 +627,7 @@ void registerSessionShortcutActions(
       bind.sessionTogglePrivacyMode(
         sessionId: sessionId,
         implKey: '',
-        on: PrivacyModeState.find(ffi.id).isEmpty,
+        on: PrivacyModeState.find(ffi.id).value.isEmpty,
       );
       return;
     }

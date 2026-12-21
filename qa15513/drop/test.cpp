@@ -1,11 +1,12 @@
 #include "cm_drop_bar.h"
+#include "text_only.hpp"
 
 #include <shlobj.h>
 #include <wrl/client.h>
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 
 using Microsoft::WRL::ComPtr;
@@ -67,21 +68,18 @@ ComPtr<IDataObject> FileData(const wchar_t* path) {
 
 ComPtr<IDataObject> TextData(const wchar_t* path) {
   ComPtr<IDataObject> data;
-  CHECK(SUCCEEDED(SHCreateDataObject(nullptr, 0, nullptr, nullptr, IID_PPV_ARGS(data.GetAddressOf()))));
+  data.Attach(new TextOnly(path));
   FORMATETC text{CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-  const size_t bytes = (wcslen(path) + 1) * sizeof(wchar_t);
-  STGMEDIUM storage{};
-  storage.tymed = TYMED_HGLOBAL;
-  storage.hGlobal = GlobalAlloc(GMEM_MOVEABLE, bytes);
-  CHECK(storage.hGlobal);
-  void* buffer = GlobalLock(storage.hGlobal);
-  CHECK(buffer);
-  std::memcpy(buffer, path, bytes);
-  GlobalUnlock(storage.hGlobal);
-  CHECK(SUCCEEDED(data->SetData(&text, &storage, TRUE)));
   CHECK(data->QueryGetData(&text) == S_OK);
+  STGMEDIUM storage{};
+  CHECK(data->GetData(&text, &storage) == S_OK && storage.tymed == TYMED_HGLOBAL);
+  const auto* contents = static_cast<const wchar_t*>(GlobalLock(storage.hGlobal));
+  CHECK(contents && wcscmp(contents, path) == 0);
+  GlobalUnlock(storage.hGlobal);
+  ReleaseStgMedium(&storage);
   FORMATETC files{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-  CHECK(FAILED(data->QueryGetData(&files)));
+  CHECK(data->QueryGetData(&files) == DV_E_FORMATETC);
+  CHECK(data->GetData(&files, &storage) == DV_E_FORMATETC);
   return data;
 }
 
@@ -134,9 +132,24 @@ void Run(const wchar_t* path, const wchar_t* previous) {
     DWORD effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
     CHECK(target->DragEnter(data, MK_LBUTTON, point, &effect) == S_OK && effect == expected);
   };
-  auto drop = [](IDropTarget* target, IDataObject* data, POINTL point, DWORD expected) {
+  auto drop = [&bus](IDropTarget* target, IDataObject* data, POINTL point, DWORD expected) {
     DWORD effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
-    CHECK(target->Drop(data, 0, point, &effect) == S_OK && effect == expected);
+    const auto start = GetTickCount64();
+    const HRESULT hr = target->Drop(data, 0, point, &effect);
+    const auto end = GetTickCount64();
+    CHECK(hr == S_OK && effect == expected);
+    if (expected == DROPEFFECT_COPY) {
+      CHECK(bus.sent.size() == 1 && bus.sent.front().name == "drop");
+      const auto& payload = std::get<Map>(bus.sent.front().value);
+      const auto field = payload.find("droppedAt");
+      CHECK(field != payload.end() && std::holds_alternative<std::string>(field->second));
+      const auto& stamp = std::get<std::string>(field->second);
+      ULONGLONG ticks = 0;
+      const auto last = stamp.data() + stamp.size();
+      const auto parsed = std::from_chars(stamp.data(), last, ticks, 10);
+      CHECK(parsed.ec == std::errc{} && parsed.ptr == last);
+      CHECK(ticks != 0 && start <= ticks && ticks <= end);
+    }
   };
 
   HWND first = show("1");
@@ -175,7 +188,7 @@ void Run(const wchar_t* path, const wchar_t* previous) {
   bus.pending.reset();
   CHECK(bus.sent.empty() && IsWindowVisible(bar));
   hide(token);
-  std::puts("PASS re-enter with Shell CF_HDROP, single copy, exact Unicode path, late rejection invalidated");
+  std::puts("PASS re-enter with Shell CF_HDROP, single copy, Unicode path, droppedAt, late rejection invalidated");
 
   for (int i = 0; i < 12; ++i) {
     const auto next = std::to_string(i + 2);

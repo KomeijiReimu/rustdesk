@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::HashMap,
-    fs::{DirBuilder, File, Metadata, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,6 +34,7 @@ impl Created {
         self.path.join(leaf)
     }
 
+    #[cfg(target_os = "linux")]
     fn pin_directory(&mut self) -> Result<(), Failure> {
         let (pin, metadata, _) = send::directory(&self.path).map_err(|e| e.at("create"))?;
         if !self.matches(&metadata) {
@@ -93,13 +94,58 @@ impl Created {
     }
 
     #[cfg(windows)]
-    fn identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
+    fn identity(file: &File) -> std::io::Result<(u32, u64, u64, bool)> {
+        use winapi::um::winnt::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+
         let info = send::file_info(file)?;
-        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+            | u64::from(info.ftCreationTime.dwLowDateTime);
+        Ok((
+            info.dwVolumeSerialNumber,
+            index,
+            created,
+            info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        ))
+    }
+
+    #[cfg(windows)]
+    fn from_new_handle(
+        path: PathBuf,
+        parent: Option<usize>,
+        pin: File,
+        directory: bool,
+    ) -> Result<Self, Failure> {
+        let metadata = match pin.metadata() {
+            Ok(meta) if meta.is_dir() == directory && (directory || meta.is_file())
+                && meta.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT == 0 => meta,
+            result => {
+                // The exclusive create returned this handle. If even its identity
+                // cannot be queried, leave the item rather than deleting by name.
+                let cleanup = Self::remove_pinned(&path, pin, None);
+                hbb_common::throttled_log!(std::time::Duration::from_secs(2), warn,
+                    "Session drop stage=create cleanup_ok={} cleanup_os={:?}",
+                    cleanup.is_ok(), cleanup.err().and_then(|error| error.code));
+                return Err(match result {
+                    Err(e) => Failure::io("create", e),
+                    Ok(_) => Failure::new("create", "invalid"),
+                });
+            }
+        };
+        Ok(Self { path, parent, metadata, pin: Some(pin) })
     }
 
     #[cfg(windows)]
     fn remove(&mut self) -> Result<(), Failure> {
+        let pin = self.pin.take().ok_or_else(|| Failure::new("cleanup", "invalid"))?;
+        Self::remove_pinned(&self.path, pin, Some(self))
+    }
+
+    #[cfg(windows)]
+    fn remove_pinned(path: &Path, pin: File, recorded: Option<&Self>) -> Result<(), Failure> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::{
             Foundation::HANDLE,
@@ -114,19 +160,21 @@ impl Created {
         // identity after reopening and delete by the checked handle, not path.
         let io = |e| Failure::io("cleanup", e);
         let invalid = || Failure::new("cleanup", "invalid");
-        let pin = self.pin.take().ok_or_else(invalid)?;
         let identity = Self::identity(&pin).map_err(io)?;
         drop(pin);
         let target = OpenOptions::new()
             .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(&self.path)
+            .open(path)
             .map_err(io)?;
-        if Self::identity(&target).map_err(io)? != identity
-            || !self.matches(&target.metadata().map_err(io)?)
-        {
+        if Self::identity(&target).map_err(io)? != identity {
             return Err(invalid());
+        }
+        if let Some(item) = recorded {
+            if !item.matches(&target.metadata().map_err(io)?) {
+                return Err(invalid());
+            }
         }
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
         unsafe {
@@ -170,8 +218,9 @@ fn available_path(parent: &Created, leaf: &str, directory: bool) -> Result<PathB
     Err(Failure::new("target", "busy"))
 }
 
-fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, Failure> {
-    let mut builder = DirBuilder::new();
+#[cfg(target_os = "linux")]
+fn create_dir(path: PathBuf, parent: Option<usize>, _guard: Option<&File>) -> Result<Created, Failure> {
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     builder
@@ -189,6 +238,73 @@ fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, Failure> 
         metadata,
         pin: None,
     })
+}
+
+#[cfg(windows)]
+fn create_dir(path: PathBuf, parent: Option<usize>, guard: Option<&File>) -> Result<Created, Failure> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::{
+        core::PWSTR,
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT,
+            },
+        },
+        Win32::{
+            Foundation::{HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING},
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, SYNCHRONIZE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    let invalid = || Failure::new("create", "invalid");
+    let guard = guard.ok_or_else(invalid)?;
+    let leaf = path.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+    base::file_drag::validate_component(leaf).map_err(|_| invalid())?;
+    let mut wide: Vec<_> = leaf.encode_utf16().collect();
+    let length = u16::try_from(std::mem::size_of_val(wide.as_slice())).map_err(|_| invalid())?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(wide.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(guard.as_raw_handle()),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    let mut status = IO_STATUS_BLOCK::default();
+    // Create exactly one child of the pinned parent. A separate CreateDirectory
+    // followed by open can neither prove ownership nor safely undo a failed pin.
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            None,
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            None,
+            0,
+        )
+    };
+    if result.0 < 0 {
+        let code = unsafe { RtlNtStatusToDosError(result) };
+        return Err(Failure::io("create", std::io::Error::from_raw_os_error(code as i32)));
+    }
+    let pin = unsafe { File::from_raw_handle(handle.0) };
+    Created::from_new_handle(path, parent, pin, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -262,6 +378,11 @@ impl Receiver {
         #[cfg(target_os = "linux")]
         check_receive_capacity(parent, entries.len(), direct)?;
         let (pinned, mut guards) = send::open_folder(parent).map_err(|e| e.at("target"))?;
+        #[cfg(windows)]
+        if guards.is_empty() {
+            // A local drive root has no normal path component in open_folder.
+            guards.push(send::directory(&pinned).map_err(|e| e.at("target"))?.0);
+        }
         let root = if direct {
             let metadata = match guards.last() {
                 Some(guard) => guard.metadata(),
@@ -279,7 +400,7 @@ impl Receiver {
                 chrono::Local::now().format("%Y%m%d-%H%M%S"),
                 &uuid::Uuid::new_v4().simple().to_string()[..12]
             );
-            let mut root = create_dir(pinned.join(&name), None)?;
+            let mut root = create_dir(pinned.join(&name), None, guards.last())?;
             root.path = parent.join(name);
             root
         };
@@ -295,6 +416,7 @@ impl Receiver {
                 ..Default::default()
             },
         };
+        #[cfg(target_os = "linux")]
         if !direct {
             receiver.created[0].pin_directory()?;
         }
@@ -338,7 +460,9 @@ impl Receiver {
             };
             if entry.directory {
                 let index = self.created.len();
-                self.created.push(create_dir(path, Some(parent))?);
+                let directory = create_dir(path, Some(parent), self.created[parent].pin.as_ref())?;
+                self.created.push(directory);
+                #[cfg(target_os = "linux")]
                 self.created[index].pin_directory()?;
                 self.folders.insert(entry.name.to_lowercase(), index);
             } else {
@@ -354,6 +478,9 @@ impl Receiver {
                 let file = options
                     .open(&path)
                     .map_err(|e| Failure::io("create", e))?;
+                #[cfg(windows)]
+                self.created.push(Created::from_new_handle(path, Some(parent), file, false)?);
+                #[cfg(target_os = "linux")]
                 self.created.push(Created {
                     path,
                     parent: Some(parent),
@@ -490,6 +617,45 @@ mod tests {
         let (parent, entries) = fixture(items);
         let receiver = Receiver::new(&parent, entries).unwrap();
         (parent, receiver)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_exclusive_directory_creation_already_owns_the_rollback_pin() {
+        let (parent, _) = fixture(&[("empty", None)]);
+        let (_, guards) = send::open_folder(&parent).unwrap();
+        let path = parent.join("新建目录");
+        let mut created = create_dir(path.clone(), None, guards.last()).unwrap();
+        assert!(fs::rename(&path, parent.join("moved")).is_err());
+        assert!(create_dir(path.clone(), None, guards.last()).is_err());
+        created.remove().unwrap();
+        assert!(!path.exists());
+
+        // The early metadata-failure path must not delete a different empty directory.
+        let other = parent.join("existing");
+        fs::create_dir(&other).unwrap();
+        let mut created = create_dir(path.clone(), None, guards.last()).unwrap();
+        assert!(Created::remove_pinned(&other, created.pin.take().unwrap(), None).is_err());
+        assert!(other.is_dir());
+        assert!(path.is_dir());
+        drop(guards);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_failed_child_creation_removes_owned_directories_in_both_modes() {
+        // Valid manifest length, but the last component is too long for NTFS.
+        let child = format!("A\\{}", "x".repeat(256));
+        let (parent, entries) = fixture(&[("A", None), (&child, None)]);
+        fs::write(parent.join("keep"), b"local").unwrap();
+        for direct in [false, true] {
+            let result = Receiver::start(&parent, entries.clone().into(), direct, 7);
+            assert!(matches!(result, Err(Failure { stage: "create", .. })));
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            assert_eq!(fs::read(parent.join("keep")).unwrap(), b"local");
+        }
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

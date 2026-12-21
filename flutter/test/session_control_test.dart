@@ -292,6 +292,77 @@ void main() {
     expect(display.ffiModel.privacyStatus.protected, isFalse);
   });
 
+  testWidgets('terminal legacy clears privacy and rejects late reports until the next round',
+      (tester) async {
+    final model = window.ffiModel;
+    model.pi.platformAdditions['privacy_input_guard'] = true;
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      theme: MyTheme.lightTheme,
+      home: Scaffold(body: PrivacyStatusBadge(model)),
+    ));
+    Future<void> phase(String name, String round) => window.event({
+          'name': 'recovery', 'phase': name, 'round': round,
+          'attempt': '0', 'delay': '0', 'reason': '',
+        });
+    const active = {
+      'name': 'privacy_status', 'state': 'active', 'on': 'true',
+      'impl_key': kPrivacyModeImplExcludeFromCapture,
+      'screen': 'true', 'input': 'true',
+    };
+
+    await phase('ready', '1');
+    status('7');
+    await window.event(active);
+    final snapshot = window.snapshot;
+    await tester.pump();
+    expect(find.textContaining('Protected:'), findsOneWidget);
+    expect(model.privacyInputGuarded, isTrue);
+
+    await phase('legacy', '1');
+    await tester.pump();
+    expect(find.textContaining('Protected:'), findsNothing);
+    expect(model.privacyInputGuarded, isFalse);
+    expect(window.checkedModes(tester), isEmpty);
+    expect(control.menuLabel, isNotNull);
+
+    await model.handleCachedPeerData(snapshot, window.id);
+    await window.event(active);
+    await window.event({
+      'name': 'update_privacy_mode',
+      'inherited': kPrivacyModeImplExcludeFromCapture,
+      'restore_image_session': window.sessionId.toString(),
+    });
+    await tester.pump();
+    expect(model.cachedPeerData.updatePrivacyMode, isEmpty);
+    expect(find.textContaining('Protected:'), findsNothing);
+    expect(window.checkedModes(tester), isEmpty);
+    expect(binding.privacyRequests, isEmpty);
+
+    await phase('image', '2');
+    await window.event({...active, 'round': '1'});
+    expect(model.privacyStatus.protected, isFalse);
+    await window.event(active);
+    await phase('ready', '2');
+    await tester.pump();
+    expect(find.textContaining('Protected:'), findsOneWidget);
+    expect(window.checkedModes(tester), ['Exclude from capture']);
+  });
+
+  testWidgets('round-zero legacy still accepts unconfirmed inherited modes',
+      (tester) async {
+    await mount(tester);
+    await window.event({
+      'name': 'recovery', 'phase': 'legacy', 'round': '0',
+      'attempt': '0', 'delay': '0', 'reason': '',
+    });
+    await window.event({
+      'name': 'update_privacy_mode', 'inherited': kPrivacyModeImplMag,
+    });
+    expect(window.checkedModes(tester), ['Magnifier']);
+    expect(window.ffiModel.privacyStatus.protected, isFalse);
+  });
+
   testWidgets('privacy warnings persist without intercepting remote input',
       (tester) async {
     var taps = 0;

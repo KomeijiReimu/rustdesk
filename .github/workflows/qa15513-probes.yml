@@ -6,6 +6,34 @@ permissions:
   contents: read
   actions: read
 jobs:
+  ntfs:
+    runs-on: windows-2022
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Exercise the product receiver, sender and route on NTFS without the video stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.75.0 --profile minimal
+          printf 'mod session_drop;\n' > src/qa15513.rs
+          cat >> libs/base/Cargo.toml <<'EOF'
+
+          [[test]]
+          name = "qa15513"
+          edition = "2021"
+          path = "../../src/qa15513.rs"
+
+          [dev-dependencies]
+          uuid = { version = "1.3", features = ["v4"] }
+          chrono = "0.4"
+          sha2 = "0.10"
+          windows = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+          EOF
+          cargo +1.75.0 test -p base --test qa15513 -- --nocapture
   ole:
     runs-on: windows-2022
     timeout-minutes: 7
