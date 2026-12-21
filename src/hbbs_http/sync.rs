@@ -5,7 +5,11 @@ use std::{
 };
 
 #[cfg(not(any(target_os = "ios")))]
-use crate::{common::API_LOG_INTERVAL, ui_interface::get_builtin_option, Connection};
+use crate::{
+    common::{api_backoff, API_LOG_INTERVAL},
+    ui_interface::get_builtin_option,
+    Connection,
+};
 use hbb_common::{
     config::{self, Config, LocalConfig},
     log,
@@ -107,10 +111,22 @@ async fn start_hbbs_sync_async() {
     let mut last_sent = None;
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
+    let mut api = api_backoff::current();
+    let mut heartbeat = api_backoff::Discovery::default();
+    let mut sysinfo = api_backoff::Discovery::default();
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let url = heartbeat_url();
+                let current = api_backoff::current();
+                if !Arc::ptr_eq(&api, &current) {
+                    api = current;
+                    heartbeat = api_backoff::Discovery::default();
+                    sysinfo = api_backoff::Discovery::default();
+                    info_uploaded = InfoUploaded::default();
+                    last_sent = None;
+                    *PRO.lock().unwrap() = false;
+                }
+                let url = heartbeat_url(api.base());
                 let id = Config::get_id();
                 if url.is_empty() {
                     *PRO.lock().unwrap() = false;
@@ -144,7 +160,7 @@ async fn start_hbbs_sync_async() {
                 // we still keep the comparison on other platforms for consistency.
                 let need_upload = (!info_uploaded.uploaded || info_uploaded.username.as_ref() != Some(&sys_username)) &&
                     info_uploaded.last_uploaded.map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT).unwrap_or(true);
-                if need_upload {
+                if need_upload && sysinfo.ready() {
                     v["version"] = json!(crate::VERSION);
                     v["id"] = json!(id);
                     v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
@@ -219,8 +235,13 @@ async fn start_hbbs_sync_async() {
                             }
                         }
                     }
-                    match crate::post_request(url.replace("heartbeat", "sysinfo"), v, "").await {
-                        Ok(x)  => {
+                    let sysinfo_url = format!("{}/api/sysinfo", api.base());
+                    let response = crate::post_request_with_status(sysinfo_url, v, "").await;
+                    if api.discovering() {
+                        sysinfo.observe(&response, UPLOAD_SYSINFO_TIMEOUT.as_secs());
+                    }
+                    match response {
+                        Ok((_, x))  => {
                             if x == "SYSINFO_UPDATED" {
                                 info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
                                 log::info!("sysinfo updated");
@@ -240,6 +261,9 @@ async fn start_hbbs_sync_async() {
                         }
                     }
                 }
+                if !heartbeat.ready() && !info_uploaded.uploaded {
+                    continue;
+                }
                 if conns.is_empty() && !idle_heartbeat_due(&url, last_sent.as_ref()) {
                     continue;
                 }
@@ -253,14 +277,18 @@ async fn start_hbbs_sync_async() {
                 }
                 let modified_at = LocalConfig::get_option("strategy_timestamp").parse::<i64>().unwrap_or(0);
                 v["modified_at"] = json!(modified_at);
-                let response = crate::post_request(url, v.to_string(), "").await;
-                if let Err(err) = &response {
-                    hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed: {err:?}");
+                let response = crate::post_request_with_status(url, v.to_string(), "").await;
+                if api.discovering() {
+                    heartbeat.observe(&response, 15);
                 }
-                if let Ok(s) = response {
+                if response.is_err() {
+                    hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed");
+                }
+                if let Ok((_, s)) = response {
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
+                            sysinfo = api_backoff::Discovery::default();
                             config::Status::set("sysinfo_hash", "".to_owned());
                             log::info!("sysinfo required to forcely update");
                         }
@@ -298,12 +326,8 @@ async fn start_hbbs_sync_async() {
     }
 }
 
-fn heartbeat_url() -> String {
-    let url = crate::common::get_api_server(
-        Config::get_option("api-server"),
-        Config::get_option("custom-rendezvous-server"),
-    );
-    if url.is_empty() || crate::is_public(&url) {
+fn heartbeat_url(url: &str) -> String {
+    if url.is_empty() || crate::is_public(url) {
         return "".to_owned();
     }
     format!("{}/api/heartbeat", url)

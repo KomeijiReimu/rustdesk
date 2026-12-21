@@ -40,6 +40,7 @@ use crate::{
     ui_interface::{get_api_server as ui_get_api_server, get_option, set_option},
 };
 
+pub(crate) mod api_backoff;
 mod fork_release;
 pub(crate) use fork_release::{release_id_from_update_url, RELEASES_URL};
 
@@ -1178,9 +1179,20 @@ pub fn get_custom_rendezvous_server(custom: String) -> String {
 
 #[inline]
 pub fn get_api_server(api: String, custom: String) -> String {
+    resolve_api_server(api, custom).0
+}
+
+fn resolve_api_server(api: String, custom: String) -> (String, bool) {
     if Config::no_register_device() {
-        return "".to_owned();
+        return (String::new(), false);
     }
+    #[cfg(windows)]
+    let api = crate::platform::windows::get_license_from_exe_name()
+        .ok()
+        .map(|lic| lic.api)
+        .filter(|api| !api.is_empty())
+        .unwrap_or(api);
+    let implicit = api.is_empty();
     let mut res = get_api_server_(api, custom);
     if res.ends_with('/') {
         res.pop();
@@ -1189,20 +1201,14 @@ pub fn get_api_server(api: String, custom: String) -> String {
         && res.ends_with(":21114")
         && get_builtin_option(keys::OPTION_ALLOW_HTTPS_21114) != "Y"
     {
-        return res.replace(":21114", "");
+        res = res.replace(":21114", "");
     }
-    res
+    (res, implicit)
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
-            return lic.api.clone();
-        }
-    }
     if !api.is_empty() {
-        return api.to_owned();
+        return api;
     }
     let s0 = get_custom_rendezvous_server(custom);
     if !s0.is_empty() {
@@ -1328,7 +1334,11 @@ fn is_tcp_proxy_api_target(url: &str) -> bool {
 #[inline]
 fn should_throttle_log(url: &str) -> bool {
     url::Url::parse(url)
-        .map(|parsed| parsed.path().ends_with("/api/heartbeat"))
+        .map(|parsed| {
+            api_backoff::ENDPOINTS
+                .iter()
+                .any(|path| parsed.path().ends_with(*path))
+        })
         .unwrap_or(false)
 }
 
@@ -1558,23 +1568,19 @@ where
             warn,
             url,
             API_LOG_INTERVAL,
-            "HTTP {} to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
+            "HTTP {} to {} failed (status: {:?}), trying TCP proxy fallback",
             method,
             tcp_proxy_log_target(url),
-            http_result
-                .as_ref()
-                .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+            http_result.as_ref().ok().map(|(s, _)| *s),
         );
         match tcp_fn.await {
             Ok(resp) => return Ok(resp),
-            Err(tcp_err) => {
+            Err(_) => {
                 api_log!(
                     warn,
                     url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed"
                 );
             }
         }
@@ -1619,6 +1625,7 @@ async fn post_request_via_tcp_proxy_status(
 /// Like `post_request`, but returns the HTTP status code so callers can tell
 /// a server-side failure from success. Same fallback rules: on connection
 /// failure or 5xx, retry once through the raw TCP proxy when eligible.
+/// An unconfirmed implicit proxy may be cooling down; keep the HTTP result then.
 pub async fn post_request_with_status(
     url: String,
     body: String,
@@ -1627,37 +1634,15 @@ pub async fn post_request_with_status(
     if should_use_raw_tcp_for_api(&url) {
         return post_request_via_tcp_proxy_status(&url, &body, header).await;
     }
-    let http_result = post_request_http(&url, &body, header).await;
-    let should_fallback = match &http_result {
-        Err(_) => true,
-        Ok((status, _)) => *status >= 500,
-    };
-    if should_fallback && can_fallback_to_raw_tcp(&url) {
-        api_log!(
-            warn,
-            &url,
-            API_LOG_INTERVAL,
-            "HTTP POST to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
-            tcp_proxy_log_target(&url),
-            http_result
-                .as_ref()
-                .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
-        );
-        match post_request_via_tcp_proxy_status(&url, &body, header).await {
-            Ok(resp) => return Ok(resp),
-            Err(tcp_err) => {
-                api_log!(
-                    warn,
-                    &url,
-                    API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
-                );
-            }
-        }
-    }
-    http_result
+    let api = api_backoff::current();
+    let http = post_request_http(&url, &body, header).await;
+    api.fallback(
+        &url,
+        http,
+        || can_fallback_to_raw_tcp(&url),
+        post_request_via_tcp_proxy_status(&url, &body, header),
+    )
+    .await
 }
 
 #[async_recursion]
@@ -1714,8 +1699,7 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                            "HTTP request failed, try again, danger accept invalid cert"
                         );
                         post_request_(
                             url,
@@ -1732,8 +1716,7 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
+                            "HTTP request failed, try again with native-tls"
                         );
                         post_request_(
                             url,
