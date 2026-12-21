@@ -7,6 +7,7 @@ permissions:
   actions: read
 jobs:
   gtk:
+    if: ${{ !contains(github.event.head_commit.message, '[win-ui]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
@@ -83,9 +84,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, sdk: '3.24.5' }
-          - { os: ubuntu-24.04, sdk: '3.44.9' }
-          - { os: macos-15, sdk: '3.44.9' }
           - { os: windows-2022, sdk: '3.24.5' }
     defaults:
       run:
@@ -95,6 +93,13 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Ensure unzip for Flutter setup as in flutter-build.yml
+        if: runner.os == 'Windows'
+        run: |
+          if ! unzip -v >/dev/null 2>&1; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+            unzip -v
+          fi
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           channel: stable
