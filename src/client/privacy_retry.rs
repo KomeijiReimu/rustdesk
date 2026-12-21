@@ -1,6 +1,6 @@
 use super::{InvokeUiSession, Permission, Remote, Stream};
 use base::message_proto::{
-    back_notification::PrivacyModeState, option_message::BoolOption, Message, OptionMessage,
+    back_notification::PrivacyModeState, option_message::BoolOption, Message, OptionMessage, PeerInfo,
     PrivacyStatus, TogglePrivacyMode,
 };
 use hbb_common::{
@@ -170,6 +170,32 @@ fn local_status(state: &str, impl_key: String, on: bool) -> PrivacyStatus {
         impl_key,
         on,
         ..Default::default()
+    }
+}
+
+fn stale_legacy_open(state: PrivacyModeState, requested: &str, reply: &str, peer: &PeerInfo) -> bool {
+    use PrivacyModeState::*;
+    if requested.is_empty()
+        || reply.is_empty()
+        || requested == reply
+        || get_version_number(&peer.version) < get_version_number("1.2.4")
+    {
+        return false;
+    }
+    match state {
+        // 1.5.5-12 echoes the requested key on failure, but reports the actual
+        // implementation on success. An unadvertised request can legitimately fall back.
+        PrvOnFailed | PrvOnFailedDenied | PrvNotSupported => true,
+        PrvOnSucceeded => {
+            let Ok(extra) = serde_json::from_str::<serde_json::Value>(&peer.platform_additions) else {
+                return false;
+            };
+            extra["supported_privacy_mode_impl"].as_array().is_some_and(|modes| {
+                let advertised = |key: &str| modes.iter().any(|m| m[0].as_str() == Some(key));
+                advertised(requested) && advertised(reply)
+            })
+        }
+        _ => false,
     }
 }
 
@@ -389,12 +415,20 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         // Old hosts only echo the ID on retryable failure. Ignore acknowledgements
         // for the opposite direction while the latest switch is in flight.
-        let pending = self.privacy_retry.request.as_ref().map(|r| r.toggle.on);
+        let opening = self.privacy_retry.request.as_ref().filter(|r| r.toggle.on);
         match state {
             PrvOnSucceeded | PrvOnFailed | PrvOnFailedDenied | PrvOnFailedPlugin
-                if pending != Some(true) => return,
-            PrvOffSucceeded | PrvOffFailed if pending == Some(true) => return,
+                if opening.is_none() => return,
+            PrvOffSucceeded | PrvOffFailed if opening.is_some() => return,
             _ => {}
+        }
+        if let Some(request) = opening.filter(|_| id == 0) {
+            let lc = self.handler.lc.read().unwrap();
+            if lc.peer_info.as_ref().is_some_and(|peer| {
+                stale_legacy_open(state, &request.toggle.impl_key, &key, peer)
+            }) {
+                return;
+            }
         }
         if state == PrvOnFailed && self.can_retry_privacy_mode() && self.privacy_retry.retry(&key, id) {
             self.publish_privacy(local_status("retrying", key, false), false);
@@ -424,6 +458,28 @@ impl<T: InvokeUiSession> Remote<T> {
 mod tests {
     use super::*;
     use hbb_common::tokio;
+
+    #[test]
+    fn legacy_open_rejects_the_previous_explicit_mode_but_allows_fallback() {
+        use PrivacyModeState::*;
+        let mut peer = PeerInfo {
+            version: "1.5.5".into(),
+            platform_additions: r#"{"supported_privacy_mode_impl":[["mag",""],["vd",""]]}"#.into(),
+            ..Default::default()
+        };
+        for state in [PrvOnSucceeded, PrvOnFailed, PrvOnFailedDenied, PrvNotSupported] {
+            assert!(stale_legacy_open(state, "vd", "mag", &peer));
+            assert!(!stale_legacy_open(state, "vd", "vd", &peer));
+            assert!(!stale_legacy_open(state, "", "mag", &peer));
+            assert!(!stale_legacy_open(state, "vd", "", &peer));
+        }
+        assert!(!stale_legacy_open(PrvOffByPeer, "vd", "mag", &peer));
+        assert!(!stale_legacy_open(PrvOnSucceeded, "unsupported", "mag", &peer));
+        peer.platform_additions.clear();
+        assert!(!stale_legacy_open(PrvOnSucceeded, "vd", "mag", &peer));
+        peer.version = "1.2.3".into();
+        assert!(!stale_legacy_open(PrvOnFailed, "vd", "mag", &peer));
+    }
 
     #[test]
     fn legacy_wire_format_uses_explicit_on_and_off() {

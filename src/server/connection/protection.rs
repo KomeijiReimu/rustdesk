@@ -77,6 +77,11 @@ impl State {
             "unsupported" if self.legacy_open_pending => Legacy::PrvNotSupported,
             "failed" if self.legacy_open_pending => Legacy::PrvOnFailed,
             "failed" if !requested_on => Legacy::PrvOffFailed,
+            // An inherited or previously confirmed cover can be lost during
+            // repair. Only a terminal failure without an owner is an exit.
+            "failed" | "unsupported" if requested_on && self.last.as_ref().is_some_and(|s| !s.on) => {
+                Legacy::PrvOffUnknown
+            }
             "off" if requested_on => Legacy::PrvOffByPeer,
             "off" => Legacy::PrvOffSucceeded,
             // Rejection of another request does not cancel already queued work.
@@ -636,6 +641,20 @@ impl Connection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_repair_reports_only_terminal_loss_of_the_cover() {
+        let mut state = State::default();
+        state.inherit("existing", None);
+        state.last = Some(PrivacyStatus { on: true, ..Default::default() });
+        assert_eq!(state.legacy_reply("failed", true), None);
+        state.last = Some(PrivacyStatus::default());
+        assert_eq!(state.legacy_reply("retrying", true), None);
+        assert_eq!(state.legacy_reply("failed", true), Some(Legacy::PrvOffUnknown));
+        assert_eq!(state.legacy_reply("starting", true), None);
+        assert_eq!(state.legacy_reply("active", true), Some(Legacy::PrvOnSucceeded));
+        assert_eq!(state.legacy_reply("unsupported", true), Some(Legacy::PrvOffUnknown));
+    }
 
     #[test]
     fn legacy_probes_do_not_rewrite_preferences_or_repeat_switch_replies() {
