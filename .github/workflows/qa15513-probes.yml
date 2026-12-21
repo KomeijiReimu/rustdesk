@@ -6,6 +6,34 @@ permissions:
   contents: read
   actions: read
 jobs:
+  gtk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Verify the production GTK window with a real drag source under Xvfb
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo apt-get -y update
+          sudo apt-get -y install g++ pkg-config libgtk-3-dev xvfb xauth xdotool python3
+          printf '#include <gtk/gtk.h>\n#include <gdk/gdkx.h>\n' | g++ -std=c++14 -x c++ -dM -E $(pkg-config --cflags gtk+-3.0) - > "$RUNNER_TEMP/x11-macros"
+          grep -E '^#define FocusOut ' "$RUNNER_TEMP/x11-macros"
+          bash qa15513/gtk/test.sh
+  apple-native:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Compile the macOS privacy checks against the Apple SDK
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx clang++ -std=c++17 -c src/platform/macos.mm -o "$RUNNER_TEMP/privacy.o"
+          xcrun --sdk macosx clang++ -std=c++17 -DNO_InputMonitoringAuthStatus=1 -c src/platform/macos.mm -o "$RUNNER_TEMP/legacy.o"
+          test -s "$RUNNER_TEMP/privacy.o" && test -s "$RUNNER_TEMP/legacy.o"
   ntfs:
     runs-on: windows-2022
     timeout-minutes: 16
@@ -20,6 +48,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install 1.75.0 --profile minimal
           printf 'mod session_drop;\n' > src/qa15513.rs
+          cat qa15513/ntfs_extra.rs >> src/session_drop/receive.rs
           cat >> libs/base/Cargo.toml <<'EOF'
 
           [[test]]
@@ -33,7 +62,8 @@ jobs:
           sha2 = "0.10"
           windows = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
           EOF
-          cargo +1.75.0 test -p base --test qa15513 -- --nocapture
+          cargo +1.75.0 test -p base --test qa15513 -- --nocapture --test-threads=1 | tee ntfs.log
+          grep -F 'test result: ok. 21 passed; 0 failed;' ntfs.log
   ole:
     runs-on: windows-2022
     timeout-minutes: 7
@@ -71,15 +101,9 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: ${{ matrix.sdk == '3.24.5' && 'bridge-artifact' || 'bridge-artifact-flutter-3.44' }}
-          run-id: 50771752339
+          run-id: 50777983290
           github-token: ${{ github.token }}
           path: ./
-      - name: Run session UI and settings regressions
+      - name: Run all Flutter regressions with the matching candidate bridge
         working-directory: flutter
-        run: |
-          flutter test --no-pub --timeout 60s -r expanded \
-            test/session_drop_test.dart test/session_control_test.dart \
-            test/connection_route_details_test.dart test/connection_recovery_test.dart \
-            test/secure_signal_settings_test.dart test/peer_online_status_test.dart \
-            test/privacy_screen_preview_test.dart test/privacy_screen_test.dart \
-            test/windows_cm_window_position_test.dart test/keyboard_shortcuts_test.dart
+        run: flutter test --no-pub --timeout 60s -r expanded

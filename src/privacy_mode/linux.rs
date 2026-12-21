@@ -26,11 +26,23 @@ static ACTIVE: Mutex<Option<Lease>> = Mutex::new(None);
 // Each monitor holds one permit during its XSHM read. Installation and teardown
 // own all permits, including when setup is cancelled before ACTIVE is published.
 const ROOT_READERS: u32 = 65_536;
+type Root = tokio::sync::SemaphorePermit<'static>;
 static ROOT_CAPTURE: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(ROOT_READERS as usize);
 
 pub(crate) fn try_root_capture() -> Option<tokio::sync::SemaphorePermit<'static>> {
     ROOT_CAPTURE.try_acquire().ok()
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_setup_cannot_request_capture_exclusion() {
+    let mut requested = false;
+    let result = Display::open(&|| Err(anyhow!("cancelled")), || {
+        requested = true;
+        Err(anyhow!("unexpected grant request"))
+    });
+    assert!(result.is_err() && !requested);
 }
 
 pub(crate) fn allows_input(id: i32) -> bool {
@@ -50,15 +62,13 @@ struct Lease {
 }
 
 struct Display {
-    screen: Mutex<screen::Screen>,
     input: Mutex<input::Input>,
+    screen: Mutex<screen::Screen>,
     guest: Option<guest::Guest>,
     size: (usize, usize),
     last_check: Mutex<Instant>,
     picture_changed: AtomicBool,
     picture_failed: AtomicBool,
-    // Last to drop, even if setup finishes after its caller timed out.
-    _root: tokio::sync::SemaphorePermit<'static>,
 }
 
 pub(super) fn supported() -> bool {
@@ -95,30 +105,28 @@ pub(crate) fn preview() -> Vec<u8> {
 
 impl Display {
     fn open(
-        cancelled: &tokio::sync::oneshot::Sender<ResultType<Self>>,
-        root: tokio::sync::SemaphorePermit<'static>,
+        check: &dyn Fn() -> ResultType<()>,
+        acquire: impl FnOnce() -> ResultType<Root>,
     ) -> ResultType<Self> {
+        check()?;
         ensure!(supported(), "Unsupported privacy desktop");
         let guest = guest_desktop().then(guest::Guest::open).transpose()?;
-        ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
+        check()?;
         let (mut screen, parent) = match &guest {
             Some(guest) => {
-                let (screen, pid) = screen::Screen::shield(guest)?;
+                let (screen, pid) = screen::Screen::shield(guest, check, acquire)?;
                 (screen, Some((guest.parent.as_str(), pid)))
             }
-            None => (screen::Screen::open()?, None),
+            None => (screen::Screen::open(check, acquire)?, None),
         };
         let size = screen.size();
-        ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
-        let mut input = match &guest {
-            Some(guest) => {
-                let input = input::Input::open_on(parent)?;
-                screen.check_guest(guest)?;
-                guest.check_portal()?;
-                input
-            }
-            None => input::Input::open()?,
-        };
+        check()?;
+        let mut input = input::Input::open_on(parent, check)?;
+        if let Some(guest) = &guest {
+            screen.check_guest(guest)?;
+            guest.check_portal()?;
+        }
+        check()?;
         screen.check()?;
         ensure!(!input.check()?, "Privacy mode cancelled locally");
         Ok(Self {
@@ -129,7 +137,6 @@ impl Display {
             last_check: Mutex::new(Instant::now()),
             picture_changed: AtomicBool::new(false),
             picture_failed: AtomicBool::new(false),
-            _root: root,
         })
     }
 
@@ -202,7 +209,7 @@ fn check_guest_controller(owner: i32) -> ResultType<()> {
 
 // Setup can wait on the desktop. Only the still-live async caller may publish
 // the result; a timeout or cancellation drops both independent X connections.
-pub(super) async fn activate(owner: i32) -> ResultType<bool> {
+pub(super) async fn activate(owner: i32, cancelled: Arc<AtomicBool>) -> ResultType<bool> {
     ensure!(owner > 0, "Missing privacy owner");
     if super::check_on_conn_id(owner).transpose()?.unwrap_or(false) {
         return Ok(true);
@@ -210,21 +217,38 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
     if guest_desktop() {
         check_guest_controller(owner)?;
     }
-    let root = tokio::time::timeout(
-        Duration::from_millis(500),
-        ROOT_CAPTURE.acquire_many(ROOT_READERS),
-    )
-    .await
-    .map_err(|_| anyhow!(super::OCCUPIED))??;
+    ensure!(!cancelled.load(Ordering::Acquire), "Privacy mode cancelled");
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let (ready, prepared) = tokio::sync::oneshot::channel();
+    let (grant, permit) = tokio::sync::oneshot::channel::<Root>();
+    let token = cancelled.clone();
+    let deadline = Instant::now() + Duration::from_secs(6);
     thread::Builder::new()
         .name("privacy-display".into())
         .spawn(move || {
-            let result = Display::open(&tx, root);
+            let result = Display::open(&|| {
+                ensure!(!tx.is_closed() && !token.load(Ordering::Acquire), "Privacy mode cancelled");
+                ensure!(Instant::now() < deadline, "Privacy display setup timed out");
+                Ok(())
+            }, || {
+                ready.send(()).map_err(|_| anyhow!("Privacy mode cancelled"))?;
+                Ok(permit.blocking_recv()?)
+            });
             // If the request ended, dropping the unsent result also releases the display.
             drop(tx.send(result));
         })?;
-    let display = Arc::new(tokio::time::timeout(Duration::from_secs(6), rx).await???);
+    // Leave public capture running during portal, X11 and pixmap setup. A
+    // timed-out worker cannot touch the desktop without the grant below.
+    if tokio::time::timeout(Duration::from_secs(6), prepared).await?.is_ok() {
+        ensure!(!cancelled.load(Ordering::Acquire), "Privacy mode cancelled");
+        let root = tokio::time::timeout(
+            Duration::from_millis(500), ROOT_CAPTURE.acquire_many(ROOT_READERS),
+        ).await.map_err(|_| anyhow!(super::OCCUPIED))??;
+        ensure!(!cancelled.load(Ordering::Acquire), "Privacy mode cancelled");
+        grant.send(root).map_err(|_| anyhow!("Privacy display worker stopped"))?;
+    }
+    // Once granted, acknowledge cancellation only after grabs have unwound.
+    let display = Arc::new(rx.await??);
     let mut mode = PRIVACY_MODE.lock().unwrap();
     let mode = mode.as_mut().ok_or_else(|| anyhow!("No privacy backend"))?;
     if mode.check_on_conn_id(owner)? {
@@ -238,7 +262,12 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
     let weak = Arc::downgrade(&display);
     let picture = weak.clone();
     let size = display.size;
-    *ACTIVE.lock().unwrap() = Some(Lease { owner, display });
+    {
+        let mut active = ACTIVE.lock().unwrap();
+        ensure!(!cancelled.load(Ordering::Acquire), "Privacy mode cancelled");
+        ensure!(Instant::now() < deadline, "Privacy display setup timed out");
+        *active = Some(Lease { owner, display });
+    }
     if let Err(error) = thread::Builder::new()
         .name("privacy-watch".into())
         .spawn(move || watch(weak))

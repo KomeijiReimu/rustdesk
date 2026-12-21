@@ -180,6 +180,27 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+// Low-level hooks stay on the installing thread's desktop. The capture or
+// verification thread may already have switched to a different desktop.
+pub(super) fn covers_input_desktop() -> Option<bool> {
+    let guard = HOOK_THREAD.lock().unwrap();
+    let worker = guard.as_ref().filter(|_| is_active())?;
+    Some(thread_desktop_receives_input(worker.id) && is_active())
+}
+
+fn thread_desktop_receives_input(id: DWORD) -> bool {
+    // UOI_IO, not UOI_NAME: no desktop switch or access to the secure desktop.
+    const INPUT_DESKTOP: c_int = 6;
+    let mut selected = FALSE;
+    unsafe {
+        let desktop = GetThreadDesktop(id);
+        !desktop.is_null() && GetUserObjectInformationW(
+            desktop.cast(), INPUT_DESKTOP, (&mut selected as *mut i32).cast(),
+            std::mem::size_of_val(&selected) as DWORD, std::ptr::null_mut(),
+        ) != FALSE && selected != FALSE
+    }
+}
+
 // Only a requested, acknowledged stop permits retrying an interrupted open.
 pub fn unhook() -> ResultType<bool> {
     let mut current = HOOK_THREAD.lock().unwrap();
@@ -281,6 +302,11 @@ pub extern "system" fn privacy_mode_hook_mouse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_hook_thread_does_not_verify_input_protection() {
+        assert!(!thread_desktop_receives_input(u32::MAX));
+    }
 
     #[test]
     fn print_is_not_emergency_exit() {

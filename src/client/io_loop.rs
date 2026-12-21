@@ -215,7 +215,8 @@ impl<T: InvokeUiSession> Remote<T> {
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
         self.privacy_retry.round = round;
-        routes::observe(round, self.run_io_loop(key, token, round)).await;
+        let io = routes::observe(round, self.run_io_loop(key, token, round));
+        client::PRIVACY_LOGIN.scope(Default::default(), io).await;
     }
 
     async fn run_io_loop(&mut self, key: &str, token: &str, round: u32) {
@@ -1170,7 +1171,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::TogglePrivacyMode(ref toggle)) => {
-                            self.send_privacy_request(peer, toggle.clone()).await;
+                            self.send_privacy_request(peer, toggle.clone(), true).await;
                             return true;
                         }
                         Some(misc::Union::Option(ref option)) => {
@@ -2760,10 +2761,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.privacy_screen.finish("Permission denied");
                             self.privacy_screen.cancel_fetch();
                         }
-                        if !p.enabled && matches!(p.permission.enum_value(),
-                            Ok(Permission::Keyboard | Permission::PrivacyMode))
-                        {
-                            self.stop_privacy_retries();
+                        if !p.enabled {
+                            self.privacy_permission_denied(p.permission.enum_value().ok());
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !p.enabled && matches!(p.permission.enum_value(), Ok(Permission::Keyboard | Permission::File))
@@ -3659,6 +3658,103 @@ mod tests {
 
     async fn arrives(far: &mut Stream) -> bool {
         matches!(hbb_common::timeout(300, far.next()).await, Ok(Some(Ok(_))))
+    }
+
+    #[tokio::test]
+    async fn only_current_host_exit_suppresses_privacy_on_reconnect() {
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        *remote.handler.sender.write().unwrap() = Some(remote.sender.clone());
+        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+        let lc = remote.handler.lc.clone();
+        lc.write().unwrap().get_config().privacy_mode.v = true;
+        let restore = || lc.read().unwrap().privacy_preference().unwrap().on;
+        let request = |id| TogglePrivacyMode { request_id: id, on: true, ..Default::default() };
+        let status = |id, state: &str| PrivacyStatus {
+            request_id: id, state: state.into(), ..Default::default()
+        };
+        remote.privacy_retry.managed = true;
+        client::PRIVACY_LOGIN.scope(Some(request(1)).into(), async { remote.begin_privacy() }).await;
+        remote.is_connected = true;
+        remote.receive_privacy_status(status(1, "unknown"));
+        remote.receive_privacy_status(status(2, "off"));
+        assert!(restore());
+        remote.receive_privacy_status(status(1, "off"));
+        assert!(!restore());
+        remote.send_privacy_request(&mut peer, request(2), true).await;
+        remote.receive_privacy_status(status(1, "off"));
+        assert!(restore());
+        remote.receive_privacy_status(status(2, "stopping"));
+        assert!(!restore(), "the connection can drop before off arrives");
+        remote.send_privacy_request(&mut peer, request(3), true).await;
+        use back_notification::PrivacyModeState::{PrvOffByPeer, PrvOffUnknown};
+        remote.legacy_privacy_status(PrvOffUnknown, String::new(), 0);
+        assert!(restore());
+        remote.legacy_privacy_status(PrvOffByPeer, String::new(), 0);
+        assert!(!restore());
+        remote.send_privacy_request(&mut peer, request(4), true).await;
+        remote.handler.connection_round_state.lock().unwrap().new_round();
+        remote.receive_privacy_status(status(4, "off"));
+        assert!(restore(), "a retired round cannot suppress the new one");
+    }
+
+    #[tokio::test]
+    async fn inherited_cover_tracks_the_login_id_even_with_auto_restore_off() {
+        crate::trusted_devices::tests::initialize_config();
+        let (mut remote, _peer, _far) = remote_and_peer().await;
+        *remote.handler.sender.write().unwrap() = Some(remote.sender.clone());
+        let lc = remote.handler.lc.clone();
+        let key = crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_MAG;
+        lc.write().unwrap().id = uuid::Uuid::new_v4().to_string();
+        lc.write().unwrap().get_config().privacy_mode.v = false;
+        lc.write().unwrap().peer_info = Some(PeerInfo {
+            inherited_privacy_impl: key.into(), ..Default::default()
+        });
+        remote.privacy_retry.managed = true;
+        let accepted = client::PRIVACY_LOGIN.scope(Default::default(), async {
+            let first = lc.read().unwrap().session_login_msg(String::new(), String::new(), vec![]);
+            let login = first.login_request().restore_privacy.as_ref().unwrap();
+            assert!(!login.on);
+            let _resend = lc.read().unwrap().session_login_msg(String::new(), String::new(), vec![1; 32]);
+            remote.begin_privacy();
+            login.request_id
+        }).await;
+        remote.is_connected = true;
+        assert!(lc.read().unwrap().privacy_on);
+        for id in [accepted.wrapping_add(1).max(1), accepted] {
+            remote.receive_privacy_status(PrivacyStatus {
+                request_id: id, state: "off".into(), ..Default::default()
+            });
+            assert_eq!(lc.read().unwrap().privacy_on, id != accepted);
+        }
+        assert!(!lc.read().unwrap().get_toggle_option("privacy-mode"));
+    }
+
+    #[tokio::test]
+    async fn live_permission_revocation_prevents_reopening_even_before_off() {
+        for permission in [Permission::Keyboard, Permission::PrivacyMode] {
+            let (mut remote, mut peer, _far) = remote_and_peer().await;
+            *remote.handler.sender.write().unwrap() = Some(remote.sender.clone());
+            *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+            let lc = remote.handler.lc.clone();
+            lc.write().unwrap().get_config().privacy_mode.v = true;
+            let restore = || lc.read().unwrap().privacy_preference().unwrap().on;
+            let update = |enabled| {
+                let mut msg = Message::new();
+                msg.mut_misc().set_permission_info(PermissionInfo {
+                    permission: permission.into(), enabled, ..Default::default()
+                });
+                msg.write_to_bytes().unwrap()
+            };
+            assert!(remote.handle_msg_from_peer(&update(false), &mut peer).await);
+            assert!(restore(), "initial permission info is not a local exit");
+            remote.is_connected = true;
+            assert!(remote.handle_msg_from_peer(&update(true), &mut peer).await);
+            assert!(remote.handle_msg_from_peer(&update(false), &mut peer).await);
+            assert!(!restore());
+            let request = TogglePrivacyMode { request_id: 1, on: true, ..Default::default() };
+            remote.send_privacy_request(&mut peer, request, true).await;
+            assert!(!restore(), "a denied switch must not lift the revocation");
+        }
     }
 
     #[tokio::test]
