@@ -1,4 +1,4 @@
-name: Candidate APK isolated startup
+name: Check Windows upgrade fixture against public releases
 on:
   push:
     branches: [qa/check-15513]
@@ -6,60 +6,34 @@ permissions:
   contents: read
   actions: read
 jobs:
-  smoke:
+  baseline:
     if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
-    runs-on: ubuntu-24.04
-    timeout-minutes: 16
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { api: 30, baseline: 1 }
-          - { api: 30, baseline: 0 }
-          - { api: 34, baseline: 0 }
-    env:
-      QA_ANDROID_API: ${{ matrix.api }}
-      QA_ANDROID_BASELINE: ${{ matrix.baseline }}
+    runs-on: windows-2022
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        if: matrix.baseline == 0
-        with:
-          name: candidate-1.5.5-13-android-arm64-qa
-          run-id: 50781520674
-          github-token: ${{ github.token }}
-          path: candidate
-      - name: Bind APK to source and expected application identity
-        if: matrix.baseline == 0
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          test "$(cat COMMIT.txt)" = 52ded9c22a363f478468d89c0f48a348db410cc0
-          apk=rustdesk-1.5.5-13-arm64-v8a-qa.apk
-          echo "4b3b934d9fc0ff4c6e962e60b269fdc55f8741ba096449567d8194c6f741fdcb  $apk" | sha256sum -c -
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | grep -F "package: name='com.carriez.flutter_hbb.qa15513' versionCode='1050513' versionName='1.5.5-13'"
-          echo "SMOKE_APK=candidate/$apk" >> "$GITHUB_ENV"
-      - name: Bind the 1.5.5-12 reference to the original published arm64 package
-        if: matrix.baseline == 1
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 'https://github.com/KomeijiReimu/rustdesk/releases/download/1.5.5-12/rustdesk-1.5.5-aarch64.apk' -o previous.apk
-          echo 'f1730778823ee0387cc21e7260fb89081f5ee4406fc06d0f840813bc511742f7  previous.apk' | sha256sum -c -
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify previous.apk
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging previous.apk | grep -F "package: name='com.carriez.flutter_hbb' "
-          echo 'SMOKE_APK=previous.apk' >> "$GITHUB_ENV"
-      - name: Prepare KVM and a disposable image before disconnecting
+      - name: Retrieve published x64 installers and matching 1.5.5-12 renderer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test -c /dev/kvm
-          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' "system-images;android-$QA_ANDROID_API;google_apis;x86_64"
-      - name: Install and launch offline using ARM translation
-        timeout-minutes: 9
-        env:
-          QA_RUNNER_ENV: ${{ runner.environment }}
-        run: bash qa15513/android-smoke.sh "$SMOKE_APK"
+          mkdir pilot && cd pilot
+          for build in 7 12; do
+            curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 "https://github.com/KomeijiReimu/rustdesk/releases/download/1.5.5-$build/rustdesk-1.5.5-x86_64.exe" -o "build-$build.exe"
+          done
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17310958641/zip > renderer.zip
+          echo '1d47999b077efd686c4e634b136e8e9ad789e0794fa5366900fcda6dcb72dcf8  build-7.exe' | sha256sum -c -
+          echo '2ad6e3e5d0c23c2cdece1ac67c17aa1162300f61ee9173a501ca822339d25125  build-12.exe' | sha256sum -c -
+          echo 'a2620a8f4d00647bfa93fd040e0c5e713870ffbbbd7c64f7383c5b7f1a1eebe6  renderer.zip' | sha256sum -c -
+      - name: Exercise offline installation, update, local settings and uninstall
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Resolve-Path ./pilot).Path
+          Expand-Archive "$dir\renderer.zip" -DestinationPath "$dir\renderer"
+          $renderer = (Get-FileHash "$dir\renderer\WindowInjection.dll").Hash
+          .\qa15513\upgrade.ps1 -PreviousInstaller "$dir\build-7.exe" -CandidateInstaller "$dir\build-12.exe" -RendererSha256 $renderer
