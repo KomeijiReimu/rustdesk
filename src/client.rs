@@ -127,6 +127,7 @@ pub const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
 pub const REQUIRE_2FA: &'static str = "2FA Required";
 pub const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
 pub const LOGIN_MSG_OFFLINE: &str = "Offline";
+pub(crate) const LOGIN_MSG_RETIRING: &str = "The previous remote session is closing";
 pub const LOGIN_SCREEN_WAYLAND: &str = "Wayland login screen is not supported";
 #[cfg(target_os = "linux")]
 pub const SCRAP_UBUNTU_HIGHER_REQUIRED: &str = "ubuntu-21-04-required";
@@ -5234,6 +5235,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 #[derive(Clone)]
 pub enum Data {
     Close,
+    CloseForReconnect,
     LanVideoConsumed,
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     WindowsFileDrag(io_loop::file_drag::Event),
@@ -5291,7 +5293,7 @@ pub async fn confirm_insecure_connection(
         match data {
             Data::ContinueInsecureConnection => return true,
             Data::RejectInsecureConnection => return false,
-            Data::Close => return false,
+            Data::Close | Data::CloseForReconnect => return false,
             _ => {}
         }
     }

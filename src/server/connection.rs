@@ -419,6 +419,7 @@ pub struct Connection<'a> {
     lan_deferred: Option<Message>,
     lan_video: Option<lan_video::Window>,
     control: Option<session_control::Offer>,
+    retiring_owner: Option<session_control::Retirement>,
     inherited_privacy: Option<session_control::Inherited>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     host_lock: session_lock::Lease,
@@ -694,6 +695,7 @@ impl Connection<'_> {
             lan_deferred: None,
             lan_video: None,
             control: None,
+            retiring_owner: None,
             inherited_privacy: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             host_lock: Default::default(),
@@ -919,6 +921,7 @@ impl Connection<'_> {
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
                             }
+                            if conn.retiring_owner.is_some() { continue; }
                             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                             conn.enable_cm_drop();
                             if conn.port_forward_socket.is_some() {
@@ -1179,7 +1182,14 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                event = session_control::incoming(conn.stream, conn.retiring_owner.as_ref()) => {
+                    let res = match event {
+                        session_control::Incoming::Packet(packet) => packet,
+                        session_control::Incoming::Retired(drained) => {
+                            if !conn.resume_after_retirement(drained, &mut close).await { break; }
+                            continue;
+                        }
+                    };
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -2164,8 +2174,6 @@ impl Connection<'_> {
         if self.authorized {
             return true;
         }
-        #[cfg(windows)]
-        let authorization_started = Instant::now();
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -2207,6 +2215,16 @@ impl Connection<'_> {
         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
             return keep_alive;
         }
+        // Keep the normal pre-login loop and its packet limit while the old
+        // controller is leaving. In particular EOF, CM and logout stay live.
+        self.retiring_owner = self.retiring_privacy_owner();
+        if self.retiring_owner.is_some() { return true; }
+        self.complete_login_checks().await
+    }
+
+    async fn complete_login_checks(&mut self) -> bool {
+        #[cfg(windows)]
+        let authorization_started = Instant::now();
         // Lifted here rather than below with the rest of authorization: a multiplexed tunnel
         // narrows it again for its own framing (`port_forward_mux::cap_packet_size`), so that
         // call has to come after this one, not before.
@@ -3118,6 +3136,7 @@ impl Connection<'_> {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        if self.retiring_owner.is_some() { return; }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -6104,6 +6123,7 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        self.mark_retiring();
         self.cancel_protection_work();
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         self.end_drop_gesture();
@@ -7850,6 +7870,7 @@ pub struct AuthedConn {
     pub conn_type: AuthConnType,
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
+    pub(crate) retiring: bool,
     pub printer: bool,
 }
 
@@ -7908,6 +7929,7 @@ mod raii {
                 conn_type,
                 session_key,
                 sender,
+                retiring: false,
                 printer,
             });
             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -8381,7 +8403,7 @@ mod test {
 
     /// A loopback TCP connection as create_tcp_connection sees it, and the controller's end,
     /// which never speaks: the connection stalls in the identity handshake.
-    async fn stalled_incoming() -> (Stream, Stream, SocketAddr) {
+    pub(super) async fn stalled_incoming() -> (Stream, Stream, SocketAddr) {
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
@@ -8988,6 +9010,7 @@ mod test {
             conn_type,
             session_key,
             sender: mpsc::unbounded_channel().0,
+            retiring: false,
             printer: false,
         };
         let mine = key(7, "peer");

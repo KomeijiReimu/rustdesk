@@ -261,7 +261,8 @@ impl Controller {
 
     fn interrupted<T: InvokeUiSession>(&self, session: &Session<T>, reason: &'static str) -> Next {
         let lc = session.lc.read().unwrap();
-        let fallback = self.can_relay && lc.direct == Some(true) && !lc.policy_relay;
+        // Waiting for a host to finish closing isn't a fault on the current route.
+        let fallback = reason != "session_closing" && self.can_relay && lc.direct == Some(true) && !lc.policy_relay;
         drop(lc);
         let mut state = self.state.lock().unwrap();
         #[cfg(target_os = "android")]
@@ -425,10 +426,15 @@ impl Controller {
                         {
                             workers.write().unwrap().take();
                             if let Some(sender) = session.sender.write().unwrap().take() {
-                                let _ = sender.send(Data::Close);
+                                let request = if matches!(command, Next::Start(Some(_))) {
+                                    Data::CloseForReconnect
+                                } else {
+                                    Data::Close
+                                };
+                                let _ = sender.send(request);
                             }
                             // Keep paused/failed and existing backoff visible while
-                            // WebRTC/KCP delivers the explicit close to the host.
+                            // the previous transport delivers the close to the host.
                             if matches!(command, Next::Start(Some(_))) {
                                 let mut state = self.state.lock().unwrap();
                                 state.transition(Phase::Waiting, Instant::now());

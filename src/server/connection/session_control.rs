@@ -1,8 +1,11 @@
-use super::{ipc::Data, privacy_mode, AuthConnType, AuthedConn, Connection, AUTHED_CONNS};
+use super::{ipc::Data, privacy_mode, AuthConnType, AuthedConn, Connection, SessionKey, AUTHED_CONNS};
 use base::message_proto::{
     option_message::BoolOption, session_control::Action, Message, Misc, SessionControl, SessionMember,
 };
-use hbb_common::tokio::{sync::{broadcast, mpsc, Semaphore}, time::{timeout, Duration, Instant}};
+use hbb_common::{
+    bytes::BytesMut, Stream,
+    tokio::{sync::{broadcast, mpsc, Semaphore}, time::{timeout, timeout_at, Duration, Instant}},
+};
 use std::collections::{HashSet, VecDeque};
 
 // Two simultaneous disconnect-all requests must not each close the other requester.
@@ -143,7 +146,84 @@ impl Offer {
     }
 }
 
+fn retiring_owner(conns: &[AuthedConn], owner: i32, id: i32, key: &SessionKey) -> Option<mpsc::UnboundedSender<Data>> {
+    // A session key is only a scheduling hint. It never proves identity or
+    // authorizes a transfer, and a live owner must still be asked.
+    conns.iter().find(|c| c.conn_id == owner && owner != 0 && owner < id && c.retiring
+        && c.conn_type == AuthConnType::Remote && key.session_id != 0 && &c.session_key == key)
+        .map(|c| c.sender.clone())
+}
+
+pub(super) struct Retirement {
+    owner: i32,
+    started: Instant,
+    sender: mpsc::UnboundedSender<Data>,
+}
+
+pub(super) enum Incoming {
+    Packet(Option<std::io::Result<BytesMut>>),
+    Retired(bool),
+}
+
+pub(super) async fn incoming(stream: &mut Stream, retiring: Option<&Retirement>) -> Incoming {
+    let Some(wait) = retiring else { return Incoming::Packet(stream.next().await) };
+    // A queued CloseReason or EOF wins over simultaneous retirement. Polling
+    // again after a keepalive must not restart the deadline (3 s host lock + 1 s).
+    hbb_common::tokio::select! {
+        biased;
+        packet = stream.next() => Incoming::Packet(packet),
+        result = timeout_at(wait.started + Duration::from_secs(4), wait.sender.closed()) =>
+            Incoming::Retired(result.is_ok()),
+    }
+}
+
 impl Connection<'_> {
+    pub(super) fn mark_retiring(&self) {
+        if !self.is_authed_remote_conn() { return; }
+        let mut conns = AUTHED_CONNS.lock().unwrap();
+        if let Some(conn) = conns.iter_mut().find(|c| c.conn_id == self.inner.id
+            && c.sender.same_channel(&self.tx_from_authed)) {
+            conn.retiring = true;
+        }
+    }
+
+    pub(super) fn retiring_privacy_owner(&self) -> Option<Retirement> {
+        if !self.supports_control() || self.control.is_some() { return None; }
+        let owner = privacy_mode::get_privacy_mode_conn_id()?;
+        let key = self.session_key();
+        let sender = retiring_owner(&AUTHED_CONNS.lock().unwrap(), owner, self.inner.id, &key)?;
+        Some(Retirement { owner, started: Instant::now(), sender })
+    }
+
+    pub(super) async fn resume_after_retirement(&mut self, drained: bool, close: &mut CloseSignals) -> bool {
+        // Let the regular handlers apply all queued permissions and distinguish
+        // an explicit disconnect from a CM window disappearing on Linux logout.
+        if !self.rx_from_cm.pending.is_empty() || !self.rx_from_cm.rx.is_empty() { return true; }
+        let Some(wait) = self.retiring_owner.take() else { return false; };
+        let id = self.inner.id;
+        hbb_common::throttled_log!(Duration::from_secs(1), info,
+            "Remote #{id}: previous owner #{} drained={drained} elapsed={:?}", wait.owner, wait.started.elapsed());
+        match close.web_disconnect_requested(id) {
+            Ok(false) => {}
+            Ok(true) => { self.close_by_web_console(close).await; return false; }
+            Err(_) => return false,
+        }
+        if close.started.elapsed() >= super::LOGIN_GRACE
+            || self.unauthorized_id.as_ref().is_some_and(|u| u.is_evicted()) {
+            self.on_close("Timeout", true).await;
+            return false;
+        }
+        if !drained {
+            self.send_login_error_before_close(crate::client::LOGIN_MSG_RETIRING).await;
+            return false;
+        }
+        // Repeat the normal trust, lock and ownership checks. This is never
+        // a handoff: another live owner still requires explicit confirmation.
+        if !self.complete_login_checks().await { return false; }
+        self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone(), self.authorized);
+        true
+    }
+
     pub(super) async fn close_by_web_console(&mut self, close: &mut CloseSignals) {
         close.manual = true;
         self.send_close_reason_no_retry("Closed manually by web console").await;
@@ -167,7 +247,7 @@ impl Connection<'_> {
     }
 
     pub(super) fn awaiting_control(&self) -> bool {
-        self.control.as_ref().is_some_and(|o| o.audience.pending)
+        self.retiring_owner.is_some() || self.control.as_ref().is_some_and(|o| o.audience.pending)
     }
 
     fn audience(&self) -> Audience {
@@ -190,6 +270,8 @@ impl Connection<'_> {
         if audience.pending && !audience.others.contains(&audience.owner) {
             // The privacy owner left while the prompt was open. Do not promote
             // the pending login or reinterpret it as a non-private takeover.
+            hbb_common::throttled_log!(Duration::from_secs(1), info,
+                "Remote #{}: privacy owner left during takeover", self.inner.id);
             self.send_login_error_before_close("Connection closed").await;
             return false;
         }
@@ -208,6 +290,11 @@ impl Connection<'_> {
             Vec::new()
         };
         let listed = !members.is_empty();
+        if audience.pending {
+            hbb_common::throttled_log!(Duration::from_secs(1), info,
+                "Remote #{}: takeover pending, owner=#{}, allowed={}",
+                self.inner.id, audience.owner, audience.allowed);
+        }
         let mut misc = Misc::new();
         misc.set_session_control(SessionControl {
             action: Action::STATUS.into(), ticket,
@@ -360,7 +447,52 @@ impl Connection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hbb_common::tokio;
+    use hbb_common::{protobuf::Message as _, tokio};
+
+    #[tokio::test]
+    async fn reconnect_keeps_listening_for_cancel_until_the_owner_has_left() {
+        let (mut server, mut peer, _) = super::super::test::stalled_incoming().await;
+        let (sender, old) = mpsc::unbounded_channel();
+        let mut wait = Retirement { owner: 10, sender, started: Instant::now() };
+        server.set_max_packet_length(super::super::MAX_UNAUTHORIZED_MESSAGE);
+        let mut close = Message::new();
+        close.mut_misc().set_close_reason(String::new());
+        peer.send(&close).await.unwrap();
+        let Incoming::Packet(Some(Ok(bytes))) = incoming(&mut server, Some(&wait)).await
+            else { panic!("cancel did not reach the connection loop"); };
+        assert_eq!(Message::parse_from_bytes(&bytes).unwrap(), close);
+        wait.started = Instant::now() - Duration::from_secs(5);
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(false)));
+        wait.started = Instant::now();
+        drop(old);
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(true)));
+
+        let (mut server, peer, _) = super::super::test::stalled_incoming().await;
+        let (sender, _old) = mpsc::unbounded_channel();
+        wait.sender = sender;
+        drop(peer);
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Packet(None | Some(Err(_)))));
+    }
+
+    #[tokio::test]
+    async fn only_an_exiting_owner_of_the_same_session_can_delay_a_new_login() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let key = SessionKey { peer_id: "peer".into(), name: "name".into(), session_id: 7 };
+        let mut conns = [AuthedConn {
+            conn_id: 10, conn_type: AuthConnType::Remote, session_key: key.clone(),
+            sender, retiring: false, printer: false,
+        }];
+        assert!(retiring_owner(&conns, 10, 11, &key).is_none());
+        conns[0].retiring = true;
+        assert!(retiring_owner(&conns, 12, 13, &key).is_none());
+        assert!(retiring_owner(&conns, 10, 9, &key).is_none());
+        let other = SessionKey { session_id: 8, ..key.clone() };
+        assert!(retiring_owner(&conns, 10, 11, &other).is_none());
+        let old = retiring_owner(&conns, 10, 11, &key).unwrap();
+        assert!(!old.is_closed());
+        drop(receiver);
+        old.closed().await;
+    }
 
     #[test]
     fn handoff_observes_queued_web_disconnect_for_the_requester_only() {
@@ -411,7 +543,7 @@ mod tests {
         let (first, _rx1) = mpsc::unbounded_channel();
         let (second, _rx2) = mpsc::unbounded_channel();
         let conn = |conn_id, sender, peer_id: &str, name: &str| AuthedConn {
-            conn_id, sender, conn_type: AuthConnType::Remote, printer: false,
+            conn_id, sender, conn_type: AuthConnType::Remote, retiring: false, printer: false,
             session_key: super::super::SessionKey {
                 peer_id: peer_id.into(), name: name.into(), session_id: 123456,
             },

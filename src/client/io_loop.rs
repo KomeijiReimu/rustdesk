@@ -455,6 +455,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                // KCP's TCP socket is a local adapter, not the remote host.
+                                let d = if kcp.is_some() && matches!(d, Data::CloseForReconnect) {
+                                    Data::Close
+                                } else {
+                                    d
+                                };
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
@@ -1038,10 +1044,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     return false;
                 }
             }
-            Data::Close => {
+            Data::Close | Data::CloseForReconnect => {
                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                 self.file_drag.finish("Connection closed");
                 self.send_close_reason(peer, "").await;
+                // On an explicit route change wait for EOF, not a fixed sleep. The
+                // host locks the desktop and releases its cover before dropping TCP.
+                let reconnect = matches!(data, Data::CloseForReconnect) && self.is_connected
+                    && self.handler.is_default() && matches!(peer, Stream::Tcp(_) | Stream::WebSocket(_));
                 if peer.is_webrtc() {
                     // Reconnect starts the next round without waiting for this one, and that
                     // round reuses this peer's file clipboard channel. Give it up before the
@@ -1054,6 +1064,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     // Makes the save on exit a no-op, so it cannot write these jobs over what a
                     // newer round saved in the meantime.
                     self.is_connected = false;
+                }
+                if reconnect || peer.is_webrtc() {
                     // Dropping the stream can discard the queued reason, and then the controlled
                     // side keeps this session for a password-free reconnect. It closes once it
                     // has read the reason.
@@ -2193,6 +2205,17 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 Some(message::Union::LoginResponse(lr)) => match lr.union {
                     Some(login_response::Union::Error(err)) => {
+                        // Only the explicit pre-admission cleanup timeout may restart a
+                        // reconnect. A denial, pending takeover or ordinary close is final.
+                        #[cfg(feature = "flutter")]
+                        if err == client::LOGIN_MSG_RETIRING && peer.is_secured() && !self.is_connected
+                            && self.privacy_retry.round > 1 && self.handler.is_default()
+                            && self.recover_transport(Some("session_closing"))
+                        {
+                            hbb_common::throttled_log!(Duration::from_secs(1), info,
+                                "Previous session still closing; retrying within the reconnect budget");
+                            return false;
+                        }
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
@@ -2727,7 +2750,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         && s.action.enum_value() == Ok(session_control::Action::STATUS)
                         && s.ticket != 0 && s.pending != self.is_connected => {
                         if let Some(control) = &self.handler.recovery {
-                            if s.pending { control.auth(); }
+                            if s.pending {
+                                hbb_common::throttled_log!(Duration::from_secs(1), info,
+                                    "Takeover pending: round={} privacy={} allowed={}",
+                                    self.privacy_retry.round, s.privacy, s.allowed);
+                                control.auth();
+                            }
                             let members = if s.allowed && !s.pending && s.members.len() == s.others as usize
                                 && s.members.len() <= 128
                             {
@@ -3658,6 +3686,54 @@ mod tests {
 
     async fn arrives(far: &mut Stream) -> bool {
         matches!(hbb_common::timeout(300, far.next()).await, Ok(Some(Ok(_))))
+    }
+
+    #[tokio::test]
+    async fn tcp_reconnect_drains_until_the_host_finishes_closing() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.is_connected = true;
+        let close = remote.handle_msg_from_ui(Data::CloseForReconnect, &mut peer);
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            _ = &mut close => panic!("reconnected before the host closed"),
+            frame = far.next() => {
+                let message = Message::parse_from_bytes(&frame.unwrap().unwrap()).unwrap();
+                assert!(message.misc().has_close_reason());
+            }
+        }
+        assert!(time::timeout(Duration::from_millis(50), &mut close).await.is_err());
+        drop(far);
+        assert!(!time::timeout(Duration::from_millis(500), close).await.unwrap());
+
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        remote.is_connected = true;
+        assert!(!time::timeout(Duration::from_millis(500),
+            remote.handle_msg_from_ui(Data::Close, &mut peer)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_a_secure_pre_login_reconnect_retries_an_explicit_retirement() {
+        use crate::client::recovery::Controller;
+        for (round, secure, pending, error, retry) in [
+            (2, true, false, client::LOGIN_MSG_RETIRING, true),
+            (1, true, false, client::LOGIN_MSG_RETIRING, false),
+            (2, false, false, client::LOGIN_MSG_RETIRING, false),
+            (2, true, true, client::LOGIN_MSG_RETIRING, false),
+            (2, true, false, "Connection closed", false),
+            (2, true, false, "Connection not allowed", false),
+        ] {
+            let (mut remote, mut peer, _far) = remote_and_peer().await;
+            remote.privacy_retry.round = round;
+            if secure { peer.set_key(hbb_common::sodiumoxide::crypto::secretbox::gen_key()); }
+            let controller = Controller::new(FlutterHandler::default(), "123456", false);
+            if pending { controller.auth(); }
+            remote.handler.recovery = Some(controller);
+            let mut message = Message::new();
+            message.mut_login_response().set_error(error.into());
+            assert!(!remote.handle_msg_from_peer(&message.write_to_bytes().unwrap(), &mut peer).await);
+            assert_eq!(remote.recovery_reason, retry.then_some("session_closing"));
+        }
     }
 
     #[tokio::test]
