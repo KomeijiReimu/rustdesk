@@ -1040,7 +1040,7 @@ jobs:
           if not lookups or len(lookups) != dart.count('_lookup<'):
               raise SystemExit('Could not identify all Dart FFI symbols')
           desktop = {'XFixesCreateRegion', 'XFixesDestroyRegion', 'XFixesSetWindowShapeRegion',
-                     'MacSetPrivacyMode', 'handle_applicationShouldOpenUntitledFile',
+                     'MacSetPrivacyMode', 'MacPrivacyModeCoverage', 'handle_applicationShouldOpenUntitledFile',
                      'rustdesk_core_main_args', 'rustdesk_is_disable_installation', 'get_rustdesk_app_name'}
           android = {'session_acquire_rgba', 'session_release_rgba'}
           flags = ' -framework SystemConfiguration -Wl,-dead_strip'
