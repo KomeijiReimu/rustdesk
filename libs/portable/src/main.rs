@@ -97,6 +97,10 @@ fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
     for component in Path::new(&relative.replace('\\', "/")).components() {
         match component {
             Component::Normal(part) => {
+                #[cfg(windows)]
+                if !win::valid_component(part.to_str()?) {
+                    return None;
+                }
                 // A drive-relative name like "C:x" parses as Normal, and only a
                 // Windows host would classify "C:/..." as a Prefix, so the colon is
                 // rejected outright rather than relying on the host's parser.
@@ -156,22 +160,15 @@ fn remove_dropped_package_files(dir: &Path, current: &[String]) -> Vec<String> {
 
 fn setup(
     reader: BinaryReader,
-    dir: Option<PathBuf>,
     clear: bool,
     _args: &Vec<String>,
     _ui: &mut bool,
-) -> Option<PathBuf> {
-    let dir = if let Some(dir) = dir {
-        dir
-    } else {
-        // home dir
-        if let Some(dir) = dirs::data_local_dir() {
-            dir.join(app_dir_name(&reader.exe))
-        } else {
-            eprintln!("not found data local dir");
-            return None;
-        }
-    };
+) -> Result<PathBuf, String> {
+    let dir = dirs::data_local_dir().ok_or("not found data local dir")?;
+    #[cfg(windows)]
+    let dir = win::staging_dir(&dir, &reader).map_err(|e| format!("Invalid staging path: {e}"))?;
+    #[cfg(not(windows))]
+    let dir = dir.join(app_dir_name(&reader.exe));
 
     let mut ts = 0;
     if clear || !is_timestamp_matches(&dir, &mut ts) {
@@ -192,7 +189,7 @@ fn setup(
     win::copy_runtime_broker(&dir);
     #[cfg(linux)]
     reader.configure_permission(&dir);
-    Some(dir.join(&reader.exe))
+    Ok(dir.join(&reader.exe))
 }
 
 fn use_null_stdio() -> bool {
@@ -298,30 +295,104 @@ fn main() -> Result<(), String> {
 
     let mut ui = false;
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
+    let exe = setup(
         reader,
-        None,
         click_setup || args.contains(&"--silent-install".to_owned()),
         &args,
         &mut ui,
-    ) {
-        if click_setup {
-            args = vec!["--install".to_owned()];
-        } else if quick_support {
-            args = vec!["--quick_support".to_owned()];
-        }
-        execute(exe, args, ui);
+    )?;
+    if click_setup {
+        args = vec!["--install".to_owned()];
+    } else if quick_support {
+        args = vec!["--quick_support".to_owned()];
     }
+    execute(exe, args, ui);
     Ok(())
 }
 
 #[cfg(windows)]
 mod win {
-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+    use std::{
+        fs, io,
+        os::windows::{fs::MetadataExt, process::CommandExt},
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
     pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+
+    pub(super) fn valid_component(name: &str) -> bool {
+        if name.is_empty()
+            || name.ends_with(['.', ' '])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || name.chars().any(|c| c.is_ascii_control())
+        {
+            return false;
+        }
+        // Windows device names remain reserved even with an extension.
+        let base = name.split('.').next().unwrap_or_default().trim_end();
+        let base = base.to_ascii_uppercase();
+        let port = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"));
+        !matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) && !matches!(
+            port,
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+    }
+
+    pub(super) fn staging_dir(local: &Path, reader: &super::BinaryReader) -> io::Result<PathBuf> {
+        // The old directory holds the user's privacy picture. Never clean it or
+        // include it in the installer's recursive copy of the executable directory.
+        let root = local.join("RustDesk-Portable");
+        let dir = super::resolve_within(&root, &super::app_dir_name(&reader.exe))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if reader.exe.contains('%')
+            || super::resolve_within(&dir, &reader.exe).is_none()
+            || reader
+                .files
+                .iter()
+                .any(|file| super::resolve_within(&dir, &file.path).is_none())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        check_staging_tree(&root, &dir)?;
+        Ok(dir)
+    }
+
+    // Check both levels before reading cache metadata. XCOPY also traverses
+    // existing entries not listed in the current payload, including junctions.
+    fn check_staging_tree(root: &Path, dir: &Path) -> io::Result<()> {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        for path in [root, dir] {
+            let meta = match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(meta) => meta,
+            };
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(folder)? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                if meta.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
 
     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
         use windows::{
