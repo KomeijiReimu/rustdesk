@@ -1,0 +1,153 @@
+name: RustDesk 1.5.5-13 installation and download checks
+on:
+  push:
+    branches: [qa/check-15513-apk, qa/check-15513-exe, qa/check-15513-release, qa/check-15513-public]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  files:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted && (github.ref_name == 'qa/check-15513-release' || github.ref_name == 'qa/check-15513-public')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Download every public asset without credentials and check sizes, hashes and APK identities
+        run: bash qa15513/fetch.sh files
+      - name: Compare the four public APKs with the exact signing job output
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qa15513/fetch.sh signed-apks
+  upgrade:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted && (github.ref_name == 'qa/check-15513-exe' || github.ref_name == 'qa/check-15513-release')
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        previous: [7, 11, 12]
+    env:
+      BASELINE: ${{ matrix.previous }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Match the previous installation, installer and renderer to their digests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qa15513/fetch.sh ${{ github.ref_name == 'qa/check-15513-exe' && 'candidate-exe' || 'upgrade' }} "$BASELINE"
+      - name: Upgrade offline and check service replacement, program files, settings and user image
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $previous = ".\1.5.5-$env:BASELINE\rustdesk-1.5.5-x86_64.exe"
+          if ($env:BASELINE -eq '11') { $previous = '.\1.5.5-11\rustdesk.exe' }
+          $renderer = (Get-FileHash .\renderer\WindowInjection.dll -Algorithm SHA256).Hash
+          $hash = (Get-FileHash .\new-install.exe -Algorithm SHA256).Hash
+          $signature = (Get-AuthenticodeSignature -FilePath .\new-install.exe).Status
+          if ($signature -notin 'Valid', 'NotSigned') { throw "Unexpected Authenticode status: $signature" }
+          Write-Host "Installer SHA256 $hash; Authenticode $signature; renderer $renderer"
+          .\qa15513\upgrade.ps1 -PreviousInstaller $previous -CandidateInstaller .\new-install.exe -RendererSha256 $renderer
+          if ((Get-FileHash .\new-install.exe -Algorithm SHA256).Hash -ne $hash) { throw 'Installer changed during upgrade' }
+          Write-Host 'Verified uninstall cleanup'
+  windows:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted && github.ref_name == 'qa/check-15513-release'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Compare published Windows installers with pinned digests and obtain matching payloads
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qa15513/fetch.sh win
+      - name: Inspect signatures and install the published x64 EXE offline
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = Get-ChildItem '.\1.5.5-13' -File
+          if ($packages.Count -ne 5) { throw 'Windows package count mismatch' }
+          foreach ($package in $packages) {
+            $signature = (Get-AuthenticodeSignature -FilePath $package.FullName).Status
+            Write-Host "Authenticode $($package.Name): $signature"
+            if ($signature -notin 'Valid', 'NotSigned') { throw 'Unexpected Authenticode status' }
+          }
+          .\.github\scripts\check-candidate-installer.ps1 '.\1.5.5-13\rustdesk-1.5.5-x86_64.exe'
+      - name: Check the downloaded x64 MSI with the offline rules and user picture left by the EXE check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $picture = Join-Path $env:LOCALAPPDATA 'RustDesk\privacy-screen.bin'
+          $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $picture).Hash
+          $msi = '.\1.5.5-13\rustdesk-1.5.5-x86_64.msi'
+          Write-Host "Published MSI SHA256: $((Get-FileHash $msi -Algorithm SHA256).Hash)"
+          .\.github\scripts\check-windows-service.ps1 $msi
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $picture).Hash -ne $before) { throw 'MSI changed the local privacy picture' }
+          Write-Host 'Published x64 MSI left the local privacy picture intact'
+  macos:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted && github.ref_name == 'qa/check-15513-release'
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: bash qa15513/fetch.sh mac
+      - run: bash qa15513/macos-release.sh 1.5.5-13/rustdesk-1.5.5-{x86_64,aarch64}.dmg
+        shell: bash
+  android:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted && (github.ref_name == 'qa/check-15513-apk' || github.ref_name == 'qa/check-15513-release')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [34, 35]
+    env:
+      QA_ANDROID_API: ${{ matrix.api }}
+      QA_ANDROID_BASELINE: ${{ github.ref_name == 'qa/check-15513-apk' && '0' || '2' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Bind the APK to the expected build and verify the previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash qa15513/fetch.sh ${{ github.ref_name == 'qa/check-15513-apk' && 'candidate-apk' || 'android' }}
+      - name: Prepare KVM and emulator before isolation
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "system-images;android-$QA_ANDROID_API;google_apis;x86_64"
+      - name: Install and launch ARM64 offline, then verify HOME and resume
+        timeout-minutes: 10
+        env:
+          QA_RUNNER_ENV: ${{ runner.environment }}
+        run: bash qa15513/android-smoke.sh "$SMOKE_APK"
+  android-data:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted && github.ref_name == 'qa/check-15513-release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: bash qa15513/fetch.sh data
+      - name: Prepare a fresh AOSP image
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator 'system-images;android-33;default;x86_64'
+      - name: Verify private data survives signed x86_64 and universal upgrades
+        timeout-minutes: 10
+        env:
+          QA_RUNNER_ENV: ${{ runner.environment }}
+        shell: bash
+        run: bash qa15513/android-data.sh 1.5.5-{7,12}/rustdesk-1.5.5-x86_64.apk 1.5.5-13/rustdesk-1.5.5-{universal,x86_64}.apk
