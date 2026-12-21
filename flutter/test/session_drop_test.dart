@@ -114,6 +114,7 @@ const _offer = {
   'bytes': '2048',
   'file': 'shared/report.pdf',
 };
+const _busy = {'name': 'session_drop', 'id': '7', 'offer': '0', 'state': 'busy'};
 
 const _nativeBar = MethodChannel('rustdesk/cm-drop-bar');
 
@@ -166,10 +167,12 @@ void main() {
     model.pi.isSet.value = true;
     model.pi.platformAdditions['session_drop'] = true;
     final files = [path.absolute('local file.txt')];
+    var round = 1;
     final session = SessionDrop(
       peer: 'canvas',
       dialogs: OverlayDialogManager(),
       enabled: () => model.acceptsSessionDrop,
+      recoveryRound: () => round,
       chooseFiles: () async => FilePickerResult(
           [PlatformFile(name: 'local file.txt', path: files.single, size: 1)]),
       onAction: (action, _, paths) async => sent.add([action, paths]),
@@ -219,6 +222,8 @@ void main() {
     expect(sent.single, ['send', files]);
     sent.clear();
     model.pi.platformAdditions['desktop_drop_target'] = true;
+    // A reverse transfer must not block native placement, or a later session.
+    session.update({..._offer, 'state': 'receiving'});
     await _drop(tester, point, files, onHover: () => expect(sent, isEmpty));
     model.pi.platformAdditions.remove('desktop_drop_target');
     model.pi.platform = 'Windows';
@@ -226,6 +231,7 @@ void main() {
     expect(model.acceptsSessionCanvasDrop, isTrue);
     model.pi.platform = 'Linux';
     model.pi.platformAdditions.remove('desktop_drop');
+    round++;
     await render(false);
     await _drop(tester, point, files);
     expect(sent, [
@@ -590,19 +596,37 @@ void main() {
   testWidgets('progress and cancel stay bound to the active transfer',
       (tester) async {
     final sent = <List>[];
+    final picker = Completer<FilePickerResult?>();
+    final file = path.absolute('file.txt');
+    var picks = 0;
     final session = SessionDrop(
       peer: 'A',
       dialogs: OverlayDialogManager(),
       enabled: () => true,
+      chooseFiles: () {
+        picks++;
+        return picker.future;
+      },
       onAction: (action, offer, paths) async => sent.add([action, offer, paths]),
     );
     await tester.pumpWidget(MaterialApp(
+      builder: BotToastInit(),
       home: Scaffold(body: session.buildProgress()),
     ));
+    session.pickFiles();
     session.update({..._offer, 'state': 'receiving'});
     session.update({..._offer, 'state': 'progress', 'transferred': '1024'});
     session.update({..._offer, 'state': 'progress', 'offer': '1', 'transferred': '0'});
+    picker.complete(FilePickerResult(
+        [PlatformFile(name: 'file.txt', path: file, size: 1)]));
+    await tester.pumpAndSettle();
+    expect(find.text('A file transfer is already in progress.'), findsOneWidget);
+    session.pickFiles();
+    expect(picks, 1);
     await tester.pump();
+    session.update(_busy);
+    await tester.pumpAndSettle();
+    expect(sent, isEmpty);
     final progress = find.byType(LinearProgressIndicator);
     expect(tester.widget<LinearProgressIndicator>(progress).value, 0.5);
     expect(find.text('1.00 KB / 2.00 KB'), findsOneWidget);
@@ -613,10 +637,13 @@ void main() {
       ['cancel', _offer['offer'], []]
     ]);
     session.update({..._offer, 'state': 'sending', 'offer': '2'});
+    session.send([file]);
     await tester.pump();
+    expect(sent, hasLength(1));
     expect(progress, findsOneWidget);
     session.dispose();
-    await tester.pump();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
     expect(progress, findsNothing);
   });
 
@@ -807,7 +834,9 @@ void main() {
     expect(remoteSendBarTooltip(explicit), 'Get files from the remote computer');
     await session.showRemoteSendBar(explicit);
     await session.showRemoteSendBar({...legacy, ...explicit});
-    await tester.pump();
+    session.update(_busy);
+    await tester.pumpAndSettle();
+    expect(find.text('A file transfer is already in progress.'), findsOneWidget);
     expect(find.textContaining('Drag files or folders'), findsOneWidget);
     await tester.tap(find.text('Open file transfer'));
     expect(opened, 2);
@@ -833,12 +862,15 @@ void main() {
     expect(sent.last, ['dismiss', '', []]);
     await session.showRemoteSendBar(explicit);
     session.update(_offer);
+    session.send([path.absolute('file.txt')]);
     // Opening the native folder chooser blurs the session, not the transfer.
     session.dismissRemoteSendBar();
     expect(sent.last, ['show', '', []]);
     folder.complete(path.absolute('folder'));
     await tester.pump();
+    session.send([path.absolute('file.txt')]);
     expect(sent.last, ['save', _offer['offer'], [path.absolute('folder')]]);
+    await tester.pumpAndSettle();
     session.update({..._offer, 'state': 'receiving'});
     session.dismissRemoteSendBar();
     expect(sent.last.first, 'save');
@@ -880,6 +912,7 @@ void main() {
     expect(find.text('Choose another folder'), findsNothing);
     session.update(retry);
     session.update(retry);
+    session.update(_busy);
     await tester.pump();
     expect(find.textContaining('Cannot write to this folder.'), findsOneWidget);
     await tester.tap(find.text('Choose another folder'));

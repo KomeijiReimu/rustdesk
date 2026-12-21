@@ -15,6 +15,7 @@ import '../../models/platform_model.dart';
 enum CmDropGesture { invalid, remote, local }
 
 const _gestureMargin = Duration(milliseconds: 120);
+const _transferBusy = 'A file transfer is already in progress.';
 const _sendBarUnavailable = 'The remote send bar is unavailable. Check file permissions or use File Transfer.';
 const dropTargetUnavailable = 'This location does not accept file drops.';
 
@@ -148,18 +149,24 @@ class SessionDrop {
     }
   }
 
+  // Native desktop drops also use canSend, but have a separate transfer slot.
+  bool _warnIfBusy(int? round) {
+    final progress = _progress.value;
+    if ((progress != null && progress.round == round) ||
+        (_folder?.round == round && (_folderExpiry != null || _saveSubmitted))) {
+      _notify(_transferBusy);
+      return true;
+    }
+    return false;
+  }
+
   Future<void> showRemoteSendBar(Map<String, dynamic> additions) async {
     if (!canReceive) return;
     if (additions['session_drop_explicit'] != true) {
       openFileTransfer?.call();
       return;
     }
-    if (_requestExpiry != null) return;
-    if (_folderExpiry != null || _saveSubmitted ||
-        (_progress.value != null && _progress.value?.round == recoveryRound?.call())) {
-      _notify('A file transfer is already in progress.');
-      return;
-    }
+    if (_requestExpiry != null || _warnIfBusy(recoveryRound?.call())) return;
     final expiry = _requestExpiry = Timer(const Duration(seconds: 120), () {
       dismissRemoteSendBar();
       _notify('The file request expired.');
@@ -322,13 +329,15 @@ class SessionDrop {
     if (!canSend) return;
     final start = DateTime.now().millisecondsSinceEpoch;
     final round = recoveryRound?.call();
+    bool ready() =>
+        canSend && round == recoveryRound?.call() && !_warnIfBusy(round);
     try {
       if (paths == null) {
         if (checkGesture != null &&
             await checkGesture!(start) != CmDropGesture.local) {
           return;
         }
-        if (!canSend || round != recoveryRound?.call()) return;
+        if (!ready()) return;
         final files = await (chooseFiles?.call() ??
             FilePicker.platform.pickFiles(
               dialogTitle: translate('Upload files'),
@@ -341,7 +350,7 @@ class SessionDrop {
       if (paths.isEmpty || !paths.every(path.isAbsolute)) return;
       if (checkGesture != null &&
           await checkGesture!(start) != CmDropGesture.local) return;
-      if (canSend && round == recoveryRound?.call()) {
+      if (ready()) {
         await _post('send', '', paths);
       }
     } catch (e) {
@@ -622,6 +631,10 @@ class SessionDrop {
   void update(Map<String, dynamic> event) {
     if (_disposed) return;
     final state = event['state'];
+    if (state == 'busy') {
+      if (event['offer'] == '0') _notify(_transferBusy);
+      return;
+    }
     if (state == 'unavailable') {
       if (_requestExpiry != null) {
         _finishRequest();
