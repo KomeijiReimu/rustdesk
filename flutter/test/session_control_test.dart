@@ -98,6 +98,7 @@ class _Window extends Fake implements FFI {
 }
 
 void main() {
+  const covered = 'Remote screens covered. Keyboard and mouse blocked.';
   late _Binding binding;
   late _Window window;
   late OverlayDialogManager manager;
@@ -316,12 +317,12 @@ void main() {
     await window.event(active);
     final snapshot = window.snapshot;
     await tester.pump();
-    expect(find.textContaining('Protected:'), findsOneWidget);
+    expect(find.text(covered), findsOneWidget);
     expect(model.privacyInputGuarded, isTrue);
 
     await phase('legacy', '1');
     await tester.pump();
-    expect(find.textContaining('Protected:'), findsNothing);
+    expect(find.text(covered), findsNothing);
     expect(model.privacyInputGuarded, isFalse);
     expect(window.checkedModes(tester), isEmpty);
     expect(control.menuLabel, isNotNull);
@@ -335,7 +336,7 @@ void main() {
     });
     await tester.pump();
     expect(model.cachedPeerData.updatePrivacyMode, isEmpty);
-    expect(find.textContaining('Protected:'), findsNothing);
+    expect(find.text(covered), findsNothing);
     expect(window.checkedModes(tester), isEmpty);
     expect(binding.privacyRequests, isEmpty);
 
@@ -345,8 +346,11 @@ void main() {
     await window.event(active);
     await phase('ready', '2');
     await tester.pump();
-    expect(find.textContaining('Protected:'), findsOneWidget);
+    expect(find.text(covered), findsOneWidget);
     expect(window.checkedModes(tester), ['Exclude from capture']);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text(covered), findsNothing);
+    expect(model.privacyStatus.message, covered);
   });
 
   testWidgets('round-zero legacy still accepts unconfirmed inherited modes',
@@ -363,8 +367,11 @@ void main() {
     expect(window.ffiModel.privacyStatus.protected, isFalse);
   });
 
-  testWidgets('privacy warnings persist without intercepting remote input',
+  testWidgets('privacy warnings collapse once and let remote input through',
       (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     var taps = 0;
     final model = window.ffiModel;
     model.pi.platformAdditions['privacy_input_guard'] = true;
@@ -376,35 +383,124 @@ void main() {
         PrivacyStatusBadge(model),
       ])),
     ));
-    Future<void> report(String state, {bool input = true}) async {
+    Future<void> report(String state,
+        {bool screen = true,
+        bool input = true,
+        String impl = kPrivacyModeImplMag}) async {
       await window.event({
         'name': 'privacy_status', 'state': state, 'on': 'true',
-        'impl_key': kPrivacyModeImplMag, 'screen': 'true', 'input': '$input',
+        'impl_key': impl, 'screen': '$screen', 'input': '$input',
       });
       await tester.pump();
     }
 
+    await report('legacy');
+    expect(find.textContaining('Privacy mode is on.'), findsOneWidget);
+    expect(find.textContaining('may be visible'), findsNothing);
+    expect(model.privacyStatus.protected, isFalse);
+    expect(model.privacyInputGuarded, isFalse);
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.byIcon(Icons.info_outline), findsNothing);
     await report('unknown');
     expect(window.checkedModes(tester), ['Magnifier']);
-    expect(find.textContaining('Privacy protection unconfirmed'), findsOneWidget);
+    expect(find.text('Unable to verify screen and input protection.'),
+        findsOneWidget);
+    expect(find.textContaining('older version'), findsNothing);
     expect(model.privacyInputGuarded, isFalse);
     await report('active', input: false);
+    const warning = 'Remote screens covered. Keyboard and mouse may still work.';
+    await tester.tapAt(tester.getCenter(find.text(warning)));
+    expect(taps, 1);
     await window.event({
       'name': 'msgbox', 'type': 'custom-error', 'title': 'Privacy mode',
       'text': 'Failed', 'link': '',
     });
-    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 4));
+    await report('partial', input: false);
+    expect(find.text(warning), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
     expect(find.byType(AlertDialog), findsNothing);
-    expect(find.textContaining('Protected:'), findsNothing);
-    final warning = find.textContaining('Keyboard and mouse may still work');
-    await tester.tapAt(tester.getCenter(warning));
-    expect(taps, 1);
+    await report('partial', input: false);
+    expect(find.text(warning), findsNothing);
+    expect(find.bySemanticsLabel(warning), findsOneWidget);
+    final indicator = find.byIcon(Icons.warning_amber_rounded);
+    await tester.tapAt(tester.getCenter(indicator));
+    expect(taps, 2);
+
+    await report('partial', screen: false);
+    expect(find.textContaining('Input blocked on the remote device.'),
+        findsOneWidget);
+    expect(model.privacyInputGuarded, isTrue);
+    await report('image_failed', input: false);
+    expect(model.privacyStatus.protected, isFalse);
+    expect(find.textContaining(covered), findsNothing);
     await report('image_failed');
-    expect(find.textContaining('Custom image unavailable'), findsOneWidget);
-    expect(find.textContaining('Remote screens covered'), findsOneWidget);
+    expect(model.privacyStatus.protected, isTrue);
+    expect(find.text('$covered\nCustom image unavailable'), findsOneWidget);
+    expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
     await report('active');
     expect(model.privacyInputGuarded, isTrue);
-    expect(find.text('Protected: remote screens covered'), findsOneWidget);
+    expect(find.text(covered), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    await report('active');
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text(covered), findsNothing);
+    await report('active', impl: 'privacy_mode_impl_virtual_display');
+    expect(find.text('Physical displays off. Keyboard and mouse blocked.'),
+        findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('only a live host exit announces its reason, once per transition',
+      (tester) async {
+    Future<void> showBadge(_Window view) => tester.pumpWidget(MaterialApp(
+          navigatorKey: globalKey,
+          home: Scaffold(
+              body: PrivacyStatusBadge(view.ffiModel, key: UniqueKey())),
+        ));
+    const off = {'name': 'privacy_status', 'state': 'off', 'on': 'false'};
+    await showBadge(window);
+    await window.event(off);
+    await tester.pump();
+    expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
+    for (final (reason, message) in [
+      ('revoked', 'Privacy mode ended because permission was revoked.'),
+      ('lost', 'Privacy protection ended.'),
+      ('local', 'Privacy mode was turned off on the remote device.'),
+    ]) {
+      await window.event({
+        'name': 'privacy_status', 'state': 'active', 'on': 'true',
+        'screen': 'true', 'input': 'true',
+      });
+      await tester.pump();
+      await window.event({...off, 'reason': reason});
+      await window.event({'name': 'update_privacy_mode'});
+      await tester.pump();
+      expect(find.text(message), findsOneWidget);
+      expect(window.ffiModel.privacyStatus.message, isNull);
+      expect(window.checkedModes(tester), isEmpty);
+      await tester.pump(const Duration(seconds: 4));
+      await window.event({...off, 'reason': reason});
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(message), findsNothing);
+      await showBadge(window);
+      expect(find.text(message), findsNothing);
+    }
+
+    final display = _Window('second');
+    await showBadge(display);
+    await display.ffiModel.handleCachedPeerData(window.snapshot, display.id);
+    await tester.pump();
+    expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
+    await display.event({
+      'name': 'recovery', 'round': '2', 'phase': 'ready',
+      'attempt': '0', 'delay': '0', 'reason': '',
+    });
+    await display.event({...off, 'reason': 'local', 'round': '1'});
+    await tester.pump();
+    expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
   });
 
   testWidgets('declining without permission ends this session immediately',

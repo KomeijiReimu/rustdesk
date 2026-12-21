@@ -263,7 +263,9 @@ void setPrivacyModeDialog(
         listenable: gFFI.ffiModel,
         builder: (context, _) => Column(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (toolbarPrivacyStatus(context, gFFI) case final status?) status,
             ...privacyModeMenus().map(privacyModeCheckbox),
             if (toolbarPrivacyAction(gFFI) case final action?)
               ListTile(
@@ -288,10 +290,12 @@ void setPrivacyModeDialog(
   }, backDismiss: true, clickMaskDismiss: true);
 }
 
-Widget privacyModeCheckbox(TToggleMenu menu) => CheckboxListTile(
+Widget privacyModeCheckbox(TToggleMenu menu, {Widget? subtitle}) =>
+    CheckboxListTile(
       contentPadding: EdgeInsets.zero,
       visualDensity: VisualDensity.compact,
       title: menu.child,
+      subtitle: subtitle,
       value: menu.value,
       onChanged: menu.onChanged,
     );

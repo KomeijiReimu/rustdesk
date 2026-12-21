@@ -1629,16 +1629,20 @@ void showOptions(BuildContext context, String id, OverlayDialogManager dialogMan
       builder: (context, _) {
         final menus = privacyModeMenus();
         final action = toolbarPrivacyAction(gFFI);
-        if (menus.isEmpty && action == null) return const SizedBox.shrink();
+        final status = toolbarPrivacyStatus(context, gFFI);
+        if (menus.isEmpty && action == null) {
+          return status ?? const SizedBox.shrink();
+        }
         if (menus.length == 1 &&
             action == null &&
             !canSetPrivacyScreenImage(gFFI)) {
-          return privacyModeCheckbox(menus.single);
+          return privacyModeCheckbox(menus.single, subtitle: status);
         }
         return ListTile(
           contentPadding: EdgeInsets.zero,
           visualDensity: VisualDensity.compact,
           title: menus.isEmpty ? action!.child : Text(translate('Privacy mode')),
+          subtitle: menus.isEmpty ? status : null,
           onTap: menus.isEmpty
               ? action!.onPressed
               : () => setPrivacyModeDialog(dialogManager, privacyModeMenus),

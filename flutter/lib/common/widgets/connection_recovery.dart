@@ -152,6 +152,7 @@ class _RecoveryPanelState extends State<_RecoveryPanel> {
       _ => 'Reconnecting...',
     };
     final reason = switch (recovery.reason) {
+      'session_closing' => 'The previous remote session is closing',
       'offline' => 'Remote desktop is offline',
       'timeout' => 'Timeout',
       'no_image' => 'No image received',
@@ -279,11 +280,6 @@ class _RecoveryPanelState extends State<_RecoveryPanel> {
 Future<void> showConnectionMethodDialog(FFI ffi) async {
   final model = ffi.ffiModel;
   if (model.recovery.obscured || ffi.closed) return;
-  final warnAboutScreen = model.pi.features.privacyMode ||
-      bind.sessionGetToggleOptionSync(
-          sessionId: ffi.sessionId, arg: 'privacy-mode') ||
-      bind.sessionGetToggleOptionSync(
-          sessionId: ffi.sessionId, arg: 'lock-after-session-end');
   var choice = 'auto';
   final action = await ffi.dialogManager.show<String>((update, close, _) {
     return CustomAlertDialog(
@@ -312,12 +308,31 @@ Future<void> showConnectionMethodDialog(FFI ffi) async {
               ),
           Text(translate('Reconnecting briefly interrupts this session. '
               'Your saved settings will not change.')),
-          if (warnAboutScreen)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(translate('Reconnecting can end privacy mode or lock '
-                  'the remote screen.')),
-            ),
+          ListenableBuilder(
+            listenable: model,
+            builder: (_, __) {
+              // Support and the saved automatic request are not live status.
+              final privacy = model.privacyStatus.activeImpl.isNotEmpty;
+              final lock = model.keyboard &&
+                  !model.viewOnly &&
+                  !model.isPeerAndroid &&
+                  model.pi.platformAdditions['lock_after_session_end'] != false &&
+                  bind.sessionGetToggleOptionSync(
+                      sessionId: ffi.sessionId, arg: 'lock-after-session-end');
+              final warning = switch ((privacy, lock)) {
+                (true, true) => 'Reconnecting may turn off privacy mode and '
+                    'lock the remote screen.',
+                (true, false) => 'Reconnecting may turn off privacy mode.',
+                (false, true) => 'Reconnecting may lock the remote screen.',
+                _ => null,
+              };
+              if (warning == null) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(translate(warning)),
+              );
+            },
+          ),
         ],
       ),
       actions: [

@@ -1298,6 +1298,18 @@ void _requestPrivacyMode(FFI ffi, String implKey, bool on) {
       sessionId: ffi.sessionId, implKey: implKey, on: on);
 }
 
+Widget? toolbarPrivacyStatus(BuildContext context, FFI ffi) {
+  final message = ffi.ffiModel.privacyStatus.message;
+  if (message == null) return null;
+  final label = Text(message, style: Theme.of(context).textTheme.bodySmall);
+  if (isMobile) return label;
+  return Container(
+    constraints: const BoxConstraints(maxWidth: 300),
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+    child: label,
+  );
+}
+
 // A saved request can be cancelled even if the peer never turned a mode on.
 // It must not check a mode in the menu or disable display switching.
 TTextMenu? toolbarPrivacyAction(FFI ffi) {

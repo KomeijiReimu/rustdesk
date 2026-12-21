@@ -1823,10 +1823,16 @@ class _DisplayMenuState extends State<_DisplayMenu> {
             toolbarPrivacyMode(privacyModeState, context, id, ffi);
         final canSetImage = canSetPrivacyScreenImage(ffi);
         final action = toolbarPrivacyAction(ffi);
+        final status = toolbarPrivacyStatus(context, ffi);
+        final single =
+            privacyModeList.length == 1 && !canSetImage && action == null;
+        if (status != null && (single || privacyModeList.isEmpty)) {
+          menuChildren.add(status);
+        }
         if (privacyModeList.isEmpty && action != null) {
           menuChildren.add(MenuButton(
               ffi: ffi, child: action.child, onPressed: action.onPressed));
-        } else if (privacyModeList.length == 1 && !canSetImage && action == null) {
+        } else if (single) {
           menuChildren.add(CkbMenuButton(
               value: privacyModeList[0].value,
               onChanged: privacyModeList[0].onChanged,
@@ -1839,6 +1845,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                 ffi: widget.ffi,
                 child: Text(translate('Privacy mode')),
                 menuChildren: [
+                  if (status != null) status,
                   for (final e in privacyModeList)
                     CkbMenuButton(
                         value: e.value,

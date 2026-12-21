@@ -179,6 +179,7 @@ class FfiModel with ChangeNotifier {
   bool get inputBlocked => _inputBlocked;
   PrivacyStatus get privacyStatus =>
       PrivacyStatus(cachedPeerData.updatePrivacyMode);
+  PrivacyNotice? privacyNotice;
   bool get privacyInputGuarded =>
       !recovery.obscured &&
       _pi.platformAdditions['privacy_input_guard'] == true &&
@@ -391,6 +392,7 @@ class FfiModel with ChangeNotifier {
   void _clearPrivacyMode() {
     if (cachedPeerData.updatePrivacyMode.isEmpty) return;
     cachedPeerData.updatePrivacyMode = {};
+    privacyNotice = null;
     final peerId = parent.target?.id;
     if (peerId != null &&
         Get.isRegistered<RxString>(tag: PrivacyModeState.tag(peerId))) {
@@ -2021,6 +2023,7 @@ class FfiModel with ChangeNotifier {
         if (evt['on'] == 'true' && evt['impl_key'] == '' && previous.isNotEmpty)
           'impl_key': previous,
       };
+      privacyNotice = privacyStatus.noticeAfter(privacyNotice, live: live);
       if (Get.isRegistered<RxString>(tag: PrivacyModeState.tag(peerId))) {
         PrivacyModeState.find(peerId).value = privacyStatus.activeImpl;
       }

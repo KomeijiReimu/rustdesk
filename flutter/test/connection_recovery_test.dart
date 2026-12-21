@@ -2,9 +2,13 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/connection_recovery.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/common/widgets/toolbar.dart' show toolbarPrivacyMode;
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:flutter_hbb/mobile/widgets/dialog.dart' show setPrivacyModeDialog;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -12,11 +16,13 @@ class _Binding extends Fake implements RustdeskImpl {
   final actions = <String>[];
   final translations = <String, String>{};
   bool lockOnDisconnect = false;
+  bool automaticPrivacy = false;
 
   @override
   bool sessionGetToggleOptionSync(
           {required SessionID sessionId, required String arg, dynamic hint}) =>
-      arg == 'lock-after-session-end' && lockOnDisconnect;
+      (arg == 'lock-after-session-end' && lockOnDisconnect) ||
+      (arg == 'privacy-mode' && automaticPrivacy);
 
   @override
   Future<void> sessionRecoveryAction({
@@ -50,7 +56,8 @@ class _Binding extends Fake implements RustdeskImpl {
 
 void main() {
   final binding = _Binding();
-  const warning = 'Reconnecting can end privacy mode or lock the remote screen.';
+  const lockWarning = 'Reconnecting may lock the remote screen.';
+  const privacyWarning = 'Reconnecting may turn off privacy mode.';
   setUpAll(() async {
     isTest = true;
     platformFFI.setBindingForTesting(binding);
@@ -66,13 +73,19 @@ void main() {
     gFFI.ffiModel.waitForFirstImage.value = true;
     gFFI.qualityMonitorModel.resetForRecovery();
     gFFI.ffiModel.pi.features.privacyMode = false;
+    gFFI.ffiModel.pi.platformAdditions.remove('lock_after_session_end');
+    gFFI.ffiModel.pi.platformAdditions
+        .remove(kPlatformAdditionsSupportedPrivacyModeImpl);
+    gFFI.ffiModel.clearPermissions();
     binding.lockOnDisconnect = false;
+    binding.automaticPrivacy = false;
     binding.actions.clear();
     binding.translations.clear();
   });
 
   void phase(String value,
       {int attempt = 2,
+      String reason = 'timeout',
       bool relay = false,
       bool canRelay = true,
       bool forcedRelay = false}) {
@@ -84,7 +97,7 @@ void main() {
       'relay': relay ? '1' : '0',
       'can_relay': canRelay ? '1' : '0',
       'forced_relay': forcedRelay ? '1' : '0',
-      'reason': 'timeout',
+      'reason': reason,
     });
   }
 
@@ -215,6 +228,7 @@ void main() {
       'Attempt {}': '第 {} 次尝试',
       'Elapsed: {} s': '已用时 {} 秒',
       'Retrying in {} s': '{} 秒后重试',
+      'The previous remote session is closing': '正在结束上一次连接',
     });
     await mount(tester, const SizedBox.expand());
     phase('connecting', attempt: 1);
@@ -230,8 +244,9 @@ void main() {
     expect(find.text('已用时 1 秒'), findsOneWidget);
     expect(find.text('直接连接 · UDP/KCP'), findsOneWidget);
 
-    phase('waiting', relay: true);
+    phase('waiting', relay: true, reason: 'session_closing');
     await tester.pump();
+    expect(find.text('正在结束上一次连接'), findsOneWidget);
     expect(find.text('直接连接 · UDP/KCP'), findsNothing);
     expect(find.text('本次使用服务器中继'), findsOneWidget);
     expect(find.text('第 3 轮 · 第 2 次尝试'), findsOneWidget);
@@ -329,7 +344,8 @@ void main() {
     gFFI.qualityMonitorModel.updateQualityStatus({'delay': '42'});
     await tester.pump();
     expect(find.text('Recent delay: 42 ms'), findsOneWidget);
-    expect(find.text(warning).hitTestable(), findsNothing);
+    expect(find.text(lockWarning).hitTestable(), findsNothing);
+    expect(find.textContaining('privacy mode'), findsNothing);
     await tester.ensureVisible(find.text('Use server relay once'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Use server relay once'));
@@ -337,7 +353,7 @@ void main() {
     expect(binding.actions, isEmpty);
     await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -400));
     await tester.pumpAndSettle();
-    expect(find.text(warning).hitTestable(), findsOneWidget);
+    expect(find.text(lockWarning).hitTestable(), findsOneWidget);
     await tester.tap(find.text('Reconnect'));
     await tester.pump();
     expect(binding.actions, ['relay']);
@@ -349,11 +365,88 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Use server relay once'), findsNothing);
     expect(find.textContaining('Recent delay:'), findsNothing);
-    expect(find.text(warning), findsNothing);
+    expect(find.text(lockWarning), findsNothing);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
     expect(find.text('Connection method'), findsNothing);
     expect(binding.actions, ['relay']);
+  });
+
+  testWidgets('reconnect only warns about current privacy and applicable locking',
+      (tester) async {
+    final model = gFFI.ffiModel;
+    final event = model.startEventListener(gFFI.sessionId, 'peer');
+    model.pi.features.privacyMode = true;
+    binding.automaticPrivacy = true;
+    await mount(tester, const SizedBox.expand());
+    showConnectionMethodDialog(gFFI);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('privacy mode'), findsNothing);
+    expect(find.text(lockWarning), findsNothing);
+
+    await event({'name': 'privacy_status', 'state': 'legacy', 'on': 'true'});
+    await tester.pump();
+    expect(find.text(privacyWarning), findsOneWidget);
+    expect(find.textContaining('lock the remote screen'), findsNothing);
+    binding.lockOnDisconnect = true;
+    await event({
+      'name': 'privacy_status', 'state': 'active', 'on': 'true',
+      'screen': 'true', 'input': 'true',
+    });
+    await tester.pump();
+    expect(find.text('Reconnecting may turn off privacy mode and '
+        'lock the remote screen.'),
+        findsOneWidget);
+    await event({'name': 'privacy_status', 'state': 'off', 'on': 'false'});
+    await tester.pump();
+    expect(find.textContaining('privacy mode'), findsNothing);
+    expect(find.text(lockWarning), findsOneWidget);
+    model.pi.platformAdditions['lock_after_session_end'] = false;
+    await event({'name': 'privacy_status', 'state': 'off', 'on': 'false'});
+    await tester.pump();
+    expect(find.text(lockWarning), findsNothing);
+    await tester.tap(find.text('Cancel'));
+    await tester.pump();
+    expect(binding.actions, isEmpty);
+  });
+
+  testWidgets('privacy selection keeps the current status after the badge hides',
+      (tester) async {
+    final model = gFFI.ffiModel;
+    final event = model.startEventListener(gFFI.sessionId, 'peer');
+    PrivacyModeState.init('peer');
+    addTearDown(() => PrivacyModeState.delete('peer'));
+    model.pi.features.privacyMode = true;
+    model.pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl] = [
+      [kPrivacyModeImplMag, 'Magnifier'],
+      [kPrivacyModeImplExcludeFromCapture, 'Exclude from capture'],
+    ];
+    await mount(tester, const Text('remote'));
+    await event({
+      'name': 'privacy_status', 'state': 'active', 'on': 'true',
+      'impl_key': kPrivacyModeImplMag, 'screen': 'true', 'input': 'true',
+    });
+    await tester.pump();
+    const covered = 'Remote screens covered. Keyboard and mouse blocked.';
+    expect(find.text(covered), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text(covered), findsNothing);
+    final context = tester.element(find.text('remote'));
+    setPrivacyModeDialog(
+        gFFI.dialogManager,
+        () => toolbarPrivacyMode(
+            PrivacyModeState.find('peer'), context, 'peer', gFFI));
+    await tester.pumpAndSettle();
+    expect(find.text(covered), findsOneWidget);
+    final choices = find.byType(CheckboxListTile);
+    expect(choices, findsNWidgets(2));
+    expect(tester.widget<CheckboxListTile>(choices.first).value, isTrue);
+    await event({'name': 'privacy_status', 'state': 'off', 'on': 'false'});
+    await tester.pump();
+    expect(find.text(covered), findsNothing);
+    expect(tester.widget<CheckboxListTile>(choices.first).value, isFalse);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('forced relay is a policy, not a one-time route choice',
@@ -365,7 +458,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Always connect via relay'), findsOneWidget);
     expect(find.text('Use server relay once'), findsNothing);
-    expect(find.text(warning), findsOneWidget);
+    expect(find.textContaining('privacy mode'), findsNothing);
+    expect(find.textContaining('lock the remote screen'), findsNothing);
     await tester.tap(find.text('Cancel'));
     await tester.pump();
     phase('paused', relay: true, forcedRelay: true);
