@@ -355,7 +355,7 @@ pub enum SwitchSidesUuidAction {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum DropGesture {
     Show,
-    Claim,
+    Claim { dropped_at: u64 },
     Grant,
     End,
 }

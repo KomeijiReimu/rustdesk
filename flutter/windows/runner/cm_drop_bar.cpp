@@ -155,6 +155,8 @@ class CmDropBar final : public flutter::Plugin, private FileDropEvents {
 
   void Finish(bool drop) {
     if (!token_ || finished_) return;
+    // Timestamp the OLE callback, not the later Flutter/IPC delivery.
+    const auto dropped_at = GetTickCount64();
     finished_ = true;
     const std::weak_ptr<const std::string> pending = token_;
     SetWindowPos(window_, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE |
@@ -171,7 +173,8 @@ class CmDropBar final : public flutter::Plugin, private FileDropEvents {
       cancel();
       return;
     }
-    Map args{{Value("token"), Value(*token_)}, {Value("paths"), Value(std::move(paths_))}};
+    Map args{{Value("token"), Value(*token_)}, {Value("paths"), Value(std::move(paths_))},
+             {Value("droppedAt"), Value(std::to_string(dropped_at))}};
     channel_.InvokeMethod("drop", std::make_unique<Value>(std::move(args)),
         std::make_unique<flutter::MethodResultFunctions<Value>>(
             [cancel](const Value* value) {
@@ -187,10 +190,13 @@ class CmDropBar final : public flutter::Plugin, private FileDropEvents {
     if (!token_ || finished_) return false;
     const std::string_view event(action);
     if (event == "leave") {
-      Finish(false);
+      // Leaving the hit area is not cancelling the explicit request. Never
+      // reuse this selection if a different object is dragged back in.
+      paths_.clear();
       return false;
     }
     if (event == "enter") {
+      paths_.clear();
       if (paths.empty() || !std::all_of(paths.begin(), paths.end(), IsLocalPath)) return false;
       paths_ = List(paths.begin(), paths.end());
     }

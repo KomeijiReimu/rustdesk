@@ -1,0 +1,57 @@
+name: Candidate component checks
+on:
+  push:
+    branches: [qa/check-15513]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ole:
+    runs-on: windows-2022
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Exercise real Win32 OLE target with a local Shell data object
+        run: ./qa15513/drop/test.ps1
+  dart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['3.24.5', '3.44.9']
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.sdk }}
+          cache: false
+      - name: Match the production SDK and pinned pubspec
+        run: |
+          if [[ '${{ matrix.sdk }}' == '3.24.5' ]]; then
+            git -C "$FLUTTER_ROOT" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          else
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          cd flutter && flutter pub get --enforce-lockfile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ matrix.sdk == '3.24.5' && 'bridge-artifact' || 'bridge-artifact-flutter-3.44' }}
+          run-id: 50771752339
+          github-token: ${{ github.token }}
+          path: ./
+      - name: Run session UI and settings regressions
+        working-directory: flutter
+        run: |
+          flutter test --no-pub --timeout 60s -r expanded \
+            test/session_drop_test.dart test/session_control_test.dart \
+            test/connection_route_details_test.dart test/connection_recovery_test.dart \
+            test/secure_signal_settings_test.dart test/peer_online_status_test.dart \
+            test/privacy_screen_preview_test.dart test/privacy_screen_test.dart \
+            test/windows_cm_window_position_test.dart test/keyboard_shortcuts_test.dart

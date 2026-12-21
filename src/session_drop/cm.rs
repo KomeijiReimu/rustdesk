@@ -227,7 +227,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             }
             return Ok(());
         }
-        if let Action::Drag(token, paths) = action {
+        if let Action::Drag(token, dropped_at, paths) = action {
             if self.can_drag_out() {
                 if let Some(bar) = &mut self.drop_bar {
                     if bar.token == token && bar.selection.is_none() && bar.started.elapsed() < Duration::from_secs(120) {
@@ -236,7 +236,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         hbb_common::throttled_log!(Duration::from_secs(2), info,
                             "Session drop operation={id} direction=send stage=drop elapsed_ms={}", bar.started.elapsed().as_millis());
                         bar.selection = Some((id, paths));
-                        self.stream.send(&Data::SessionDropGesture { token, phase: DropGesture::Claim }).await?;
+                        self.stream.send(&Data::SessionDropGesture {
+                            token, phase: DropGesture::Claim { dropped_at },
+                        }).await?;
                     }
                 }
             }
