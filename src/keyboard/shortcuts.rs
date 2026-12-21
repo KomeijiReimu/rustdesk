@@ -340,7 +340,11 @@ pub fn match_event(event: &rdev::Event) -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     if super::MODIFIERS_STATE.lock().unwrap().get(&rdev::Key::AltGr) == Some(&true) {
-        match crate::platform::linux::right_alt_is_level3_shift() {
+        #[cfg(not(all(test, feature = "flutter")))]
+        use crate::platform::linux::right_alt_is_level3_shift;
+        #[cfg(all(test, feature = "flutter"))]
+        let right_alt_is_level3_shift = tests::RIGHT_ALT_QUERY.get();
+        match right_alt_is_level3_shift() {
             Ok(true) => return None,
             Ok(false) => {}
             Err(err) => {
@@ -1321,6 +1325,12 @@ mod tests {
         assert!(!release_events[0].down);
     }
 
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    std::thread_local! {
+        pub(super) static RIGHT_ALT_QUERY: std::cell::Cell<fn() -> hbb_common::ResultType<bool>> =
+            std::cell::Cell::new(crate::platform::linux::right_alt_is_level3_shift);
+    }
+
     #[cfg(feature = "flutter")]
     #[test]
     fn alt_only_shortcut_neutralizes_windows_menu() {
@@ -1359,6 +1369,26 @@ mod tests {
                 }
             };
             handle(&make_press(alt));
+            #[cfg(target_os = "linux")]
+            let _layout = (alt == Key::AltGr).then(|| {
+                struct Restore(fn() -> hbb_common::ResultType<bool>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        RIGHT_ALT_QUERY.set(self.0);
+                    }
+                }
+                // The same physical Right Alt must preserve text input on AltGraph
+                // layouts and when XKB is unavailable, but fire on ordinary Alt layouts.
+                let dispatch_m = || {
+                    try_dispatch(Some(&SID_A), &make_press(Key::KeyM), mode, || "windows".into(), &send)
+                };
+                let restore = Restore(RIGHT_ALT_QUERY.replace(|| Ok(true)));
+                assert!(!dispatch_m(), "AltGraph+M must pass through in {mode}");
+                RIGHT_ALT_QUERY.set(|| hbb_common::bail!("X display unavailable"));
+                assert!(!dispatch_m(), "unknown Right Alt must pass through in {mode}");
+                RIGHT_ALT_QUERY.set(|| Ok(false));
+                restore
+            });
             handle(&make_press(Key::KeyM));
             handle(&make_press(Key::KeyM));
             handle(&make_release(Key::KeyM));
