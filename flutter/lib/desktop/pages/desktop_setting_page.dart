@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/connection_settings.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -525,13 +526,6 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final signal = !isWeb && !incomingOnly ? SecureSignalSettings() : null;
-    final signalHint = signal?.hint ?? '';
-
-    Widget connectionHint(String text) => Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: Text(text, style: Theme.of(context).textTheme.bodySmall),
-        ).marginOnly(left: _kContentHSubMargin);
 
     final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
     (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
@@ -630,29 +624,19 @@ class _GeneralState extends State<_General> {
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
-      if (signal != null) ...[
+      if (isWeb && !incomingOnly) ...[
         _OptionCheckBox(
           context,
-          'Enable TCP hole punching',
-          kOptionEnableTcpPunch,
+          'Enable WebRTC P2P connection',
+          kOptionEnableWebrtc,
           isServer: false,
+          update: (_) {
+            if (mounted) setState(() {});
+          },
         ),
-        if (signalHint.isNotEmpty) connectionHint(signalHint),
-        directOption('Enable UDP hole punching', kOptionEnableUdpPunch, signal),
-        directOption(
-            'Enable IPv6 P2P connection', kOptionEnableIpv6Punch, signal),
+        if (mainGetLocalBoolOptionSync(kOptionEnableWebrtc))
+          const RelayFallbackDelay().marginOnly(left: _kContentHSubMargin),
       ],
-      if (!incomingOnly) ...webrtcOptions(context, signal),
-      if (signal != null && signal.scope.isNotEmpty) ...[
-        directOption(
-            'Allow public STUN servers', kOptionSecureSignalPublicStun, signal),
-        connectionHint(translate('secure-signal-public-stun-tip')),
-      ],
-      if (signal != null && signal.enrolled)
-        _SubButton('Forget trusted server key', () async {
-          await signal.forgetKey();
-          if (mounted) setState(() {});
-        }, signal.canForget),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -943,94 +927,6 @@ class _GeneralState extends State<_General> {
     });
   }
 
-  Widget directOption(String label, String key, SecureSignalSettings? signal) =>
-      _OptionCheckBox(
-        context,
-        label,
-        key,
-        isServer: false,
-        enabled: signal?.canChange(key) ?? true,
-        optGetter: signal == null ? null : () => signal.getOption(key),
-        optSetter: signal?.setOption,
-        update: (_) {
-          if (mounted) setState(() {});
-        },
-      );
-
-  // How long an already-connected relay is held back to give the direct WebRTC
-  // attempt a chance to win. It only means anything while WebRTC is on, so it
-  // follows the checkbox as an indented sub-option and is hidden outright when
-  // the box is clear — the shape `directIp` uses for its port.
-  List<Widget> webrtcOptions(
-      BuildContext context, SecureSignalSettings? signal) {
-    final stored = bind.mainGetLocalOption(key: kOptionRelayFallbackDelay);
-    final controller = TextEditingController(text: stored);
-    // What the field holds against what is saved. Apply is offered only while
-    // the two differ, so an untouched field shows no button at all, and neither
-    // does one typed back to its saved value or cleared when nothing was saved
-    // — the state an "edited" flag alone would still call dirty.
-    final typed = RxString(stored);
-    final saved = RxString(stored);
-    return [
-      directOption('Enable WebRTC P2P connection', kOptionEnableWebrtc, signal),
-      () {
-        final enabled = signal?.getOption(kOptionEnableWebrtc) ??
-            mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
-        final isOptFixed = isOptionFixed(kOptionRelayFallbackDelay);
-        return Offstage(
-          offstage: !enabled,
-          child: Tooltip(
-            message: translate('relay-fallback-delay-tip'),
-            child: _SubLabeledWidget(
-              context,
-              'Relay fallback delay in seconds',
-              Row(children: [
-                SizedBox(
-                  width: 95,
-                  child: TextField(
-                    controller: controller,
-                    enabled: enabled && !isOptFixed,
-                    onChanged: (v) => typed.value = v,
-                    inputFormatters: [
-                      // Seconds, at most one decimal. Clearing the field is
-                      // allowed and restores the built-in default.
-                      FilteringTextInputFormatter.allow(
-                          RegExp(r'^([0-9]|[1-9][0-9])(\.[0-9]?)?$')),
-                    ],
-                    decoration: const InputDecoration(
-                      hintText: '2.5',
-                      contentPadding:
-                          EdgeInsets.symmetric(vertical: 12, horizontal: 12),
-                    ),
-                  ).workaroundFreezeLinuxMint().marginOnly(right: 15),
-                ),
-                Obx(() => Offstage(
-                      offstage: typed.value.trim() == saved.value.trim(),
-                      child: ElevatedButton(
-                        onPressed: enabled &&
-                                !isOptFixed &&
-                                !typed.value.trim().endsWith('.') &&
-                                double.tryParse(typed.value.trim()) != 0
-                            ? () async {
-                                final v = controller.text.trim();
-                                await bind.mainSetLocalOption(
-                                    key: kOptionRelayFallbackDelay, value: v);
-                                if (controller.text != v) controller.text = v;
-                                typed.value = v;
-                                saved.value = v;
-                              }
-                            : null,
-                        child: Text(translate('Apply')),
-                      ),
-                    ))
-              ]),
-              enabled: enabled && !isOptFixed,
-            ),
-          ),
-        );
-      }(),
-    ];
-  }
 }
 
 enum _AccessMode {
@@ -1543,6 +1439,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     return [
       _OptionCheckBox(context, 'Enable direct IP access', kOptionDirectServer,
           update: update, enabled: !locked),
+      if (!locked && mainGetBoolOptionSync(kOptionDirectServer))
+        const ConnectionAddresses().marginOnly(left: _kContentHSubMargin),
       () {
         // Simple temp wrapper for PR check
         tmpWrapper() {
@@ -1882,6 +1780,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
     Widget listTile({
       required IconData icon,
       required String title,
+      Widget? subtitle,
       VoidCallback? onTap,
       Widget? trailing,
       bool showTooltip = false,
@@ -1922,6 +1821,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
       return ListTile(
         leading: Icon(icon, color: _accentColor),
         title: titleWidget,
+        subtitle: subtitle,
         enabled: !locked,
         onTap: onTap,
         trailing: trailing,
@@ -1968,6 +1868,19 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                   title: 'ID/Relay Server',
                   onTap: () => showServerSettings(gFFI.dialogManager, setState),
                 ),
+              if (!isWeb && !hideServer && !bind.isIncomingOnly()) ...[
+                divider,
+                listTile(
+                  icon: Icons.route_outlined,
+                  title: 'Connection method',
+                  subtitle: Text(SecureSignalSettings().summary),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await showConnectionSettings();
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
               if (!hideProxy && !hideServer) divider,
               if (!hideProxy)
                 listTile(
@@ -2299,7 +2212,7 @@ class _DisplayState extends State<_Display> {
                 Align(
                   alignment: AlignmentDirectional.centerStart,
                   child: Text(
-                      translate('Press Ctrl+P on this computer to exit privacy mode.'),
+                      translate('Press Ctrl+Shift+P on this computer to exit privacy mode.'),
                       style: Theme.of(context).textTheme.bodySmall),
                 ).marginOnly(left: _kContentHMargin, top: 4),
             ]);

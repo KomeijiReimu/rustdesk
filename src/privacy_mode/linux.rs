@@ -13,7 +13,7 @@ use hbb_common::{
 use scrap::{Frame, PixelBuffer, Pixfmt, TraitCapturer};
 use std::{
     io,
-    sync::{Arc, Mutex, Weak},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -54,6 +54,9 @@ struct Display {
     input: Mutex<input::Input>,
     guest: Option<guest::Guest>,
     size: (usize, usize),
+    last_check: Mutex<Instant>,
+    picture_changed: AtomicBool,
+    picture_failed: AtomicBool,
     // Last to drop, even if setup finishes after its caller timed out.
     _root: tokio::sync::SemaphorePermit<'static>,
 }
@@ -97,7 +100,6 @@ impl Display {
     ) -> ResultType<Self> {
         ensure!(supported(), "Unsupported privacy desktop");
         let guest = guest_desktop().then(guest::Guest::open).transpose()?;
-        let local = local_picture();
         ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
         let (mut screen, parent) = match &guest {
             Some(guest) => {
@@ -107,12 +109,6 @@ impl Display {
             None => (screen::Screen::open()?, None),
         };
         let size = screen.size();
-        if let Some((fit, jpeg)) = local {
-            match image::render(fit, &jpeg, size) {
-                Ok(bgra) => screen.cover(&bgra, size.0, size.1)?,
-                Err(error) => log::trace!("Cannot decode the local privacy picture: {error}"),
-            }
-        }
         ensure!(!cancelled.is_closed(), "Privacy mode cancelled");
         let mut input = match &guest {
             Some(guest) => {
@@ -130,6 +126,9 @@ impl Display {
             input: Mutex::new(input),
             guest,
             size,
+            last_check: Mutex::new(Instant::now()),
+            picture_changed: AtomicBool::new(false),
+            picture_failed: AtomicBool::new(false),
             _root: root,
         })
     }
@@ -148,7 +147,41 @@ impl Display {
                 *last_portal_check = Instant::now();
             }
         }
+        *self.last_check.lock().unwrap() = Instant::now();
         Ok(false)
+    }
+}
+
+// Only the watchdog consumes X events (including the local exit shortcut).
+// Treat its joint input/overlay check as evidence only while it is fresh.
+pub(super) fn verified(owner: i32) -> bool {
+    ACTIVE.lock().unwrap().as_ref().is_some_and(|lease| {
+        lease.owner == owner && lease.display.last_check.lock().unwrap().elapsed() < Duration::from_secs(2)
+    })
+}
+
+pub(crate) fn local_picture_failed(owner: i32) -> bool {
+    ACTIVE.lock().unwrap().as_ref().is_some_and(|lease| {
+        lease.owner == owner && lease.display.picture_failed.load(Ordering::Acquire)
+    })
+}
+
+// A home directory can be on a slow network mount. Install and check the
+// opaque cover first, and don't keep the old X connections alive while reading.
+fn load_local_picture(weak: Weak<Display>, size: (usize, usize)) {
+    let bgra = image::local().and_then(|picture| {
+        picture.map(|(fit, jpeg)| image::render(fit, &jpeg, size)).transpose()
+    });
+    let Some(display) = weak.upgrade() else { return };
+    let mut screen = display.screen.lock().unwrap();
+    if display.picture_changed.load(Ordering::Acquire) { return; }
+    let result = bgra.and_then(|pixels| match pixels {
+        Some(pixels) => screen.cover(&pixels, size.0, size.1),
+        None => Ok(()),
+    });
+    if let Err(err) = result {
+        display.picture_failed.store(true, Ordering::Release);
+        log::trace!("Cannot apply the local privacy picture: {err}");
     }
 }
 
@@ -203,6 +236,8 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
         check_guest_controller(owner)?;
     }
     let weak = Arc::downgrade(&display);
+    let picture = weak.clone();
+    let size = display.size;
     *ACTIVE.lock().unwrap() = Some(Lease { owner, display });
     if let Err(error) = thread::Builder::new()
         .name("privacy-watch".into())
@@ -211,6 +246,7 @@ pub(super) async fn activate(owner: i32) -> ResultType<bool> {
         mode.clear();
         return Err(error.into());
     }
+    tokio::task::spawn_blocking(move || load_local_picture(picture, size));
     Ok(true)
 }
 
@@ -242,6 +278,7 @@ fn watch(weak: Weak<Display>) {
         let owner = lease.owner;
         active.take();
         drop(active);
+        super::unpublish(owner);
         drop(display);
         if let Some(conn) = AUTHED_CONNS
             .lock()
@@ -280,10 +317,10 @@ impl PrivacyMode for PrivacyModeImpl {
         self.check_on_conn_id(conn_id)
     }
 
-    fn turn_off_privacy(&mut self, conn_id: i32, _: Option<PrivacyModeState>) -> ResultType<()> {
+    fn turn_off_privacy(&mut self, conn_id: i32, _: Option<PrivacyModeState>) -> ResultType<bool> {
         self.check_off_conn_id(conn_id)?;
         self.clear();
-        Ok(())
+        Ok(true)
     }
 
     fn pre_conn_id(&self) -> i32 {
@@ -314,7 +351,7 @@ fn session(owner: i32) -> ResultType<(Weak<Display>, (usize, usize))> {
     Ok((Arc::downgrade(&lease.display), lease.display.size))
 }
 
-pub(crate) fn send_screen_image(owner: i32, payload: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn send_screen_image(owner: i32, payload: &[u8], cancelled: &std::sync::atomic::AtomicBool) -> Result<(), &'static str> {
     let (weak, (w, h)) = session(owner).map_err(|_| "Privacy mode ended")?;
     let render = |fit: u8, jpeg: &[u8]| {
         image::render(fit, jpeg, (w, h)).map_err(|_| "Invalid privacy screen JPEG")
@@ -333,9 +370,13 @@ pub(crate) fn send_screen_image(owner: i32, payload: &[u8]) -> Result<(), &'stat
         .filter(|l| l.owner == owner && weak.ptr_eq(&Arc::downgrade(&l.display)))
         .ok_or("Privacy mode ended")?;
     let mut screen = lease.display.screen.lock().unwrap();
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("Privacy mode ended"); }
     screen
         .cover(&bgra, w, h)
-        .map_err(|_| "Privacy screen image delivery failed")
+        .map_err(|_| "Privacy screen image delivery failed")?;
+    lease.display.picture_changed.store(true, Ordering::Release);
+    lease.display.picture_failed.store(false, Ordering::Release);
+    Ok(())
 }
 
 struct Capture {

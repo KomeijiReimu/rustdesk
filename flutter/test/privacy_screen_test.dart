@@ -69,7 +69,7 @@ void main() {
     final preview = tester.getSize(find.byType(AspectRatio));
     expect(preview.aspectRatio, closeTo(16 / 9, 0.001));
     if (Platform.isLinux) {
-      expect(find.textContaining('Ctrl+P'), findsOneWidget);
+      expect(find.textContaining('Ctrl+Shift+P'), findsOneWidget);
       expect(find.textContaining('next time privacy mode starts'), findsOneWidget);
     }
   });

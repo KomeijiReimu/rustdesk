@@ -1,3 +1,4 @@
+use super::failure::Failure;
 use base::{
     file_drag::{MAX_ENTRIES, MAX_READ},
     message_proto::{file_drag::Union, FileDrag},
@@ -65,6 +66,7 @@ impl Route {
                 if begin.x != 0
                     || begin.y != 0
                     || begin.gesture != 0
+                    || begin.locally_selected
                     || begin.destination.as_ref().is_some_and(|p| !peer || (p.x, p.y) == (0, 0))
                     || begin.entries.is_empty()
                     || begin.entries.len() > MAX_ENTRIES
@@ -118,6 +120,13 @@ impl Route {
                 }
             }
             Some(Union::End(end)) if !sender && end.is_empty() && self.files.is_empty() => {
+                self.finish();
+            }
+            // A read error can only replace an outstanding chunk. The receiver
+            // can fail before the first read or between chunks, never in flight.
+            Some(Union::End(end))
+                if sender == (self.pending != 0) && Failure::from_end(end, sender).is_some() =>
+            {
                 self.finish();
             }
             Some(Union::End(end))
@@ -197,6 +206,25 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failure_frames_are_directional_bounded_and_never_completion() {
+        let mut route = Route::default();
+        let mut offer = begin(1, 1);
+        offer.mut_begin().locally_selected = true;
+        assert!(route.accept(&offer, false, false).is_err());
+        offer.mut_begin().locally_selected = false;
+        assert_eq!(route.accept(&offer, false, false), Ok(true));
+        let end = |code: &str| frame(1, Union::End(code.into()));
+        let error = end("save_error:sync:no_space");
+        assert!(route.accept(&error, false, false).is_err());
+        assert!(route.accept(&end("source_error:read:io"), false, false).is_err());
+        assert!(route.accept(&end("save_error:sync:secret"), true, false).is_err());
+        assert!(route.accept(&end("save_error:sync:no_space:extra"), true, false).is_err());
+        assert!(route.accept(&end(""), true, false).is_err());
+        assert_eq!(route.accept(&error, true, false), Ok(true));
+        assert_eq!(route.active(), None);
     }
 
     #[test]

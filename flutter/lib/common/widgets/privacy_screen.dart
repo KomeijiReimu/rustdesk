@@ -284,9 +284,7 @@ class _PrivacySession {
     if (!current || !canSetPrivacyScreenImage(ffi, restoring: restoring)) {
       throw StateError(_applyError);
     }
-    if (!isPrivacyScreenImageImpl(PrivacyModeState.find(id).value) ||
-        !bind.sessionGetToggleOptionSync(
-            sessionId: sessionId, arg: 'privacy-mode')) {
+    if (!isPrivacyScreenImageImpl(PrivacyModeState.find(id).value)) {
       return;
     }
     final error = await bind
@@ -510,6 +508,9 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
     final linuxScreen = widget.session == null
         ? isLinux
         : widget.session!.peer.platform == kPeerPlatformLinux;
+    final newExitKeys = widget.session == null ||
+        widget.session!.peer.platformAdditions['privacy_status'] == true;
+    final exitKeys = newExitKeys ? 'Ctrl+Shift+P' : 'Ctrl+P';
     final display = widget.session?.peer.tryGetDisplay();
     final ratio = display != null && display.width > 0 && display.height > 0
         ? display.width / display.height
@@ -532,7 +533,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
                         errorBuilder: (_, __, ___) => Center(
                             child: Text(translate(_openError),
                                 style: const TextStyle(color: Colors.white)))),
-                  if (image != null || linuxScreen)
+                  if (image != null || linuxScreen || newExitKeys)
                     Positioned(
                       bottom: 6,
                       left: 8,
@@ -544,7 +545,7 @@ class _PrivacyScreenEditorState extends State<_PrivacyScreenEditor> {
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 6, vertical: 2),
                             child: Text(
-                                'RustDesk  ·  ${translate('Exit privacy mode')}  ·  Ctrl+P',
+                                'RustDesk  ·  ${translate('Exit privacy mode')}  ·  $exitKeys',
                                 style: const TextStyle(
                                     color: Colors.white, fontSize: 10)),
                           )),

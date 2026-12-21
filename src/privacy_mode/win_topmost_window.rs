@@ -1,10 +1,16 @@
 use super::{PrivacyMode, INVALID_PRIVACY_MODE_CONN_ID};
-use crate::{platform::windows::get_user_token, privacy_mode::PrivacyModeState};
+use crate::{
+    platform::windows::{
+        desktop_changed, get_current_process_session_id, get_session_id_of_process, get_user_token,
+    },
+    privacy_mode::PrivacyModeState,
+};
 use hbb_common::{allow_err, anyhow, bail, log, ResultType};
 use std::{
     ffi::CString,
     io::Error,
     mem::size_of,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use winapi::{
@@ -39,13 +45,16 @@ pub(super) const PRIVACY_WINDOW_CLASS: &'static str = "RustDeskPrivacyWindowClas
 pub(super) const PRIVACY_WINDOW_NAME: &'static str = "RustDeskPrivacyWindow";
 const PRIVACY_WINDOW_WAIT_MILLIS: u128 = 1_000;
 const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
-const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
+const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 25;
 const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
 const WM_RUSTDESK_HIDE_WINDOWS: u32 = WM_APP + 4;
+const PAINTED_OWNER: &[u8] = b"RustDesk.Privacy.PaintedOwner.2\0";
 
 #[derive(Debug)]
 enum OpenError {
     NoActiveConsole,
+    DesktopNotReady,
+    SessionNotReady { prelogin: bool, code: i32 },
     CoverageTimeout {
         pid: u32,
         detail: String,
@@ -57,6 +66,10 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoActiveConsole => f.write_str("No active console session"),
+            Self::DesktopNotReady => f.write_str("Cannot confirm privacy coverage on the active desktop"),
+            Self::SessionNotReady { prelogin, code } => {
+                write!(f, "Privacy desktop not ready (prelogin={prelogin}, error={code})")
+            }
             Self::CoverageTimeout { detail, .. } => f.write_str(detail),
         }
     }
@@ -67,8 +80,51 @@ impl std::error::Error for OpenError {}
 pub(crate) fn retryable_open_error(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<OpenError>(),
-        Some(OpenError::NoActiveConsole | OpenError::CoverageTimeout { exited: true, .. })
+        Some(
+            OpenError::NoActiveConsole
+                | OpenError::DesktopNotReady
+                | OpenError::SessionNotReady { .. }
+                | OpenError::CoverageTimeout { exited: true, .. }
+        )
     )
+}
+
+pub(crate) fn waiting_for_login(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<OpenError>(),
+        Some(OpenError::SessionNotReady { prelogin: true, .. })
+    )
+}
+
+fn token_error(code: i32, prelogin: Option<bool>) -> anyhow::Error {
+    // The existing token helper reports ERROR_INVALID_PARAMETER when there
+    // is no user shell yet. Never treat access denial as a login transition.
+    if let (87 | 1008 | 1312, Some(prelogin)) = (code, prelogin) {
+        return OpenError::SessionNotReady { prelogin, code }.into();
+    }
+    anyhow::anyhow!("Failed to get token of current user (error={code})")
+}
+
+fn session_prelogin(session_id: u32) -> Option<bool> {
+    extern "C" {
+        fn get_session_user_info(buffer: *mut u16, size_bytes: u32, session_id: u32) -> u32;
+    }
+    // A successful WTSUserName query includes the terminator; zero bytes
+    // means the query failed, not that the user hasn't logged in.
+    let mut first = 0u16;
+    let bytes = unsafe { get_session_user_info(&mut first, size_of::<u16>() as _, session_id) };
+    (bytes == size_of::<u16>() as u32).then_some(first == 0)
+}
+
+fn active_session() -> ResultType<u32> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == u32::MAX {
+        bail!(OpenError::NoActiveConsole);
+    }
+    if session == 0 || get_current_process_session_id() != Some(session) {
+        bail!("Privacy window session mismatch");
+    }
+    Ok(session)
 }
 
 struct WindowHandlers {
@@ -134,7 +190,7 @@ impl PrivacyMode for PrivacyModeImpl {
     fn turn_on_privacy_with_image(
         &mut self,
         conn_id: i32,
-        image_pending: bool,
+        _image_pending: bool,
     ) -> ResultType<bool> {
         if self.check_on_conn_id(conn_id)? {
             log::debug!("Privacy mode of conn {} is already on", conn_id);
@@ -153,14 +209,14 @@ impl PrivacyMode for PrivacyModeImpl {
             );
         }
 
-        let should_start_broker = self.handlers.is_default();
-        if should_start_broker {
-            log::info!("turn_on_privacy, broker not running, try start");
+        if !self.handlers.is_default() && self.image_broker_pid().is_none() {
+            self.stop();
+        }
+        if self.handlers.is_default() {
             self.start()?;
-            std::thread::sleep(std::time::Duration::from_millis(1_000));
         }
 
-        if let Err(e) = self.show_privacy_windows(conn_id, image_pending) {
+        if let Err(e) = self.show_privacy_windows(conn_id) {
             return Err(self.open_failed(e));
         }
         Ok(true)
@@ -170,11 +226,14 @@ impl PrivacyMode for PrivacyModeImpl {
         &mut self,
         conn_id: i32,
         state: Option<PrivacyModeState>,
-    ) -> ResultType<()> {
+    ) -> ResultType<bool> {
         self.check_off_conn_id(conn_id)?;
         let unhook_result = super::win_input::unhook();
-        let hide_result = find_privacy_hwnds()
-            .and_then(|hwnds| set_privacy_windows_visible(&hwnds, false, false));
+        let hide_result = match self.image_broker_pid() {
+            Some(pid) => find_privacy_hwnds(pid)
+                .and_then(|hwnds| set_privacy_windows_visible(&hwnds, None)),
+            None => Ok(0),
+        };
         if hide_result.is_err() {
             self.stop();
         }
@@ -199,7 +258,8 @@ impl PrivacyMode for PrivacyModeImpl {
             self.hwnd = 0;
         }
 
-        unhook_result.and(hide_result).map(|_| ())
+        hide_result?;
+        unhook_result
     }
 
     #[inline]
@@ -209,6 +269,10 @@ impl PrivacyMode for PrivacyModeImpl {
 
     fn transfer_owner(&mut self, conn_id: i32) {
         self.conn_id = conn_id;
+        if let Some(pid) = self.image_broker_pid() {
+            allow_err!(find_privacy_hwnds(pid)
+                .and_then(|hwnds| set_privacy_windows_visible(&hwnds, Some(conn_id))));
+        }
     }
 
     #[inline]
@@ -218,7 +282,9 @@ impl PrivacyMode for PrivacyModeImpl {
 
     fn image_broker_pid(&self) -> Option<u32> {
         // A window discovered by name alone is not proof that we own its renderer.
-        if self.handlers.hprocess == 0 {
+        if self.handlers.hprocess == 0
+            || unsafe { WaitForSingleObject(self.handlers.hprocess as _, 0) } == WAIT_OBJECT_0
+        {
             return None;
         }
         let pid = unsafe { GetProcessId(self.handlers.hprocess as _) };
@@ -270,9 +336,10 @@ impl PrivacyModeImpl {
             );
         }
 
-        if wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS).is_ok() {
-            log::info!("Privacy window is ready");
-            return Ok(());
+        // A same-named window without our process handle may be an old
+        // renderer. Do not adopt it or send it the user's image.
+        if !find_privacy_hwnds(0)?.is_empty() {
+            bail!("A privacy window from another process is still present");
         }
 
         // let cmdline = cur_dir.join("MiniBroker.exe").to_string_lossy().to_string();
@@ -318,13 +385,11 @@ impl PrivacyModeImpl {
                 dwThreadId: 0,
             };
 
-            let session_id = WTSGetActiveConsoleSessionId();
-            if session_id == u32::MAX {
-                bail!(OpenError::NoActiveConsole);
-            }
+            let session_id = active_session()?;
             let token = get_user_token(session_id, true);
             if token.is_null() {
-                bail!("Failed to get token of current user");
+                let code = Error::last_os_error().raw_os_error().unwrap_or_default();
+                return Err(token_error(code, session_prelogin(session_id)));
             }
 
             let create_res = CreateProcessAsUserW(
@@ -373,10 +438,6 @@ impl PrivacyModeImpl {
 
             self.handlers.hthread = proc_info.hThread as _;
             self.handlers.hprocess = proc_info.hProcess as _;
-
-            if let Err(e) = wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS) {
-                return Err(self.open_failed(e));
-            }
         }
 
         Ok(())
@@ -391,21 +452,27 @@ impl PrivacyModeImpl {
         if let Some(OpenError::CoverageTimeout { pid, exited, .. }) = error.downcast_mut() {
             let owned = self.image_broker_pid() == Some(*pid);
             *exited = self.handlers.reset(owned);
+        } else if retryable_open_error(&error) {
+            if !self.handlers.reset(true) {
+                return anyhow::anyhow!("Cannot confirm privacy window shutdown after a desktop change");
+            }
         } else {
             self.stop();
         }
         error
     }
 
-    fn show_privacy_windows(&mut self, conn_id: i32, image_pending: bool) -> ResultType<()> {
-        let hwnds = wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS)?;
+    fn show_privacy_windows(&mut self, conn_id: i32) -> ResultType<()> {
+        let pid = self.image_broker_pid()
+            .ok_or_else(|| anyhow::anyhow!("Privacy window process unavailable"))?;
+        let hwnds = wait_find_privacy_hwnds(pid, PRIVACY_WINDOW_WAIT_MILLIS, None)?;
         if hwnds.is_empty() {
             bail!("No privacy window created");
         }
 
         super::win_input::hook()?;
-        let shown = set_privacy_windows_visible(&hwnds, true, image_pending)
-            .and_then(|_| wait_find_visible_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS))
+        let shown = set_privacy_windows_visible(&hwnds, Some(conn_id))
+            .and_then(|_| wait_find_privacy_hwnds(pid, PRIVACY_WINDOW_WAIT_MILLIS, Some(conn_id)))
             .and_then(|visible| {
                 if !super::win_input::is_active() {
                     bail!("Privacy mode entry interrupted");
@@ -422,7 +489,7 @@ impl PrivacyModeImpl {
                 Ok(())
             }
             Err(e) => {
-                let hidden = set_privacy_windows_visible(&hwnds, false, false);
+                let hidden = set_privacy_windows_visible(&hwnds, None);
                 let stopped = super::win_input::unhook()?;
                 hidden?;
                 if !stopped {
@@ -486,12 +553,11 @@ unsafe fn inject_dll<'a>(hproc: HANDLE, hthread: HANDLE, dll_file: &'a str) -> R
     Ok(())
 }
 
-fn wait_find_privacy_hwnds(msecs: u128) -> ResultType<Vec<HWND>> {
-    wait_find_privacy_hwnds_impl(msecs, false)
-}
-
-fn wait_find_visible_privacy_hwnds(msecs: u128) -> ResultType<Vec<HWND>> {
-    wait_find_privacy_hwnds_impl(msecs, true)
+pub(crate) fn check_screen_coverage(pid: u32, owner: i32) -> ResultType<()> {
+    if owner == INVALID_PRIVACY_MODE_CONN_ID {
+        bail!("Privacy window owner unavailable");
+    }
+    wait_find_privacy_hwnds(pid, 0, Some(owner)).map(|_| ())
 }
 
 fn privacy_window_wait_millis(base_millis: u128, monitor_count: usize) -> u128 {
@@ -505,21 +571,25 @@ fn privacy_window_wait_millis(base_millis: u128, monitor_count: usize) -> u128 {
         + (monitor_count.saturating_sub(1) as u128) * PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS
 }
 
-fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultType<Vec<HWND>> {
-    // This verifies initial turn-on coverage. If displays change during this
-    // short poll window, the DLL refreshes overlays asynchronously, while this
-    // check may still time out against the geometry sampled here.
-    let monitor_rects = get_monitor_rects()?;
-    if monitor_rects.is_empty() {
-        bail!("No privacy monitor found");
-    }
-    let msecs = privacy_window_wait_millis(msecs, monitor_rects.len());
-
+fn wait_find_privacy_hwnds(pid: u32, msecs: u128, owner: Option<i32>) -> ResultType<Vec<HWND>> {
     let tm_begin = Instant::now();
+    let require_visible = owner.is_some();
     loop {
-        let hwnds = find_privacy_hwnds()?;
-        let visible_hwnds = if require_visible {
-            filter_visible_hwnds(&hwnds)
+        if pid == 0 || get_session_id_of_process(pid) != Some(active_session()?) {
+            bail!("Privacy window process or session changed");
+        }
+        // Visible windows on the previous desktop do not establish coverage
+        // during a lock or secure-desktop transition. Never switch desktops here.
+        if desktop_changed() {
+            bail!(OpenError::DesktopNotReady);
+        }
+        let monitor_rects = get_monitor_rects()?;
+        if monitor_rects.is_empty() {
+            bail!("No privacy monitor found");
+        }
+        let hwnds = find_privacy_hwnds(pid)?;
+        let visible_hwnds = if let Some(owner) = owner {
+            filter_visible_hwnds(&hwnds, owner)
         } else {
             Vec::new()
         };
@@ -529,7 +599,10 @@ fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultTyp
             hwnds.as_slice()
         };
         let covered = count_covered_monitors(covered_hwnds, &monitor_rects);
-        if covered == monitor_rects.len() {
+        // HIDE is posted asynchronously. A quick re-enable by the same owner
+        // must not accept the previous activation's paint receipts.
+        let ready = require_visible || hwnds.iter().all(|&hwnd| unsafe { IsWindowVisible(hwnd) == FALSE });
+        if ready && covered == monitor_rects.len() {
             return Ok(if require_visible {
                 visible_hwnds
             } else {
@@ -537,8 +610,8 @@ fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultTyp
             });
         }
 
-        if msecs == 0 || tm_begin.elapsed().as_millis() > msecs {
-            let visible = if require_visible { "visible " } else { "" };
+        if tm_begin.elapsed().as_millis() >= privacy_window_wait_millis(msecs, monitor_rects.len()) {
+            let visible = if require_visible { "visible " } else { "hidden " };
             let detail = format!(
                 "Expected {}privacy windows to cover {} monitors, covered {}, found {}",
                 visible,
@@ -591,7 +664,7 @@ fn overlay_process(hwnds: &[HWND], require_visible: bool) -> Option<u32> {
     pid
 }
 
-fn find_privacy_hwnds() -> ResultType<Vec<HWND>> {
+fn find_privacy_hwnds(pid: u32) -> ResultType<Vec<HWND>> {
     let class_name = CString::new(PRIVACY_WINDOW_CLASS)?;
     let wndname = CString::new(PRIVACY_WINDOW_NAME)?;
     let mut hwnds = Vec::new();
@@ -607,14 +680,17 @@ fn find_privacy_hwnds() -> ResultType<Vec<HWND>> {
             if hwnd.is_null() {
                 break;
             }
-            hwnds.push(hwnd);
+            let mut owner = 0;
+            if pid == 0 || (GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == pid) {
+                hwnds.push(hwnd);
+            }
             after = hwnd;
         }
     }
     Ok(hwnds)
 }
 
-fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
+fn filter_visible_hwnds(hwnds: &[HWND], owner: i32) -> Vec<HWND> {
     hwnds
         .iter()
         .copied()
@@ -622,7 +698,10 @@ fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
             // A newly shown overlay can still be transparent until its first paint.
             let mut alpha = 0;
             let mut flags = 0;
-            IsWindowVisible(*hwnd) != FALSE
+            let painted = GetPropA(*hwnd, PAINTED_OWNER.as_ptr() as _) as i32;
+            painted != INVALID_PRIVACY_MODE_CONN_ID
+                && painted == owner
+                && IsWindowVisible(*hwnd) != FALSE
                 && GetLayeredWindowAttributes(*hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
                     != FALSE
                 && flags & LWA_ALPHA != 0
@@ -631,24 +710,73 @@ fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
         .collect()
 }
 
-pub(crate) fn send_screen_image(conn_id: i32, payload: &[u8]) -> Result<(), &'static str> {
-    let windows = find_privacy_hwnds().map_err(|_| "Privacy window unavailable")?;
+fn check_image_request(cancelled: &AtomicBool) -> Result<(), &'static str> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Privacy screen image cancelled");
+    }
+    Ok(())
+}
+
+pub(crate) fn send_screen_image(
+    conn_id: i32,
+    payload: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<(), &'static str> {
+    check_image_request(cancelled)?;
+    let pid = super::image_broker_pid(conn_id).ok_or("Privacy window unavailable")?;
+    send_picture(conn_id, pid, payload, false, cancelled)
+}
+
+pub(crate) fn send_local_picture(
+    conn_id: i32,
+    pid: u32,
+    payload: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<(), &'static str> {
+    send_picture(conn_id, pid, payload, true, cancelled)
+}
+
+fn send_picture(
+    conn_id: i32,
+    pid: u32,
+    payload: &[u8],
+    local: bool,
+    cancelled: &AtomicBool,
+) -> Result<(), &'static str> {
+    check_image_request(cancelled)?;
+    let reset = if local { payload.is_empty() } else { payload == [255] };
+    let invalid = !reset && !super::screen_image::valid_image(payload);
+    if invalid && !local {
+        return Err("Invalid privacy screen image");
+    }
+    check_image_request(cancelled)?;
+    let windows = wait_find_privacy_hwnds(pid, PRIVACY_WINDOW_WAIT_MILLIS, Some(conn_id))
+        .map_err(|_| "Privacy window unavailable")?;
+    check_image_request(cancelled)?;
+    // Bind the update to the SHOW owner as well as the process. The renderer
+    // can outlive a connection and an in-flight update can cross a handoff.
+    let mut packet = conn_id.to_le_bytes().to_vec();
+    if !reset && !invalid {
+        packet.extend_from_slice(payload);
+    }
     let data = COPYDATASTRUCT {
-        dwData: 0x52535031,
-        cbData: payload.len() as _,
-        lpData: payload.as_ptr() as _,
+        dwData: if local { 0x52535033 } else { 0x52535032 },
+        cbData: packet.len() as _,
+        lpData: packet.as_ptr() as _,
     };
     for hwnd in windows {
-        let mut pid = 0;
+        let mut owner = 0;
         unsafe {
-            if IsWindowVisible(hwnd) == FALSE || GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
+            if IsWindowVisible(hwnd) == FALSE || GetWindowThreadProcessId(hwnd, &mut owner) == 0 || owner != pid {
                 continue;
             }
-            // Recheck ownership at commit, but never hold the Ctrl+P lock during IPC.
+            // Recheck ownership at commit, but never hold the emergency exit lock during IPC.
             if super::image_broker_pid(conn_id) != Some(pid) {
                 continue;
             }
             let mut result = 0;
+            // A new activation may reuse both the connection and the broker.
+            check_image_request(cancelled)?;
             if SendMessageTimeoutW(
                 hwnd,
                 WM_COPYDATA,
@@ -657,25 +785,28 @@ pub(crate) fn send_screen_image(conn_id: i32, payload: &[u8]) -> Result<(), &'st
                 SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
                 1_000,
                 &mut result,
-            ) == 0 || result != 1
+            ) == 0
             {
-                return Err("Privacy screen image update failed");
+                return Err("Privacy screen image delivery failed");
             }
-            return Ok(());
+            return match result {
+                1 if invalid => Err("Privacy screen image read failed"),
+                1 | 4 => check_screen_coverage(pid, conn_id)
+                    .map_err(|_| "Privacy window unavailable"),
+                2 => Err("Privacy screen image decode failed"),
+                3 => Err("Privacy screen image draw failed"),
+                _ => Err("Privacy screen image update failed"),
+            };
         }
     }
     Err("Privacy window unavailable")
 }
 
-fn set_privacy_windows_visible(
-    hwnds: &[HWND],
-    show: bool,
-    image_pending: bool,
-) -> ResultType<usize> {
+fn set_privacy_windows_visible(hwnds: &[HWND], owner: Option<i32>) -> ResultType<usize> {
     if hwnds.is_empty() {
         return Ok(0);
     };
-    let message = if show {
+    let message = if owner.is_some() {
         WM_RUSTDESK_SHOW_WINDOWS
     } else {
         WM_RUSTDESK_HIDE_WINDOWS
@@ -684,7 +815,7 @@ fn set_privacy_windows_visible(
     let mut first_error = None;
     for &hwnd in hwnds {
         unsafe {
-            if FALSE == PostMessageA(hwnd, message, image_pending as _, 0) {
+            if FALSE == PostMessageA(hwnd, message, owner.unwrap_or_default() as _, 0) {
                 if first_error.is_none() {
                     first_error = Some(Error::last_os_error());
                 }
@@ -755,31 +886,19 @@ unsafe extern "system" fn enum_monitor_rect_proc(
 }
 
 fn count_covered_monitors(hwnds: &[HWND], monitor_rects: &[RECT]) -> usize {
-    let mut covered = 0;
-    for monitor_rect in monitor_rects {
-        for hwnd in hwnds {
-            let mut window_rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            unsafe {
-                if FALSE == GetWindowRect(*hwnd, &mut window_rect) {
-                    log::warn!(
-                        "Failed GetWindowRect for privacy window, error {}",
-                        Error::last_os_error()
-                    );
-                    continue;
-                }
-            }
-            if rect_covers(&window_rect, monitor_rect) {
-                covered += 1;
-                break;
-            }
+    let mut unmatched = monitor_rects.to_vec();
+    for &hwnd in hwnds {
+        let mut window = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(hwnd, &mut window) } == FALSE {
+            hbb_common::throttled_log!(Duration::from_secs(30), warn,
+                "Failed GetWindowRect for privacy window, error {}", Error::last_os_error());
+            continue;
+        }
+        if let Some(index) = unmatched.iter().position(|monitor| rect_covers(&window, monitor)) {
+            unmatched.swap_remove(index);
         }
     }
-    covered
+    monitor_rects.len() - unmatched.len()
 }
 
 fn rect_covers(window_rect: &RECT, monitor_rect: &RECT) -> bool {
@@ -794,8 +913,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_console_transition_or_confirmed_broker_exit_permit_retry() {
+    fn token_denial_or_unknown_session_is_not_a_login_retry() {
+        for code in [87, 1008, 1312] {
+            let waiting = token_error(code, Some(true));
+            assert!(retryable_open_error(&waiting));
+            assert!(waiting_for_login(&waiting));
+            let starting = token_error(code, Some(false));
+            assert!(retryable_open_error(&starting));
+            assert!(!waiting_for_login(&starting));
+            assert!(!retryable_open_error(&token_error(code, None)));
+        }
+        for code in [0, 5, 1314] {
+            assert!(!retryable_open_error(&token_error(code, Some(true))));
+        }
+    }
+
+    #[test]
+    fn desktop_transition_or_confirmed_broker_exit_permit_retry() {
         assert!(retryable_open_error(&OpenError::NoActiveConsole.into()));
+        assert!(retryable_open_error(&OpenError::DesktopNotReady.into()));
         for exited in [false, true] {
             let error = OpenError::CoverageTimeout {
                 pid: 123,

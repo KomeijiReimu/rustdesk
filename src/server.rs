@@ -691,6 +691,8 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             }
         }
         crate::common::set_server_running(true);
+        #[cfg(windows)]
+        crate::platform::windows::start_display_service_probe();
         if !cfg!(windows) || crate::is_server() {
             std::thread::spawn(move || {
                 if let Err(err) = crate::ipc::start("") {
@@ -742,7 +744,9 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         allow_err!(crate::trusted_devices::initialize());
         #[cfg(target_os = "windows")]
         crate::platform::try_kill_broker();
-        #[cfg(feature = "hwcodec")]
+        #[cfg(all(feature = "hwcodec", target_os = "linux"))]
+        scrap::hwcodec::linux_probe::prepare();
+        #[cfg(all(feature = "hwcodec", not(target_os = "linux")))]
         scrap::hwcodec::start_check_process();
         crate::RendezvousMediator::start_all().await;
     } else {

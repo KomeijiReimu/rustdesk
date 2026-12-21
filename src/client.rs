@@ -95,6 +95,7 @@ pub use super::lang::*;
 
 mod login_method;
 mod direct_race;
+pub(crate) mod routes;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -464,6 +465,7 @@ impl Client {
             return Ok((
                 (
                     connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
+                        .inspect(routes::tcp)
                         .await?,
                     true,
                     None,
@@ -478,7 +480,7 @@ impl Client {
         if hbb_common::is_domain_port_str(peer) {
             return Ok((
                 (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
+                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).inspect(routes::tcp).await?,
                     true,
                     None,
                     None,
@@ -516,6 +518,9 @@ impl Client {
         let legacy = !enrolled && !wan_route::block_legacy(&rendezvous_server);
         if enrolled {
             wan_route::check_root(&rendezvous_server, key)?;
+        }
+        if interface.is_force_relay() {
+            routes::relay_only(interface.is_policy_relay());
         }
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -555,11 +560,15 @@ impl Client {
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
         // Choosing a relay or disabling ICE changes the route, not the enrolled identity.
         let check_identity = move |route: ResultType<wan_route::Route>| {
-            if enrolled || matches!(&route, Ok((_, (_, actual), _)) if wan_route::protected(actual)) {
+            let checked = if enrolled || matches!(&route, Ok((_, (_, actual), _)) if wan_route::protected(actual)) {
                 wan_route::verified(route)
             } else {
                 route
+            };
+            if let Ok(route) = &checked {
+                routes::connected(route);
             }
+            checked
         };
         let webrtc_offerer = if legacy && Self::should_create_webrtc_offerer(&interface) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
@@ -884,15 +893,28 @@ impl Client {
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        let dial_ms = CONNECT_TIMEOUT;
+        #[cfg(all(target_os = "android", feature = "flutter"))]
+        let dial_ms = if conn_type == ConnType::DEFAULT_CONN {
+            recovery::RENDEZVOUS_DIAL_MS
+        } else {
+            dial_ms
+        };
+        let mut socket = connect_tcp(&*rendezvous_server, dial_ms).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
+        #[cfg(all(target_os = "android", feature = "flutter"))]
+        hbb_common::throttled_log!(
+            Duration::from_millis(100), info,
+            "rendezvous dial: elapsed={rtt:?} limit_ms={dial_ms} connected={}", socket.is_ok()
+        );
+        #[cfg(not(all(target_os = "android", feature = "flutter")))]
         log::debug!("TCP connection establishment time used: {:?}", rtt);
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+                socket = connect_tcp(&*server, dial_ms).await;
                 if socket.is_ok() {
                     if wan_route::block_legacy(&server) {
                         wan_route::check_root(&server, &key)?;
@@ -948,7 +970,7 @@ impl Client {
                         err
                     );
                     webrtc_offerer = None;
-                    socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await?;
+                    socket = connect_tcp(&*rendezvous_server, dial_ms).await?;
                     my_addr = socket.local_addr();
                 }
             }
@@ -1229,7 +1251,11 @@ impl Client {
                                 // know which it got. Committing a TURN pair as if it were direct
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
-                                let relayed = raced.is_relayed().await.unwrap_or(true);
+                                let relayed = raced.is_relayed().await;
+                                if let Some(value) = &relayed {
+                                    routes::webrtc_connected(value);
+                                }
+                                let relayed = relayed.unwrap_or(true);
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
@@ -1535,7 +1561,7 @@ impl Client {
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
         if allow_tcp_punch {
-            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout).inspect(routes::tcp);
             direct_futures.push(
                 async move {
                     let conn = fut.await?;
@@ -1581,7 +1607,11 @@ impl Client {
                     raced.wait_connected(webrtc_timeout).await?;
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
                     // behind still-racing direct attempts rather than committed as P2P.
-                    let relayed = raced.is_relayed().await.unwrap_or(true);
+                    let relayed = raced.is_relayed().await;
+                    if let Some(value) = &relayed {
+                        routes::webrtc_connected(value);
+                    }
+                    let relayed = relayed.unwrap_or(true);
                     Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                 }
                 .boxed()
@@ -1936,6 +1966,7 @@ impl Client {
             ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
             CONNECT_TIMEOUT,
         )
+        .inspect(routes::relay_socket)
         .await
         .with_context(|| "Failed to connect to relay server")?;
         let mut msg_out = RendezvousMessage::new();
@@ -2955,6 +2986,8 @@ pub struct LoginConfigHandler {
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
+    privacy_login: Option<TogglePrivacyMode>,
+    pub(crate) privacy_on: bool,
     password_source: PasswordSource, // where the sent password comes from
     shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
@@ -3277,6 +3310,23 @@ impl LoginConfigHandler {
         }
     }
 
+    pub(crate) fn manual_privacy_message(&mut self, impl_key: String, on: bool) -> Message {
+        let mut config = self.load_config();
+        config.privacy_mode.v = on;
+        if on {
+            config.options.insert("privacy-mode-impl-key".into(), impl_key.clone());
+        }
+        self.save_config(config);
+        let mut message = Message::new();
+        message.mut_misc().set_toggle_privacy_mode(TogglePrivacyMode {
+            request_id: rand::random::<u64>().max(1),
+            impl_key,
+            on,
+            ..Default::default()
+        });
+        message
+    }
+
     /// Toggle an option in the handler.
     ///
     /// # Arguments
@@ -3287,6 +3337,9 @@ impl LoginConfigHandler {
     // `toggle_option()` is only called in a session.
     // Custom client advanced settings will not effect this function.
     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
+        if name == "privacy-mode" {
+            return Some(self.manual_privacy_message(String::new(), !self.privacy_on));
+        }
         let mut option = OptionMessage::default();
         let mut config = self.load_config();
         if name == "show-remote-cursor" {
@@ -3343,14 +3396,6 @@ impl LoginConfigHandler {
                 BoolOption::Yes
             } else {
                 BoolOption::No
-            })
-            .into();
-        } else if name == "privacy-mode" {
-            // try toggle privacy mode
-            option.privacy_mode = (if config.privacy_mode.v {
-                BoolOption::No
-            } else {
-                BoolOption::Yes
             })
             .into();
         } else if name == "enable-file-copy-paste" {
@@ -3858,6 +3903,22 @@ impl LoginConfigHandler {
         serde_json::to_string::<HashMap<String, String>>(&x).unwrap_or_default()
     }
 
+    fn privacy_preference(&self) -> Option<TogglePrivacyMode> {
+        (self.conn_type == ConnType::DEFAULT_CONN).then(|| TogglePrivacyMode {
+            request_id: rand::random::<u64>().max(1),
+            impl_key: self.get_option("privacy-mode-impl-key"),
+            // Presence advertises support. False never requests removal of inherited privacy.
+            on: self.config.privacy_mode.v && !self.config.view_only.v,
+            ..Default::default()
+        })
+    }
+
+    fn session_login_msg(&mut self, username: String, password: String, hash: Vec<u8>) -> Message {
+        let message = self.create_login_msg(username, password, hash);
+        self.privacy_login = message.login_request().restore_privacy.as_ref().cloned();
+        message
+    }
+
     /// Create a [`Message`] for login.
     fn create_login_msg(
         &self,
@@ -3946,6 +4007,7 @@ impl LoginConfigHandler {
             my_name: display_name,
             my_platform,
             option: self.get_option_message(true).into(),
+            restore_privacy: self.privacy_preference().into(),
             session_id: self.session_id,
             lan_challenge: self.lan_challenge.clone(),
             lan_quality: !self.lan_challenge.is_empty(),
@@ -3954,7 +4016,9 @@ impl LoginConfigHandler {
             lan_video_receipts: !self.lan_challenge.is_empty(),
             session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
                 && self.conn_type == ConnType::DEFAULT_CONN,
-            desktop_drop: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
+            desktop_drop_target: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
+                && self.conn_type == ConnType::DEFAULT_CONN,
+            session_drop_explicit: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
                 && self.conn_type == ConnType::DEFAULT_CONN,
             suppress_auto_login_supported: self.conn_type == ConnType::DEFAULT_CONN,
             version: crate::VERSION.to_string(),
@@ -4960,9 +5024,9 @@ async fn send_login(
     peer: &mut Stream,
 ) -> ResultType<()> {
     let msg_out = lc
-        .read()
+        .write()
         .unwrap()
-        .create_login_msg(os_username, os_password, password);
+        .session_login_msg(os_username, os_password, password);
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
 }
@@ -5030,9 +5094,9 @@ async fn send_switch_login_request(
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
         lr: hbb_common::protobuf::MessageField::some(
-            lc.read()
+            lc.write()
                 .unwrap()
-                .create_login_msg("".to_owned(), "".to_owned(), vec![])
+                .session_login_msg("".to_owned(), "".to_owned(), vec![])
                 .login_request()
                 .to_owned(),
         ),
@@ -5473,18 +5537,28 @@ pub mod peer_online {
         ResultType, Stream,
     };
 
-    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
+    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>, Vec<String>)>(
+        ids: Vec<String>,
+        f: F,
+    ) {
         let test = false;
         if test {
             sleep(1.5).await;
             let mut onlines = ids;
             let offlines = onlines.drain((onlines.len() / 2)..).collect();
-            f(onlines, offlines)
+            f(onlines, offlines, vec![])
         } else {
             let query_timeout = std::time::Duration::from_millis(3_000);
             match query_online_states_(&ids, query_timeout).await {
                 Ok((onlines, offlines)) => {
-                    f(onlines, offlines);
+                    f(onlines, offlines, vec![]);
+                }
+                Err(_) if cfg!(target_os = "android") => {
+                    hbb_common::throttled_log!(
+                        std::time::Duration::from_secs(30), debug,
+                        "Online query failed; status unknown"
+                    );
+                    f(vec![], vec![], ids);
                 }
                 Err(e) => {
                     log::debug!("query onlines, {}", &e);
@@ -5521,6 +5595,7 @@ pub mod peer_online {
 
         let mut socket = match create_online_stream().await {
             Ok(s) => s,
+            Err(e) if cfg!(target_os = "android") => return Err(e),
             Err(e) => {
                 log::debug!("Failed to create peers online stream, {e}");
                 return Ok((vec![], ids.clone()));
@@ -5531,6 +5606,9 @@ pub mod peer_online {
         // we may face the following error:
         // An established connection was aborted by the software in your host machine. (os error 10053)
         if let Err(e) = socket.send(&msg_out).await {
+            if cfg!(target_os = "android") {
+                return Err(e);
+            }
             log::debug!("Failed to send peers online states query, {e}");
             return Ok((vec![], ids.clone()));
         }
@@ -5702,18 +5780,27 @@ async fn udp_nat_connect(
     typ: &'static str,
     ms_timeout: u64,
 ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    let kind = if typ == "IPv6" {
+        routes::Kind::DirectIpv6
+    } else {
+        routes::Kind::DirectUdp
+    };
+    kind.pending();
     crate::punch_udp(socket.clone(), false)
         .await
         .map_err(|err| {
+            kind.outcome(false);
             log::debug!("{err}");
             anyhow!(err)
         })?;
     let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
         .await
         .map_err(|err| {
+            kind.outcome(false);
             log::debug!("Failed to connect KCP stream: {}", err);
             anyhow!(err)
         })?;
+    kind.outcome(true);
     Ok((res.1, Some(res.0), typ))
 }
 
@@ -5929,6 +6016,35 @@ mod trusted_devices_tests;
 #[cfg(test)]
 mod auto_login_tests {
     use super::*;
+
+    #[test]
+    fn login_restores_privacy_without_a_custom_image_only_for_control_sessions() {
+        crate::trusted_devices::tests::initialize_config();
+        let mut login = LoginConfigHandler::default();
+        login.id = uuid::Uuid::new_v4().to_string();
+        login.conn_type = ConnType::DEFAULT_CONN;
+        let key = crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_MAG;
+        let manual = login.manual_privacy_message(key.into(), true);
+        let manual_id = manual.misc().toggle_privacy_mode().request_id;
+        assert_ne!(manual_id, 0);
+        let request = login.session_login_msg(String::new(), String::new(), vec![]);
+        let restore = request.login_request().restore_privacy.as_ref().unwrap();
+        assert!(restore.on && !restore.image_pending);
+        assert_eq!(restore.impl_key, key);
+        assert_ne!(restore.request_id, 0);
+        assert_ne!(restore.request_id, manual_id);
+
+        login.config.view_only.v = true;
+        assert!(!login.privacy_preference().unwrap().on);
+        login.config.view_only.v = false;
+        let off = login.manual_privacy_message(key.into(), false);
+        let off = off.misc().toggle_privacy_mode();
+        assert!(!off.on && off.request_id != 0 && off.request_id != manual_id);
+        let probe = login.privacy_preference().unwrap();
+        assert!(!probe.on && probe.request_id != 0);
+        login.conn_type = ConnType::VIEW_CAMERA;
+        assert!(login.privacy_preference().is_none());
+    }
 
     #[test]
     fn hidden_os_password_skips_auto_login_with_a_saved_password() {

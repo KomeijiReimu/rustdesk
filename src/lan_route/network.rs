@@ -107,12 +107,41 @@ fn rtt_us(_: &TcpStream) -> Option<u32> {
 }
 
 pub(super) fn interfaces() -> Vec<Ipv4Addr> {
-    let mut ips = candidates();
+    lan_candidates(candidates())
+}
+
+fn lan_candidates(mut ips: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
     ips.retain(|ip| ip.is_private() && !matches!(ip.octets()[3], 0 | 255));
     ips.sort_unstable();
     ips.dedup();
     ips.truncate(8);
     ips
+}
+
+#[cfg(any(feature = "flutter", target_os = "android", target_os = "ios"))]
+pub(crate) fn lan_ip_addrs() -> String {
+    interfaces()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_addresses_keep_private_uplinks_without_benchmark_tun_addresses() {
+        let addresses = [
+            "198.18.0.1", "10.8.0.2", "192.168.1.3", "198.19.255.254", "10.8.0.2",
+        ];
+        let candidates = lan_candidates(addresses.iter().map(|ip| ip.parse().unwrap()).collect());
+        assert_eq!(
+            candidates,
+            [Ipv4Addr::new(10, 8, 0, 2), Ipv4Addr::new(192, 168, 1, 3)]
+        );
+    }
 }
 
 #[cfg(windows)]

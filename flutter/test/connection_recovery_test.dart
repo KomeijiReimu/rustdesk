@@ -244,6 +244,36 @@ void main() {
     expect(find.text('已用时 2 秒'), findsOneWidget);
   });
 
+  testWidgets('failed attempts stay available without a ready connection',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 540);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await mount(tester, const SizedBox.expand());
+    final event = gFFI.ffiModel.startEventListener(gFFI.sessionId, 'peer');
+    phase('failed');
+    await tester.pump();
+    expect(find.text('This attempt'), findsNothing);
+    await event({
+      'name': 'connection_routes',
+      'routes': '[{"kind":"direct_tcp","state":"failed"},'
+          '{"kind":"direct_udp","state":"skipped"}]',
+    });
+    await tester.pump();
+    expect(find.text('Did not connect'), findsNothing);
+    await tester.tap(find.text('This attempt'));
+    await tester.pumpAndSettle();
+    expect(find.text('Did not connect'), findsOneWidget);
+    expect(find.text('Not attempted'), findsOneWidget);
+    expect(find.text('In use'), findsNothing);
+    expect(find.text('Reconnect').hitTestable(), findsOneWidget);
+    expect(binding.actions, isEmpty);
+    await event({'name': 'connection_routes', 'routes': '[]'});
+    await tester.pump();
+    expect(find.text('This attempt'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('landscape progress stays actionable without duplicate retries',
       (tester) async {
     tester.view.physicalSize = const Size(568, 280);

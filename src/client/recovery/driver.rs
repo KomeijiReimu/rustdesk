@@ -37,7 +37,10 @@ impl Controller {
         Arc::new(Self {
             ui,
             can_relay,
-            state: Mutex::new(State::new(relay && can_relay)),
+            state: Mutex::new(State {
+                android: (cfg!(target_os = "android") && can_relay).then(Default::default),
+                ..State::new(relay && can_relay)
+            }),
             tx,
             rx: Mutex::new(Some(rx)),
         })
@@ -50,12 +53,28 @@ impl Controller {
                 "session recovery: round={} phase={} attempt={} relay={}",
                 state.round, phase, state.attempt, state.relay
             );
+            #[cfg(target_os = "android")]
+            let line = if let Some(android) = &state.android {
+                let remaining = state
+                    .deadline
+                    .map(|end| end.saturating_duration_since(Instant::now()));
+                format!(
+                    "{line} forced={} route={} reason={} remaining={remaining:?} budget={:?}",
+                    state.forced_relay, android.route.unwrap_or("pending"), state.reason, state.budget()
+                )
+            } else {
+                line
+            };
             // A quick render must not hide the round start, or vice versa.
             const INTERVAL: Duration = Duration::from_millis(100);
             match state.phase {
                 Phase::Connecting => hbb_common::throttled_log!(INTERVAL, info, "{line}"),
                 Phase::Ready => hbb_common::throttled_log!(INTERVAL, info, "{line}"),
                 Phase::Failed => hbb_common::throttled_log!(INTERVAL, info, "{line}"),
+                #[cfg(target_os = "android")]
+                Phase::Auth => hbb_common::throttled_log!(INTERVAL, info, "{line}"),
+                #[cfg(target_os = "android")]
+                Phase::Image => hbb_common::throttled_log!(INTERVAL, info, "{line}"),
                 _ => hbb_common::throttled_log!(INTERVAL, info, "{line}"),
             }
         }
@@ -167,6 +186,35 @@ impl Controller {
         self.state.lock().unwrap().last_tick = Some(Instant::now());
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn transport_connected(&self, round: u32, route: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        if !state.transport_connected(round, route) {
+            return;
+        }
+        hbb_common::throttled_log!(
+            Duration::from_millis(100), info,
+            "session recovery: round={round} phase=transport route={route} elapsed={:?} round_limit={:?}",
+            state.since.elapsed(), super::BUDGET
+        );
+        let _ = self.tx.send((Action::Changed, round));
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn route_upgraded(&self, route: &'static str) {
+        if let Some(android) = &mut self.state.lock().unwrap().android {
+            android.route = Some(route);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn network_restored(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.network_restored(Instant::now()) && state.phase == Phase::Waiting {
+            let _ = self.tx.send((Action::Sync, state.round));
+        }
+    }
+
     pub(crate) fn allow_lan(&self) -> bool {
         self.state.lock().unwrap().allow_lan
     }
@@ -194,11 +242,30 @@ impl Controller {
         ));
     }
 
+    #[cfg(target_os = "android")]
+    fn log_interruption(state: &State, reason: &'static str) {
+        if let Some(android) = &state.android {
+            let stage = match state.phase {
+                Phase::Connecting if android.route.is_none() => "rendezvous_or_transport",
+                Phase::Connecting => "login",
+                phase => phase.name(),
+            };
+            hbb_common::throttled_log!(
+                Duration::from_millis(100), info,
+                "session recovery: round={} interrupted={stage} elapsed={:?} reason={reason} route={}",
+                state.round, state.since.elapsed(),
+                android.route.unwrap_or("pending")
+            );
+        }
+    }
+
     fn interrupted<T: InvokeUiSession>(&self, session: &Session<T>, reason: &'static str) -> Next {
         let lc = session.lc.read().unwrap();
         let fallback = self.can_relay && lc.direct == Some(true) && !lc.policy_relay;
         drop(lc);
         let mut state = self.state.lock().unwrap();
+        #[cfg(target_os = "android")]
+        Self::log_interruption(&state, reason);
         state.interrupted(reason, fallback, Instant::now());
         if state.delay == 0 {
             Next::Start(None)
@@ -248,12 +315,16 @@ impl Controller {
             } else if state.wake_at() != wake {
                 continue;
             } else if state.phase == Phase::Auth {
+                #[cfg(target_os = "android")]
+                Self::log_interruption(&state, "io_stalled");
                 state.transition(Phase::Legacy, now);
                 self.publish(&state, true);
                 self.ui
                     .msgbox("error", "Connection Error", "Timeout", "", false);
                 return Next::Stop;
             } else if state.deadline.is_some_and(|end| end <= now) {
+                #[cfg(target_os = "android")]
+                Self::log_interruption(&state, "budget_exhausted");
                 if state.phase == Phase::Image {
                     state.reason = "no_image";
                 } else if state.phase == Phase::Connecting {

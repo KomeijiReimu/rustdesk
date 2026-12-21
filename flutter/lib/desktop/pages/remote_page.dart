@@ -134,6 +134,12 @@ class _RemotePageState extends State<RemotePage>
         _ffi.ffiModel.acceptsSessionDrop,
     windowsDropEnabled: () => mounted && !_ffi.closed &&
         _windowsCanFocusRemoteInput && _ffi.ffiModel.acceptsWindowsFileDrop,
+    openFileTransfer: () => connect(context, widget.id,
+        isFileTransfer: true,
+        connToken: bind.sessionGetConnToken(sessionId: sessionId),
+        loginMethod: bind.sessionGetCommonSync(
+                sessionId: sessionId, key: 'login_method', param: '') ??
+            ''),
     onAction: (action, offer, paths) => bind.sessionDrop(
         sessionId: sessionId, action: action, offer: offer, paths: paths),
   );
@@ -199,6 +205,12 @@ class _RemotePageState extends State<RemotePage>
     super.initState();
     _ffi = FFI(widget.sessionId);
     if (!isWeb && (isLinux || isWindows)) {
+      _ffi.ffiModel.addListener(_sessionDrop.checkRemoteSendBar);
+      _ffi.dialogManager.hasOpenDialogs.addListener(_sessionDrop.checkRemoteSendBar);
+      _tabStateSubscription = widget.tabController?.state.listen((_) {
+        _fileDrop?.checkEnabled();
+        _sessionDrop.checkRemoteSendBar();
+      });
       _ffi.ffiModel.onSessionDrop = (event) {
         if (event['state'] == 'unavailable' && !_isSelectedTab) return;
         // All displays share one transfer. An inactive copy must not decline
@@ -248,8 +260,6 @@ class _RemotePageState extends State<RemotePage>
       _fileDrop = drop;
       model.onWindowsFileDrag = drop.feedback;
       model.addListener(drop.checkEnabled);
-      _tabStateSubscription =
-          widget.tabController?.state.listen((_) => drop.checkEnabled());
       drop.attach();
     }
     if (isMacOS) {
@@ -587,6 +597,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowBlur() {
     super.onWindowBlur();
+    if (!isWeb && (isWindows || isLinux)) _sessionDrop.dismissRemoteSendBar();
     // On windows, we use `focus` way to handle keyboard better.
     // Now on Linux, there's some rdev issues which will break the input.
     // We disable the `focus` way for Linux temporarily.
@@ -723,6 +734,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMinimize() {
     super.onWindowMinimize();
+    if (!isWeb && (isWindows || isLinux)) _sessionDrop.dismissRemoteSendBar();
     WakelockManager.disable(_uniqueKey);
     if (isMacOS) {
       _macOSFullScreenFocusRecovery.cancel();
@@ -761,13 +773,15 @@ class _RemotePageState extends State<RemotePage>
     _ffi.ffiModel.onSessionDrop = null;
     _ffi.ffiModel.pickSessionDropFiles = null;
     if (!isWeb && (isLinux || isWindows)) {
+      _tabStateSubscription?.cancel();
+      _ffi.ffiModel.removeListener(_sessionDrop.checkRemoteSendBar);
+      _ffi.dialogManager.hasOpenDialogs.removeListener(_sessionDrop.checkRemoteSendBar);
       _ffi.ffiModel.onWindowsFileProgress = null;
       _ffi.ffiModel.onWindowsFileDrag = null;
       _sessionDrop.dispose();
     }
     final drop = _fileDrop;
     if (drop != null) {
-      _tabStateSubscription?.cancel();
       _ffi.ffiModel.removeListener(drop.checkEnabled);
       drop.dispose();
     }
@@ -836,8 +850,7 @@ class _RemotePageState extends State<RemotePage>
           state: widget.toolbarState,
           showRemoteSendBar: !isWeb && (isLinux || isWindows)
               ? () => _sessionDrop.showRemoteSendBar(
-                  automatic: _ffi.ffiModel.pi.platformAdditions['desktop_drop'] ==
-                      true)
+                  _ffi.ffiModel.pi.platformAdditions)
               : null,
           onEnterOrLeaveImageSetter: (id, func) {
             _instanceIdOnEnterOrLeaveImage4Toolbar = id;

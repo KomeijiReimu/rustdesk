@@ -1339,6 +1339,8 @@ class RustdeskImpl {
     throw UnimplementedError("cmCheckClientsLength");
   }
 
+  bool cmBeginClose({required bool force, dynamic hint}) => true;
+
   Future<void> mainInit({required String appDir, dynamic hint}) {
     // JS -> Dart shortcut bridge. The matcher in flutter/web/js/src/
     // shortcut_matcher.ts calls `window.onShortcutTriggered(actionId)` when a

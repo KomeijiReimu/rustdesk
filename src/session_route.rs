@@ -2,7 +2,10 @@
 //! connection carries the nonces, endpoints, and final route decision.
 mod channel;
 
-use crate::{client::wan_route, kcp_stream::KcpStream, lan_route, secure_signal};
+use crate::{
+    client::{routes::Kind, wan_route},
+    kcp_stream::KcpStream, lan_route, secure_signal,
+};
 use base::{
     config::keys,
     message_proto::{
@@ -262,10 +265,13 @@ async fn read(peer: &mut Stream, expected: Stage) -> ResultType<SessionRoute> {
 impl Binding<'_> {
     async fn kcp(&self, method: u32, ep: Endpoint) -> Option<Candidate> {
         if !self.allowed(method) {
+            Kind::method(method).skipped();
             return None;
         }
         let connect = channel::kcp(ep, self.attempt.host, self.controller, self.responder);
-        let (guard, stream) = timeout(CONNECT, connect).await.ok()?.ok()?;
+        let result = timeout(CONNECT, connect).await;
+        Kind::method(method).outcome(matches!(result, Ok(Ok(_))));
+        let (guard, stream) = result.ok()?.ok()?;
         Some(Candidate {
             method,
             stream,
@@ -287,8 +293,10 @@ impl Binding<'_> {
         let prepare = async {
             let ep = ep?;
             if !self.allowed(WEBRTC) || (!host && !(1..=512).contains(&description.len())) {
+                Kind::DirectWebrtc.skipped();
                 return None;
             }
+            Kind::DirectWebrtc.pending();
             let stream = Stream::WebRTC(channel::open(ep, &description).await.ok()?);
             let Stream::WebRTC(rtc) = &stream else {
                 return None;
@@ -328,7 +336,9 @@ impl Binding<'_> {
             }
             channel::prove(rtc, host, self.controller, self.responder).await
         };
-        if !matches!(timeout(CONNECT, prove).await, Ok(Ok(()))) {
+        let proven = matches!(timeout(CONNECT, prove).await, Ok(Ok(())));
+        Kind::DirectWebrtc.outcome(proven);
+        if !proven {
             return Ok(None);
         }
         Ok(Some(Candidate {

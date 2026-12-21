@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/connection_recovery.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
+import 'package:flutter_hbb/common/widgets/privacy_status.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
@@ -870,6 +871,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // stack. The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
   Widget withKeyHelpTools(Widget body) => Stack(children: [
         Positioned.fill(child: body),
+        Positioned.fill(child: PrivacyStatusBadge(gFFI.ffiModel)),
         Obx(() {
           final chatKeyboardRequested =
               gFFI.chatModel.softKeyboardRequested.value;
@@ -1530,10 +1532,6 @@ void showOptions(BuildContext context, String id, OverlayDialogManager dialogMan
   }
 
   List<TToggleMenu> privacyModeMenus() {
-    if (privacyModeState.isEmpty &&
-        !(gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard)) {
-      return [];
-    }
     return toolbarPrivacyMode(privacyModeState, context, id, gFFI);
   }
 
@@ -1626,19 +1624,27 @@ void showOptions(BuildContext context, String id, OverlayDialogManager dialogMan
       ...displayTogglesList,
     ];
 
-    final privacyModeWidget = Obx(() {
-      final menus = privacyModeMenus();
-      if (menus.isEmpty) return const SizedBox.shrink();
-      if (menus.length == 1 && !canSetPrivacyScreenImage(gFFI)) {
-        return privacyModeCheckbox(menus.single);
-      }
-      return ListTile(
-        contentPadding: EdgeInsets.zero,
-        visualDensity: VisualDensity.compact,
-        title: Text(translate('Privacy mode')),
-        onTap: () => setPrivacyModeDialog(dialogManager, privacyModeMenus),
-      );
-    });
+    final privacyModeWidget = ListenableBuilder(
+      listenable: gFFI.ffiModel,
+      builder: (context, _) {
+        final menus = privacyModeMenus();
+        final action = toolbarPrivacyAction(gFFI);
+        if (menus.isEmpty && action == null) return const SizedBox.shrink();
+        if (menus.length == 1 &&
+            action == null &&
+            !canSetPrivacyScreenImage(gFFI)) {
+          return privacyModeCheckbox(menus.single);
+        }
+        return ListTile(
+          contentPadding: EdgeInsets.zero,
+          visualDensity: VisualDensity.compact,
+          title: menus.isEmpty ? action!.child : Text(translate('Privacy mode')),
+          onTap: menus.isEmpty
+              ? action!.onPressed
+              : () => setPrivacyModeDialog(dialogManager, privacyModeMenus),
+        );
+      },
+    );
 
     var popupDialogMenus = List<Widget>.empty(growable: true);
     final resolution = getResolutionMenu(gFFI, id);

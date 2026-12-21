@@ -11,6 +11,7 @@
 #endif
 
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
+#include <memory>
 #include <string>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -39,23 +40,163 @@ extern bool gIsConnectionManager;
 
 namespace {
 
+const char* cm_bar_string(FlValue* value) {
+  return value && fl_value_get_type(value) == FL_VALUE_TYPE_STRING
+             ? fl_value_get_string(value) : "";
+}
+
+bool cm_bar_token_valid(const std::string& token) {
+  return !token.empty() && token[0] != '0' &&
+         (token.size() < 20 || (token.size() == 20 && token <= "18446744073709551615")) &&
+         token.find_first_not_of("0123456789") == std::string::npos;
+}
+
+bool cm_bar_files(GtkSelectionData* selection, FlValue* paths) {
+  if (gtk_selection_data_get_target(selection) !=
+      gdk_atom_intern_static_string("text/uri-list")) return false;
+  g_auto(GStrv) uris = gtk_selection_data_get_uris(selection);
+  if (!uris || !uris[0]) return false;
+  constexpr auto file_types = static_cast<GFileTest>(G_FILE_TEST_IS_REGULAR | G_FILE_TEST_IS_DIR);
+  for (gchar** uri = uris; *uri; ++uri) {
+    g_autofree gchar* host = nullptr;
+    g_autofree gchar* path = g_filename_from_uri(*uri, &host, nullptr);
+    if (!path || (host && *host && g_ascii_strcasecmp(host, "localhost") != 0) ||
+        !g_path_is_absolute(path) || !g_utf8_validate(path, -1, nullptr) ||
+        !g_file_test(path, file_types)) {
+      return false;
+    }
+    fl_value_append_take(paths, fl_value_new_string(path));
+  }
+  return true;
+}
+
+// Only the copy acknowledgement can outlive the window. It holds no channel,
+// widget or token and can never deliver another drop to Flutter.
+struct CmFileDrop {
+  CmFileDrop(GdkDragContext* drag, guint32 timestamp)
+      : context(GDK_DRAG_CONTEXT(g_object_ref(drag))), time(timestamp) {}
+  ~CmFileDrop() {
+    gtk_drag_finish(context, accepted, FALSE, time);
+    g_object_unref(context);
+  }
+
+  static void Reply(GObject* source, GAsyncResult* result, gpointer data) {
+    std::unique_ptr<CmFileDrop> drop(static_cast<CmFileDrop*>(data));
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
+        FL_METHOD_CHANNEL(source), result, &error);
+    if (response && FL_IS_METHOD_SUCCESS_RESPONSE(response)) {
+      FlValue* value = fl_method_success_response_get_result(FL_METHOD_SUCCESS_RESPONSE(response));
+      drop->accepted = value && fl_value_get_type(value) == FL_VALUE_TYPE_BOOL &&
+                       fl_value_get_bool(value);
+    }
+  }
+
+  GdkDragContext* context;
+  guint32 time;
+  bool accepted = false;
+};
+
 struct CmDropBar {
-  explicit CmDropBar(GtkWindow* owner) { g_weak_ref_init(&window, owner); }
-  ~CmDropBar() { g_weak_ref_clear(&window); }
+  CmDropBar(GtkWindow* cm, FlMethodChannel* channel) : owner(cm), channel(channel) {
+    g_signal_connect(owner, "destroy", G_CALLBACK(OwnerDestroyed), this);
+  }
+  ~CmDropBar() {
+    if (owner) g_signal_handlers_disconnect_by_data(owner, this);
+    Close();
+  }
 
-  GWeakRef window;
+  GtkWindow* owner;
+  FlMethodChannel* channel;  // Owns this handler.
+  GtkWidget* window = nullptr;
   std::string token;
-  gint x, y, width, height, request_width, request_height;
-  gboolean visible, accept_focus, focus_on_map, resizable;
-  GdkWindowState state;
-  gdouble opacity;
+  std::unique_ptr<CmFileDrop> pending;
+  guint leave_source = 0;
 
-  bool Show(GtkWindow* win, const std::string& next) {
-    GtkWidget* widget = GTK_WIDGET(win);
-    GdkWindow* native = gtk_widget_get_window(widget);
-    if (!native) return false;
-    GdkDisplay* display = gtk_widget_get_display(widget);
-    if (gdk_display_is_closed(display)) return false;
+  static void OwnerDestroyed(GtkWidget*, CmDropBar* bar) {
+    bar->owner = nullptr;
+    bar->Close();
+  }
+
+  void ClearLeave() {
+    if (leave_source) g_source_remove(leave_source);
+    leave_source = 0;
+  }
+
+  void Close() {
+    if (!window) return;
+    GtkWidget* old = window;
+    window = nullptr;
+    ClearLeave();
+    g_signal_handlers_disconnect_by_data(old, this);
+    pending.reset();
+    if (!gtk_widget_in_destruction(old)) gtk_widget_destroy(old);
+  }
+
+  static void Cancel(GtkWidget*, CmDropBar* bar) {
+    g_autoptr(FlValue) arg = fl_value_new_string(bar->token.c_str());
+    bar->Close();
+    fl_method_channel_invoke_method(bar->channel, "cancel", arg, nullptr, nullptr, nullptr);
+  }
+
+  static gboolean FocusOut(GtkWidget* widget, GdkEventFocus*, CmDropBar* bar) {
+    Cancel(widget, bar);
+    return FALSE;
+  }
+
+  static void Leave(GtkWidget*, GdkDragContext*, guint, CmDropBar* bar) {
+    // GTK also emits drag-leave immediately before a successful drag-drop.
+    if (bar->pending || bar->leave_source) return;
+    bar->leave_source = g_idle_add([](gpointer data) -> gboolean {
+      auto* bar = static_cast<CmDropBar*>(data);
+      bar->leave_source = 0;
+      Cancel(bar->window, bar);
+      return G_SOURCE_REMOVE;
+    }, bar);
+  }
+
+  static gboolean Drop(GtkWidget* widget, GdkDragContext* context, gint, gint,
+                       guint time, CmDropBar* bar) {
+    if (bar->pending) return FALSE;
+    GdkEvent* event = gtk_get_current_event();
+    if (!event) return FALSE;
+    // XDND itself uses XSendEvent client messages. Match GTK's active drop
+    // and its destination rather than rejecting genuine X11 file drags.
+    const bool native_drop = event->type == GDK_DROP_START && event->dnd.context == context &&
+                             event->dnd.window == gtk_widget_get_window(widget) &&
+                             (!event->dnd.send_event ||
+                              gdk_drag_context_get_protocol(context) == GDK_DRAG_PROTO_XDND);
+    gdk_event_free(event);
+    GdkAtom target = gtk_drag_dest_find_target(widget, context, nullptr);
+    if (!native_drop || target == GDK_NONE ||
+        !(gdk_drag_context_get_actions(context) & GDK_ACTION_COPY)) return FALSE;
+    bar->ClearLeave();
+    bar->pending = std::make_unique<CmFileDrop>(context, time);
+    gtk_drag_get_data(widget, context, target, time);
+    return TRUE;
+  }
+
+  static void Receive(GtkWidget* widget, GdkDragContext* context, gint, gint,
+                      GtkSelectionData* selection, guint, guint, CmDropBar* bar) {
+    if (!bar->pending || bar->pending->context != context) return;
+    g_autoptr(FlValue) paths = fl_value_new_list();
+    if (!cm_bar_files(selection, paths)) {
+      Cancel(widget, bar);
+      return;
+    }
+    g_autoptr(FlValue) args = fl_value_new_map();
+    fl_value_set_string_take(args, "token", fl_value_new_string(bar->token.c_str()));
+    fl_value_set_string_take(args, "paths", fl_value_ref(paths));
+    CmFileDrop* drop = bar->pending.release();
+    bar->Close();
+    fl_method_channel_invoke_method(bar->channel, "drop", args, nullptr, CmFileDrop::Reply, drop);
+  }
+
+  bool Show(const std::string& next, const char* label, const char* cancel) {
+    if (!owner || !*label || !*cancel || !cm_bar_token_valid(next)) return false;
+    if (token == next) return window != nullptr;
+    GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(owner));
+    if (!display || gdk_display_is_closed(display)) return false;
     constexpr gint bar_width = 360, bar_height = 64;
     // Wayland doesn't expose global pointer coordinates or top-level placement.
 #ifdef GDK_WINDOWING_X11
@@ -82,77 +223,72 @@ struct CmDropBar {
 #endif
     }
 #endif
-    if (token.empty()) {
-      state = gdk_window_get_state(native);
-      visible = gtk_widget_get_visible(widget);
-      opacity = gtk_widget_get_opacity(widget);
-      accept_focus = gtk_window_get_accept_focus(win);
-      focus_on_map = gtk_window_get_focus_on_map(win);
-      resizable = gtk_window_get_resizable(win);
-      gtk_widget_get_size_request(widget, &request_width, &request_height);
-      gtk_window_get_size(win, &width, &height);
-#ifdef GDK_WINDOWING_X11
-      if (GDK_IS_X11_DISPLAY(display)) gtk_window_get_position(win, &x, &y);
-#endif
-    }
+    Close();
     token = next;
+    window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWindow* win = GTK_WINDOW(window);
+    gtk_window_set_screen(win, gtk_window_get_screen(owner));
+    gtk_window_set_decorated(win, FALSE);
+    gtk_window_set_type_hint(win, GDK_WINDOW_TYPE_HINT_NOTIFICATION);
     gtk_window_set_accept_focus(win, FALSE);
     gtk_window_set_focus_on_map(win, FALSE);
     gtk_window_set_keep_above(win, TRUE);
-    gtk_window_set_resizable(win, TRUE);
-    gtk_widget_set_size_request(widget, -1, -1);
-    if (state & GDK_WINDOW_STATE_MAXIMIZED) gtk_window_unmaximize(win);
-    gtk_window_resize(win, bar_width, bar_height);
+    gtk_window_set_skip_taskbar_hint(win, TRUE);
+    gtk_window_set_skip_pager_hint(win, TRUE);
+    gtk_window_set_resizable(win, FALSE);
+    gtk_window_set_default_size(win, bar_width, bar_height);
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(row), 10);
+    gtk_container_add(GTK_CONTAINER(window), row);
+    GtkWidget* prompt = gtk_label_new(label);
+    gtk_label_set_line_wrap(GTK_LABEL(prompt), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(prompt), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(prompt), 26);
+    gtk_box_pack_start(GTK_BOX(row), prompt, TRUE, TRUE, 0);
+    GtkWidget* button = gtk_button_new_with_label(cancel);
+    gtk_widget_set_can_focus(button, FALSE);
+    gtk_box_pack_end(GTK_BOX(row), button, FALSE, FALSE, 0);
+    g_signal_connect_object(button, "clicked", G_CALLBACK(gtk_widget_destroy), window,
+                            G_CONNECT_SWAPPED);
+    gchar uri_list[] = "text/uri-list";
+    GtkTargetEntry target{uri_list, GTK_TARGET_OTHER_APP, 0};
+    auto flags = static_cast<GtkDestDefaults>(GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT);
+    gtk_drag_dest_set(window, flags, &target, 1, GDK_ACTION_COPY);
+    g_signal_connect(window, "drag-drop", G_CALLBACK(Drop), this);
+    g_signal_connect(window, "drag-data-received", G_CALLBACK(Receive), this);
+    g_signal_connect(window, "drag-leave", G_CALLBACK(Leave), this);
+    g_signal_connect(window, "focus-out-event", G_CALLBACK(FocusOut), this);
+    g_signal_connect(window, "destroy", G_CALLBACK(Cancel), this);
 #ifdef GDK_WINDOWING_X11
     if (GDK_IS_X11_DISPLAY(display)) {
       gtk_window_move(win, work.x + (work.width - bar_width) / 2, work.y + 16);
     }
 #endif
-    gtk_widget_set_opacity(widget, 1.0);
-    gtk_window_deiconify(win);
-    gtk_widget_show(widget);
-    return gtk_widget_get_mapped(widget);
+    gtk_widget_show_all(window);
+    if (window && gtk_widget_get_mapped(window)) return true;
+    Close();
+    return false;
   }
 
-  void Restore(GtkWindow* win) {
-    GtkWidget* widget = GTK_WIDGET(win);
-    if (!visible) gtk_widget_hide(widget);
-    gtk_widget_set_opacity(widget, opacity);
-    gtk_window_set_keep_above(win, (state & GDK_WINDOW_STATE_ABOVE) != 0);
-    gtk_widget_set_size_request(widget, request_width, request_height);
-    gtk_window_resize(win, width, height);
-    gtk_window_set_resizable(win, resizable);
-#ifdef GDK_WINDOWING_X11
-    if (GDK_IS_X11_DISPLAY(gtk_widget_get_display(widget))) {
-      gtk_window_move(win, x, y);
-    }
-#endif
-    if (state & GDK_WINDOW_STATE_MAXIMIZED) gtk_window_maximize(win);
-    if (state & GDK_WINDOW_STATE_ICONIFIED) gtk_window_iconify(win);
-    gtk_window_set_focus_on_map(win, focus_on_map);
-    gtk_window_set_accept_focus(win, accept_focus);
+  bool Hide(const std::string& current) {
+    if (current.empty() || current != token) return false;
     token.clear();
+    Close();
+    return true;
   }
 };
 
 void cm_drop_bar_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   auto* bar = static_cast<CmDropBar*>(data);
-  g_autoptr(GtkWindow) window = GTK_WINDOW(g_weak_ref_get(&bar->window));
   FlValue* args = fl_method_call_get_args(call);
+  const char* method = fl_method_call_get_name(call);
   bool ok = false;
-  if (window && args && fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
-    const std::string token = fl_value_get_string(args);
-    const char* method = fl_method_call_get_name(call);
-    if (token.find_first_not_of("0123456789") == std::string::npos &&
-        token.find_first_not_of('0') != std::string::npos) {
-      if (strcmp(method, "show") == 0) {
-        ok = bar->Show(window, token);
-        if (!ok && !bar->token.empty()) bar->Restore(window);
-      } else if (strcmp(method, "hide") == 0 && bar->token == token) {
-        bar->Restore(window);
-        ok = true;
-      }
-    }
+  if (strcmp(method, "show") == 0 && args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+    ok = bar->Show(cm_bar_string(fl_value_lookup_string(args, "token")),
+                   cm_bar_string(fl_value_lookup_string(args, "label")),
+                   cm_bar_string(fl_value_lookup_string(args, "cancel")));
+  } else if (strcmp(method, "hide") == 0) {
+    ok = bar->Hide(cm_bar_string(args));
   }
   g_autoptr(FlValue) value = fl_value_new_bool(ok);
   g_autoptr(GError) error = nullptr;
@@ -320,7 +456,8 @@ static void my_application_activate(GApplication* application) {
         fl_engine_get_binary_messenger(fl_view_get_engine(view)),
         "rustdesk/cm-drop-bar", FL_METHOD_CODEC(codec));
     fl_method_channel_set_method_call_handler(
-        self->cm_drop_bar_channel, cm_drop_bar_call, new CmDropBar(window),
+        self->cm_drop_bar_channel, cm_drop_bar_call,
+        new CmDropBar(window, self->cm_drop_bar_channel),
         [](gpointer data) { delete static_cast<CmDropBar*>(data); });
   }
   self->host_channel = fl_method_channel_new(

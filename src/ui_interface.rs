@@ -1797,8 +1797,20 @@ pub fn verify_bot(token: String) -> String {
 }
 
 pub fn check_hwcodec() {
+    #[cfg(all(feature = "hwcodec", target_os = "linux"))]
+    if crate::platform::is_installed() {
+        match ipc::notify_server_to_check_hwcodec() {
+            Ok(()) => {
+                scrap::hwcodec::linux_probe::reset();
+                ipc::client_get_hwcodec_config_thread(3);
+            }
+            Err(err) => log::warn!("failed to request hardware codec check: {err}"),
+        }
+    } else {
+        scrap::hwcodec::linux_probe::recheck();
+    }
     #[cfg(feature = "hwcodec")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]
     {
         use std::sync::Once;
         static ONCE: Once = Once::new();

@@ -47,6 +47,17 @@ pub const PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE: &str =
 pub const PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtual_display";
 pub const PRIVACY_MODE_IMPL_LINUX: &str = "privacy_mode_impl_linux";
 
+// The platform lock can be held for seconds by the driver or window system.
+// Admission and capture must see only committed ownership, never wait for it.
+static DISPLAY_OWNER: Mutex<Option<(i32, String)>> = Mutex::new(None);
+
+fn unpublish(id: i32) {
+    let mut state = DISPLAY_OWNER.lock().unwrap();
+    if id == INVALID_PRIVACY_MODE_CONN_ID || state.as_ref().is_some_and(|s| s.0 == id) {
+        *state = None;
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum PrivacyModeState {
@@ -69,8 +80,10 @@ pub trait PrivacyMode: Sync + Send {
     ) -> ResultType<bool> {
         self.turn_on_privacy(conn_id)
     }
+    // False means the local user or OS already stopped protection. Cleanup
+    // succeeded, but an automatic repair must not turn it back on.
     fn turn_off_privacy(&mut self, conn_id: i32, state: Option<PrivacyModeState>)
-        -> ResultType<()>;
+        -> ResultType<bool>;
 
     fn pre_conn_id(&self) -> i32;
 
@@ -212,7 +225,10 @@ pub fn init() -> Option<ResultType<()>> {
 
 #[inline]
 pub fn clear() -> Option<()> {
-    Some(PRIVACY_MODE.lock().unwrap().as_mut()?.clear())
+    let mut mode = PRIVACY_MODE.lock().unwrap();
+    mode.as_mut()?.clear();
+    unpublish(0);
+    Some(())
 }
 
 #[inline]
@@ -226,10 +242,11 @@ pub fn switch(impl_key: &str) {
 
     if let Some(creator) = PRIVACY_MODE_CREATOR.lock().unwrap().get(impl_key) {
         *privacy_mode_lock = Some(creator(impl_key));
+        unpublish(0);
     }
 }
 
-fn get_supported_impl(impl_key: &str) -> String {
+pub(crate) fn get_supported_impl(impl_key: &str) -> String {
     let supported_impls = get_supported_privacy_mode_impl();
     if supported_impls.iter().any(|(k, _)| k == &impl_key) {
         return impl_key.to_owned();
@@ -237,7 +254,7 @@ fn get_supported_impl(impl_key: &str) -> String {
     // TODO: Is it a good idea to use fallback here? Because user do not know the fallback.
     // fallback
     let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());
-    if !get_supported_privacy_mode_impl()
+    if !supported_impls
         .iter()
         .any(|(k, _)| k == &cur_impl)
     {
@@ -253,7 +270,7 @@ pub fn prepare_virtual_display(
     conn_id: i32,
 ) -> ResultType<Option<oneshot::Receiver<ResultType<Option<u32>>>>> {
     const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-    if get_supported_impl(impl_key) != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+    if impl_key != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         || !crate::virtual_display_manager::is_amyuni_idd()
         || !crate::virtual_display_manager::is_virtual_display_supported()
         || get_privacy_mode_conn_id()
@@ -288,22 +305,11 @@ pub async fn turn_on_privacy(
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     #[cfg(all(target_os = "linux", feature = "flutter"))]
-    if is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_LINUX) {
+    {
         return Some(linux::activate(conn_id).await);
     }
-    #[cfg(windows)]
-    if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
-        && crate::virtual_display_manager::is_amyuni_idd()
+    #[cfg(not(all(target_os = "linux", feature = "flutter")))]
     {
-        return turn_on_privacy_async(
-            impl_key.to_string(),
-            conn_id,
-            prepared_display,
-            image_pending,
-        )
-        .await;
-    }
-    if is_async_privacy_mode() {
         turn_on_privacy_async(
             impl_key.to_string(),
             conn_id,
@@ -313,25 +319,7 @@ pub async fn turn_on_privacy(
             image_pending,
         )
         .await
-    } else {
-        turn_on_privacy_sync(
-            impl_key,
-            conn_id,
-            #[cfg(windows)]
-            prepared_display,
-            #[cfg(windows)]
-            image_pending,
-        )
     }
-}
-
-#[inline]
-fn is_async_privacy_mode() -> bool {
-    PRIVACY_MODE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map_or(false, |m| m.is_async_privacy_mode())
 }
 
 #[inline]
@@ -353,14 +341,10 @@ async fn turn_on_privacy_async(
         );
         let _ = tx.send(res);
     });
-    // Wait at most 7.5 seconds for the result.
-    // Because it may take a long time to turn on the privacy mode with amyuni idd.
-    // Some laptops may take time to plug in a virtual display.
-    match hbb_common::timeout(7500, rx).await {
-        Ok(res) => match res {
-            Ok(res) => res,
-            Err(e) => Some(Err(anyhow!(e.to_string()))),
-        },
+    // The connection handles the deadline without detaching the platform
+    // operation. A late result still needs ownership validation or rollback.
+    match rx.await {
+        Ok(res) => res,
         Err(e) => Some(Err(anyhow!(e.to_string()))),
     }
 }
@@ -375,6 +359,11 @@ fn turn_on_privacy_sync(
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
 
     // Check or switch privacy mode implementation
+    // Windows has already resolved the requested mode and checked the live
+    // service before preparing it. Do not re-select based on a stale probe.
+    #[cfg(windows)]
+    let impl_key = impl_key.to_owned();
+    #[cfg(not(windows))]
     let impl_key = get_supported_impl(impl_key);
 
     let mut cur_impl_key = "".to_string();
@@ -403,6 +392,7 @@ fn turn_on_privacy_sync(
         {
             if let Some(privacy_mode) = privacy_mode_lock.as_mut() {
                 privacy_mode.clear();
+                unpublish(conn_id);
             }
 
             *privacy_mode_lock = Some(creator(&impl_key));
@@ -428,16 +418,39 @@ fn turn_on_privacy_sync(
 }
 
 #[cfg(not(target_os = "ios"))]
-pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) -> Option<String> {
+pub(crate) enum Commit {
+    Active(String),
+    Lost,
+    Contended,
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn commit_display(
+    owner_id: i32,
+    allow_takeover: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Commit {
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
     let privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
     // Ownership can change while the caller validates the capturer.
-    let mode = privacy_mode_lock.as_ref()?;
+    let Some(mode) = privacy_mode_lock.as_ref() else { return Commit::Lost; };
     if mode.pre_conn_id() != owner_id {
-        return None;
+        return Commit::Lost;
     }
-    for connection in AUTHED_CONNS.lock().unwrap().iter() {
+    let mut display = DISPLAY_OWNER.lock().unwrap();
+    let connections = AUTHED_CONNS.lock().unwrap();
+    let mut remotes = connections.iter().filter(|c| c.conn_type == AuthConnType::Remote);
+    if cancelled.load(std::sync::atomic::Ordering::Acquire)
+        || !remotes.clone().any(|c| c.conn_id == owner_id && !c.sender.is_closed())
+    {
+        return Commit::Lost;
+    }
+    if !allow_takeover && remotes.any(|c| c.conn_id != owner_id) {
+        return Commit::Contended;
+    }
+    *display = Some((owner_id, mode.get_impl_key().into()));
+    for connection in connections.iter() {
         if connection.conn_type != AuthConnType::Remote || connection.conn_id == owner_id {
             continue;
         }
@@ -449,16 +462,12 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) -> Optio
             );
         }
     }
-    Some(mode.get_impl_key().to_owned())
+    Commit::Active(mode.get_impl_key().to_owned())
 }
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn active_display() -> (i32, String) {
-    let privacy = PRIVACY_MODE.lock().unwrap();
-    match privacy.as_ref() {
-        Some(mode) if mode.pre_conn_id() != 0 => (mode.pre_conn_id(), mode.get_impl_key().into()),
-        _ => (0, String::new()),
-    }
+    DISPLAY_OWNER.lock().unwrap().clone().unwrap_or_default()
 }
 
 // A legacy login can enable its own shield before subscription. A takeover
@@ -469,12 +478,11 @@ pub(crate) fn with_remote_admission<T>(
     inherited: Option<&str>,
     admit: impl FnOnce() -> T,
 ) -> Option<T> {
-    let privacy = PRIVACY_MODE.lock().unwrap();
-    let active = privacy.as_ref().filter(|mode| mode.pre_conn_id() != 0);
-    match (active, inherited) {
+    let published = DISPLAY_OWNER.lock().unwrap();
+    match (published.as_ref(), inherited) {
         (None, None) => Some(admit()),
-        (Some(mode), None) if mode.pre_conn_id() == id => Some(admit()),
-        (Some(mode), Some(key)) if mode.pre_conn_id() == id && mode.get_impl_key() == key => {
+        (Some((owner, _)), None) if *owner == id => Some(admit()),
+        (Some((owner, active)), Some(key)) if *owner == id && active == key => {
             Some(admit())
         }
         _ => None,
@@ -494,10 +502,10 @@ pub(crate) fn disconnect_other_remotes(
 ) -> Option<Vec<hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>>> {
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
-    let privacy = PRIVACY_MODE.lock().unwrap();
-    let owner = privacy.as_ref().map_or(0, |mode| mode.pre_conn_id());
+    let privacy = DISPLAY_OWNER.lock().unwrap();
+    let owner = privacy.as_ref().map_or(0, |mode| mode.0);
     if id == 0 || owner != expected_owner || expected.is_empty()
-        || (owner != 0 && privacy.as_ref()?.get_impl_key() != expected_impl)
+        || (owner != 0 && privacy.as_ref()?.1 != expected_impl)
         || target.is_some_and(|t| owner != 0 || t == 0 || expected.iter().filter(|&&other| other == t).count() != 1)
     {
         return None;
@@ -519,24 +527,38 @@ pub(crate) fn disconnect_other_remotes(
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn transfer_private_display(owner: i32, key: &str, successor: i32) -> bool {
-    let mut privacy = PRIVACY_MODE.lock().unwrap();
+    let Ok(mut privacy) = PRIVACY_MODE.try_lock() else { return false };
     let Some(mode) = privacy.as_mut() else { return false };
     if owner == 0 || successor == 0 || mode.pre_conn_id() != owner || mode.get_impl_key() != key {
         return false;
     }
+    if active_display() != (owner, key.to_owned()) { return false; }
     mode.transfer_owner(successor);
+    *DISPLAY_OWNER.lock().unwrap() = Some((successor, key.to_owned()));
     true
 }
 
 #[inline]
 pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option<ResultType<()>> {
-    Some(
-        PRIVACY_MODE
-            .lock()
-            .unwrap()
-            .as_mut()?
-            .turn_off_privacy(conn_id, state),
-    )
+    turn_off_owned(conn_id, state, false).map(|r| r.map(|_| ()))
+}
+
+// A local exit must win even if it races a queued repair on the same owner.
+pub(crate) fn turn_off_owned(conn_id: i32, state: Option<PrivacyModeState>, repairing: bool) -> Option<ResultType<bool>> {
+    let mut guard = PRIVACY_MODE.lock().unwrap();
+    let mode = guard.as_mut()?;
+    if repairing && (mode.pre_conn_id() != conn_id || get_privacy_mode_conn_id() != Some(conn_id)) {
+        return None;
+    }
+    if conn_id != 0 && mode.pre_conn_id() == 0 {
+        unpublish(conn_id);
+        return Some(Ok(false));
+    }
+    let result = mode.turn_off_privacy(conn_id, state);
+    if mode.pre_conn_id() == 0 {
+        unpublish(conn_id);
+    }
+    Some(result)
 }
 
 #[inline]
@@ -579,7 +601,7 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
             }
         }
 
-        if is_installed() && crate::platform::windows::is_self_service_running() {
+        if is_installed() && crate::platform::windows::self_service_available_for_display() {
             vec_impls.push((
                 PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY,
                 "privacy_mode_impl_virtual_display_tip",
@@ -598,7 +620,7 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     {
         if linux::supported() {
-            return vec![(PRIVACY_MODE_IMPL_LINUX, "Press Ctrl+P on this computer to exit privacy mode.")];
+            return vec![(PRIVACY_MODE_IMPL_LINUX, "Press Ctrl+Shift+P on this computer to exit privacy mode.")];
         }
         Vec::new()
     }
@@ -619,12 +641,12 @@ pub fn get_cur_impl_key() -> Option<String> {
 
 #[inline]
 pub fn is_current_privacy_mode_impl(impl_key: &str) -> bool {
-    PRIVACY_MODE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|pm| pm.get_impl_key() == impl_key)
-        .unwrap_or(false)
+    if let Some((_, active)) = DISPLAY_OWNER.lock().unwrap().as_ref() {
+        return active == impl_key;
+    }
+    PRIVACY_MODE.try_lock().is_ok_and(|mode| {
+        mode.as_ref().is_some_and(|pm| pm.get_impl_key() == impl_key)
+    })
 }
 
 #[inline]
@@ -663,7 +685,7 @@ pub fn is_privacy_mode_supported() -> bool {
 
 #[cfg(windows)]
 pub(crate) fn image_broker_pid(conn_id: i32) -> Option<u32> {
-    let guard = PRIVACY_MODE.lock().unwrap();
+    let guard = PRIVACY_MODE.try_lock().ok()?;
     let mode = guard.as_ref()?;
     if conn_id == INVALID_PRIVACY_MODE_CONN_ID || mode.pre_conn_id() != conn_id {
         return None;
@@ -673,19 +695,35 @@ pub(crate) fn image_broker_pid(conn_id: i32) -> Option<u32> {
 
 #[inline]
 pub fn get_privacy_mode_conn_id() -> Option<i32> {
-    PRIVACY_MODE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|pm| pm.pre_conn_id())
+    DISPLAY_OWNER.lock().unwrap().as_ref().map(|s| s.0)
 }
 
 #[inline]
 pub fn is_in_privacy_mode() -> bool {
-    PRIVACY_MODE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|pm| pm.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID)
-        .unwrap_or(false)
+    get_privacy_mode_conn_id().is_some()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn coverage(id: i32, key: &str) -> (bool, bool) {
+    if get_privacy_mode_conn_id() != Some(id) {
+        return (false, false);
+    }
+    #[cfg(windows)]
+    {
+        let screen = if key == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY {
+            win_virtual_display::check_current_displays().is_ok()
+        } else {
+            image_broker_pid(id).is_some_and(|pid| win_topmost_window::check_screen_coverage(pid, id).is_ok())
+        };
+        return (screen, win_input::is_active());
+    }
+    #[cfg(target_os = "macos")]
+    return macos::coverage();
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    {
+        let verified = key == PRIVACY_MODE_IMPL_LINUX && linux::verified(id);
+        return (verified, verified);
+    }
+    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "flutter"))))]
+    (false, false)
 }

@@ -845,7 +845,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       toolbarItems.add(Consumer<FfiModel>(builder: (_, model, __) {
         bool allowed() =>
             model.acceptsSessionDrop &&
-            model.pi.platformAdditions['session_drop_show'] == true &&
+            (model.pi.platformAdditions['session_drop_explicit'] == true ||
+                model.pi.platformAdditions['session_drop_show'] == true) &&
             !model.recovery.obscured;
         return Obx(() => allowed()
             ? _IconMenuButton(
@@ -854,8 +855,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
                   child: Icon(Icons.file_download_outlined,
                       size: 21, color: Colors.white),
                 ),
-                tooltip: remoteSendBarTooltip(
-                    automatic: model.pi.platformAdditions['desktop_drop'] == true),
+                tooltip: remoteSendBarTooltip(model.pi.platformAdditions),
                 color: _ToolbarTheme.blueColor,
                 hoverColor: _ToolbarTheme.hoverBlueColor,
                 onPressed: () {
@@ -1791,6 +1791,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    context.select<FfiModel, Map<String, dynamic>>(
+        (model) => model.cachedPeerData.updatePrivacyMode);
     menuChildrenGetter(_IconSubmenuButtonState state) {
       final menuChildren = <Widget>[
         _screenAdjustor.adjustWindow(context),
@@ -1816,13 +1818,15 @@ class _DisplayMenuState extends State<_DisplayMenu> {
       ];
       // privacy mode
       final privacyModeState = PrivacyModeState.find(id);
-      if (ffi.connType == ConnType.defaultConn &&
-          (pi.features.privacyMode || privacyModeState.isNotEmpty) &&
-          (ffiModel.keyboard || privacyModeState.isNotEmpty)) {
+      if (ffi.connType == ConnType.defaultConn) {
         final privacyModeList =
             toolbarPrivacyMode(privacyModeState, context, id, ffi);
         final canSetImage = canSetPrivacyScreenImage(ffi);
-        if (privacyModeList.length == 1 && !canSetImage) {
+        final action = toolbarPrivacyAction(ffi);
+        if (privacyModeList.isEmpty && action != null) {
+          menuChildren.add(MenuButton(
+              ffi: ffi, child: action.child, onPressed: action.onPressed));
+        } else if (privacyModeList.length == 1 && !canSetImage && action == null) {
           menuChildren.add(CkbMenuButton(
               value: privacyModeList[0].value,
               onChanged: privacyModeList[0].onChanged,
@@ -1841,6 +1845,9 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                         onChanged: e.onChanged,
                         child: e.child,
                         ffi: ffi),
+                  if (action != null)
+                    MenuButton(
+                        ffi: ffi, child: action.child, onPressed: action.onPressed),
                   if (canSetImage) ...[
                     const Divider(),
                     MenuButton(

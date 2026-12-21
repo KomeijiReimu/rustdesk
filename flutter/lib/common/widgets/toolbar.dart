@@ -1277,12 +1277,63 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
 
 var togglePrivacyModeTime = DateTime.now().subtract(const Duration(hours: 1));
 
+void _requestPrivacyMode(FFI ffi, String implKey, bool on) {
+  final model = ffi.ffiModel;
+  if (ffi.closed || model.recovery.obscured) return;
+  if (on) {
+    if (!model.pi.features.privacyMode ||
+        !model.keyboard ||
+        model.viewOnly ||
+        model.permissions['privacy_mode'] == false) return;
+    final displayMode = implKey.isEmpty ? kPrivacyModeImplMag : implKey;
+    if (!allowDisplaySwitchInPrivacyMode(model.pi, displayMode) &&
+        (model.pi.currentDisplay != 0 ||
+            bind.sessionIsMultiUiSession(sessionId: ffi.sessionId))) {
+      showToast(translate('Please switch to Display 1 first'));
+      return;
+    }
+  }
+  togglePrivacyModeTime = DateTime.now();
+  bind.sessionTogglePrivacyMode(
+      sessionId: ffi.sessionId, implKey: implKey, on: on);
+}
+
+// A saved request can be cancelled even if the peer never turned a mode on.
+// It must not check a mode in the menu or disable display switching.
+TTextMenu? toolbarPrivacyAction(FFI ffi) {
+  final model = ffi.ffiModel;
+  final status = model.privacyStatus;
+  bool automatic() => bind.sessionGetToggleOptionSync(
+      sessionId: ffi.sessionId, arg: 'privacy-mode');
+  if (status.activeImpl.isEmpty) {
+    final pending = const {'starting', 'deferred', 'login', 'retrying'}
+        .contains(status.state);
+    if (!pending && !automatic()) return null;
+    return TTextMenu(
+        child: Text(translate(
+            pending ? 'Cancel privacy mode' : 'Turn off automatic privacy mode')),
+        onPressed: () => _requestPrivacyMode(ffi, '', false));
+  }
+  if ((status.state == 'partial' ||
+          status.state == 'image_failed' ||
+          (status.state == 'failed' && automatic())) &&
+      model.pi.features.privacyMode &&
+      model.keyboard &&
+      !model.viewOnly &&
+      model.permissions['privacy_mode'] != false) {
+    return TTextMenu(
+        child: Text(translate('Retry privacy mode')),
+        onPressed: () => _requestPrivacyMode(ffi, status.activeImpl, true));
+  }
+  return null;
+}
+
 List<TToggleMenu> toolbarPrivacyMode(
     RxString privacyModeState, BuildContext context, String id, FFI ffi) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
-  final sessionId = ffi.sessionId;
-  final hasPrivacyModePermission =
+  final hasPrivacyModePermission = pi.features.privacyMode &&
+      ffiModel.keyboard &&
       ffiModel.permissions['privacy_mode'] != false;
 
   // Backend revocation already attempts to turn privacy mode off.
@@ -1292,90 +1343,40 @@ List<TToggleMenu> toolbarPrivacyMode(
     return []; // No permission and not active, hide options.
   }
 
-  bool checkDisplayAllowedForPrivacyMode(String targetImplKey, bool turnOn) {
-    if (!turnOn ||
-        allowDisplaySwitchInPrivacyMode(pi, targetImplKey) ||
-        (ffiModel.pi.currentDisplay == 0 &&
-            !bind.sessionIsMultiUiSession(sessionId: sessionId))) {
-      return true;
-    }
-    msgBox(sessionId, 'custom-nook-nocancel-hasclose', 'info',
-        'Please switch to Display 1 first', '', ffi.dialogManager);
-    return false;
-  }
-
-  getDefaultMenu(Future<void> Function(SessionID sid, String opt) toggleFunc,
-      String targetImplKey) {
-    final enabled = !ffiModel.viewOnly &&
-        (hasPrivacyModePermission || privacyModeState.isNotEmpty);
+  TToggleMenu mode(String implKey, String label, bool checked) {
+    final enabled = !ffiModel.viewOnly && (hasPrivacyModePermission || checked);
     return TToggleMenu(
-        value: privacyModeState.isNotEmpty,
+        value: checked,
         onChanged: enabled
             ? (value) {
-                if (value == null) return;
-                if (!checkDisplayAllowedForPrivacyMode(targetImplKey, value)) {
-                  return;
-                }
-                final option = 'privacy-mode';
-                toggleFunc(sessionId, option);
+                if (value != null) _requestPrivacyMode(ffi, implKey, value);
               }
             : null,
-        child: Text(translate('Privacy mode')));
+        child: Text(translate(label)));
   }
 
-  final privacyModeImpls =
-      pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl]
-          as List<dynamic>?;
-  if (privacyModeImpls == null) {
+  final impls = pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl]
+      as List<dynamic>?;
+  final active = privacyModeState.value;
+  if (impls != null && impls.isEmpty && active.isEmpty) return [];
+  if (impls == null ||
+      impls.length <= 1 ||
+      (active.isNotEmpty && !impls.any((e) => e[0] == active))) {
+    final key = impls == null
+        ? ''
+        : active.isNotEmpty
+            ? active
+            : impls.first[0] as String;
+    final retry = active.isEmpty && ffiModel.privacyStatus.state == 'failed';
     return [
-      getDefaultMenu((sid, opt) async {
-        bind.sessionToggleOption(sessionId: sid, value: opt);
-        togglePrivacyModeTime = DateTime.now();
-      }, kPrivacyModeImplMag)
+      mode(key, retry ? 'Retry privacy mode' : 'Privacy mode', active.isNotEmpty)
     ];
   }
-  if (privacyModeImpls.isEmpty) {
-    return [];
-  }
-
-  if (privacyModeImpls.length == 1) {
-    final implKey = (privacyModeImpls[0] as List<dynamic>)[0] as String;
-    return [
-      getDefaultMenu((sid, opt) async {
-        bind.sessionTogglePrivacyMode(
-            sessionId: sid, implKey: implKey, on: privacyModeState.isEmpty);
-        togglePrivacyModeTime = DateTime.now();
-      }, implKey)
-    ];
-  } else {
-    final visibleImpls = hasPrivacyModePermission
-        ? privacyModeImpls
-        : privacyModeImpls.where((e) {
-            final implKey = (e as List<dynamic>)[0] as String;
-            return privacyModeState.value == implKey;
-          }).toList();
-    return visibleImpls.map((e) {
-      final implKey = (e as List<dynamic>)[0] as String;
-      final implName = (e)[1] as String;
-      final enabled = !ffiModel.viewOnly &&
-          (hasPrivacyModePermission || privacyModeState.value == implKey);
-      return TToggleMenu(
-          child: Text(translate(implName)),
-          value: privacyModeState.value == implKey,
-          onChanged: enabled
-              ? (value) {
-                  if (value == null) return;
-                  if (value && !hasPrivacyModePermission) return;
-                  if (!checkDisplayAllowedForPrivacyMode(implKey, value)) {
-                    return;
-                  }
-                  togglePrivacyModeTime = DateTime.now();
-                  bind.sessionTogglePrivacyMode(
-                      sessionId: sessionId, implKey: implKey, on: value);
-                }
-              : null);
-    }).toList();
-  }
+  return [
+    for (final impl in impls)
+      if (hasPrivacyModePermission || active == impl[0])
+        mode(impl[0] as String, impl[1] as String, active == impl[0]),
+  ];
 }
 
 List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {

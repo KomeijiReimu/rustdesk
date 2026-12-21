@@ -35,7 +35,7 @@ use serde_derive::Serialize;
 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
 #[path = "session_drop/cm.rs"]
 mod drop_cm;
-#[cfg(all(windows, feature = "flutter"))]
+#[cfg(windows)]
 #[path = "privacy_mode/preview_cm.rs"]
 mod preview_cm;
 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -195,6 +195,69 @@ struct IpcTaskRunner<T: InvokeUiCM> {
 
 lazy_static::lazy_static! {
     static ref CLIENTS: RwLock<HashMap<i32, Client>> = Default::default();
+}
+
+#[cfg(all(windows, feature = "flutter"))]
+lazy_static::lazy_static! {
+    static ref CM_GATE: std::sync::Mutex<CmGate> = Default::default();
+}
+
+#[cfg(any(test, all(windows, feature = "flutter")))]
+#[derive(Default)]
+struct CmGate {
+    streams: std::sync::Arc<()>,
+    idle_since: Option<std::time::Instant>,
+    closing: bool,
+}
+
+#[cfg(any(test, all(windows, feature = "flutter")))]
+impl CmGate {
+    // Only the listener can issue a lease, under the same lock as begin_close.
+    // The task owns it even before its first poll and releases it on cancellation.
+    fn admit(&mut self) -> Option<std::sync::Arc<()>> {
+        if self.closing {
+            return None;
+        }
+        self.idle_since = None;
+        Some(self.streams.clone())
+    }
+
+    fn begin_close(&mut self, force: bool, has_clients: bool, now: std::time::Instant) -> bool {
+        if self.closing {
+            return false;
+        }
+        if !force {
+            // A disconnected tab can outlive its pipe. Conversely a pipe may not
+            // have a tab yet. Require six continuous idle seconds, even if a
+            // whole connection came and went between two Flutter timer ticks.
+            if has_clients || std::sync::Arc::strong_count(&self.streams) > 1 {
+                self.idle_since = None;
+                return false;
+            }
+            if now.duration_since(*self.idle_since.get_or_insert(now))
+                < std::time::Duration::from_secs(6)
+            {
+                return false;
+            }
+        }
+        self.closing = true;
+        true
+    }
+}
+
+#[cfg(all(windows, feature = "flutter"))]
+pub(crate) fn cm_begin_close(force: bool) -> bool {
+    let mut gate = CM_GATE.lock().unwrap();
+    let close = gate.begin_close(
+        force,
+        !force && get_clients_length() != 0,
+        std::time::Instant::now(),
+    );
+    drop(gate);
+    if close {
+        log::info!("CM closing: pid={}, force={force}", std::process::id());
+    }
+    close
 }
 
 static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
@@ -594,6 +657,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
                                     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                     if self.conn_id != 0 && id != self.conn_id { break; }
+                                    #[cfg(all(windows, feature = "flutter"))]
+                                    let gate = CM_GATE.lock().unwrap();
+                                    #[cfg(all(windows, feature = "flutter"))]
+                                    if gate.closing || id <= 0 { break; }
                                     log::debug!("conn_id: {}", id);
                                     #[cfg(windows)]
                                     let is_remote_desktop = port_forward.is_empty();
@@ -665,6 +732,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 #[cfg(all(windows, feature = "flutter"))]
                                 Data::PrivacyPreviewRequest(token) => {
                                     if self.privacy_preview(token).await.is_err() { break; }
+                                }
+                                #[cfg(windows)]
+                                Data::PrivacyLocalPictureRequest(token) => {
+                                    if self.privacy_local_picture(token).await.is_err() { break; }
                                 }
                                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                                 Data::SessionDropInput { request, time } => drop_query.complete(request, time),
@@ -963,7 +1034,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         }
     }
 
-    async fn ipc_task(stream: Connection, cm: ConnectionManager<T>) {
+    async fn ipc_task(
+        stream: Connection,
+        cm: ConnectionManager<T>,
+        #[cfg(all(windows, feature = "flutter"))] _lease: Arc<()>,
+    ) {
         log::debug!("ipc task begin");
         let (tx, rx) = mpsc::unbounded_channel::<Data>();
         let mut task_runner = Self {
@@ -992,6 +1067,30 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         };
 
         while task_runner.running {
+            #[cfg(all(windows, feature = "flutter"))]
+            if task_runner.conn_id == 0 {
+                // Bound a silent pipe, not the user's decision on a registered login.
+                let start = std::time::Instant::now();
+                if tokio::time::timeout(std::time::Duration::from_secs(120), task_runner.run())
+                    .await
+                    .is_err()
+                {
+                    log::warn!(
+                        "CM IPC timed out before registration: pid={}",
+                        std::process::id()
+                    );
+                    break;
+                }
+                if task_runner.conn_id > 0 {
+                    log::debug!(
+                        "CM login registered: pid={}, conn_id={}, elapsed_ms={}",
+                        std::process::id(),
+                        task_runner.conn_id,
+                        start.elapsed().as_millis()
+                    );
+                }
+                continue;
+            }
             task_runner.run().await;
         }
         if task_runner.conn_id > 0 {
@@ -1026,10 +1125,25 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
             while let Some(result) = incoming.next().await {
                 match result {
                     Ok(stream) => {
+                        #[cfg(all(windows, feature = "flutter"))]
+                        let Some(lease) = CM_GATE.lock().unwrap().admit() else {
+                            hbb_common::throttled_log!(
+                                std::time::Duration::from_secs(1),
+                                warn,
+                                "CM rejecting IPC during shutdown: pid={}",
+                                std::process::id()
+                            );
+                            continue;
+                        };
+                        #[cfg(all(windows, feature = "flutter"))]
+                        log::debug!("CM accepted IPC: pid={}", std::process::id());
+                        #[cfg(not(all(windows, feature = "flutter")))]
                         log::debug!("Got new connection");
                         tokio::spawn(IpcTaskRunner::<T>::ipc_task(
                             Connection::new(stream),
                             cm.clone(),
+                            #[cfg(all(windows, feature = "flutter"))]
+                            lease,
                         ));
                     }
                     Err(err) => {
@@ -1985,6 +2099,8 @@ pub fn close_voice_call(id: i32) {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn quit_cm() {
+    #[cfg(all(windows, feature = "flutter"))]
+    cm_begin_close(true);
     // in case of std::process::exit not work
     log::info!("quit cm");
     CLIENTS.write().unwrap().clear();
@@ -2012,6 +2128,48 @@ mod tests {
     use base::message_proto::{FileDirectory, Message};
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
+
+    #[test]
+    fn cm_reconnect_before_registration_prevents_idle_exit() {
+        use std::time::{Duration, Instant};
+
+        for gap in [50, 71, 150, 300] {
+            let mut gate = CmGate::default();
+            let closed = Instant::now();
+            assert!(!gate.begin_close(false, false, closed));
+            let reconnect = closed + Duration::from_millis(gap);
+            assert!(!gate.begin_close(false, false, reconnect));
+            let pending = gate.admit().unwrap();
+            let later = reconnect + Duration::from_secs(7);
+            assert!(!gate.begin_close(false, false, later));
+            drop(pending);
+            // A retained disconnected tab still belongs to the operator.
+            assert!(!gate.begin_close(false, true, later));
+            assert!(!gate.begin_close(false, false, later));
+            assert!(gate.begin_close(false, false, later + Duration::from_secs(6)));
+            assert!(gate.admit().is_none());
+        }
+    }
+
+    #[test]
+    fn cm_cancelled_registration_between_ticks_restarts_idle_period() {
+        use std::time::{Duration, Instant};
+
+        let mut gate = CmGate::default();
+        let start = Instant::now();
+        assert!(!gate.begin_close(false, false, start));
+        drop(gate.admit().unwrap());
+        assert!(!gate.begin_close(false, false, start + Duration::from_secs(6)));
+        assert!(gate.begin_close(false, false, start + Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn cm_explicit_close_preempts_pending_and_registered_clients() {
+        let mut gate = CmGate::default();
+        let _pending = gate.admit().unwrap();
+        assert!(gate.begin_close(true, true, std::time::Instant::now()));
+        assert!(gate.admit().is_none());
+    }
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]

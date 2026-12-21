@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/connection_settings.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:get/get.dart';
@@ -88,7 +89,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _autoRecordIncomingSession = false;
   var _autoRecordOutgoingSession = false;
   var _allowAutoDisconnect = false;
-  var _localIP = "";
   var _directAccessPort = "";
   var _fingerprint = "";
   var _buildDate = "";
@@ -99,7 +99,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _hideNetwork = false;
   var _hideWebSocket = false;
   var _enableTrustedDevices = false;
-  var _enableTcpPunch = false;
   var _allowInsecureTlsFallback = false;
   var _disableUdp = false;
   var _isUsingPublicServer = false;
@@ -127,7 +126,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         bind.mainGetOptionSync(key: kOptionAllowAutoRecordIncoming));
     _autoRecordOutgoingSession = option2bool(kOptionAllowAutoRecordOutgoing,
         bind.mainGetLocalOption(key: kOptionAllowAutoRecordOutgoing));
-    _localIP = bind.mainGetOptionSync(key: 'local-ip-addr');
     _directAccessPort = bind.mainGetOptionSync(key: kOptionDirectAccessPort);
     _allowAutoDisconnect = option2bool(kOptionAllowAutoDisconnect,
         bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
@@ -142,7 +140,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y' ||
             isWeb;
     _enableTrustedDevices = mainGetBoolOptionSync(kOptionEnableTrustedDevices);
-    _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
     _allowAskForNoteAtEndOfConnection =
         mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
     _preventSleepWhileConnected =
@@ -485,12 +482,12 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                     Text(translate("Direct IP Access")),
-                    Offstage(
-                        offstage: !_enableDirectIPAccess,
-                        child: Text(
-                          '${translate("Local Address")}: $_localIP${_directAccessPort.isEmpty ? "" : ":$_directAccessPort"}',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        )),
+                    if (_enableDirectIPAccess) ...[
+                      const ConnectionAddresses(),
+                      if (_directAccessPort.isNotEmpty)
+                        Text('${translate('Port')}: $_directAccessPort',
+                            style: Theme.of(context).textTheme.bodySmall),
+                    ],
                   ])),
               Offstage(
                   offstage: !_enableDirectIPAccess,
@@ -504,7 +501,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                           ? null
                           : () async {
                               final port = await changeDirectAccessPort(
-                                  _localIP, _directAccessPort);
+                                  _directAccessPort);
                               setState(() {
                                 _directAccessPort = port;
                               });
@@ -727,27 +724,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     final disabledSettings = bind.isDisableSettings();
     final hideSecuritySettings =
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
-    final signal = !isWeb && !incomingOnly ? SecureSignalSettings() : null;
-    final signalHint = signal?.hint ?? '';
-
-    Future<void> changeDirectOption(String key, bool value) async {
-      if (signal == null) {
-        await mainSetLocalBoolOption(key, value);
-      } else {
-        await signal.setOption(key, value);
-      }
-      if (mounted) setState(() {});
-    }
-
-    SettingsTile directMethod(String title, String key) =>
-        SettingsTile.switchTile(
-          title: Text(translate(title)),
-          initialValue:
-              signal?.getOption(key) ?? mainGetLocalBoolOptionSync(key),
-          onToggle: (signal?.canChange(key) ?? !isOptionFixed(key))
-              ? (v) => changeDirectOption(key, v)
-              : null,
-        );
 
     final settings = SettingsList(
       sections: [
@@ -853,46 +829,14 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       });
                     },
             ),
-          if (!incomingOnly)
-            SettingsTile.switchTile(
-              title: Text(translate('Enable TCP hole punching')),
-              initialValue: _enableTcpPunch,
-              onToggle: isOptionFixed(kOptionEnableTcpPunch)
-                  ? null
-                  : (v) async {
-                      await mainSetLocalBoolOption(kOptionEnableTcpPunch, v);
-                      final newValue =
-                          mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
-                      setState(() {
-                        _enableTcpPunch = newValue;
-                      });
-                    },
-            ),
-          if (signalHint.isNotEmpty)
-            SettingsTile(
-              title: Text(translate('Authenticated direct connections')),
-              description: Text(signalHint),
-            ),
-          if (!incomingOnly) ...[
-            directMethod('Enable UDP hole punching', kOptionEnableUdpPunch),
-            directMethod('Enable IPv6 P2P connection', kOptionEnableIpv6Punch),
-            directMethod('Enable WebRTC P2P connection', kOptionEnableWebrtc),
-          ],
-          if (signal != null && signal.scope.isNotEmpty)
-            SettingsTile.switchTile(
-              title: Text(translate('Allow public STUN servers')),
-              description: Text(translate('secure-signal-public-stun-tip')),
-              initialValue: signal.getOption(kOptionSecureSignalPublicStun),
-              onToggle: signal.canChange(kOptionSecureSignalPublicStun)
-                  ? (v) => changeDirectOption(kOptionSecureSignalPublicStun, v)
-                  : null,
-            ),
-          if (signal != null && signal.enrolled)
-            SettingsTile(
-              title: Text(translate('Forget trusted server key')),
-              enabled: signal.canForget,
+          if (!disabledSettings && !_hideNetwork && !_hideServer && !incomingOnly)
+            SettingsTile.navigation(
+              leading: const Icon(Icons.route_outlined),
+              title: Text(translate('Connection method')),
+              description: Text(SecureSignalSettings().summary),
+              trailing: const Icon(Icons.arrow_forward_ios),
               onPressed: (_) async {
-                await signal.forgetKey();
+                await showConnectionSettings();
                 if (mounted) setState(() {});
               },
             ),

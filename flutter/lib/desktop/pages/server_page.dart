@@ -67,6 +67,7 @@ class _DesktopServerPageState extends State<DesktopServerPage>
     // FFI.close marks the CM closed synchronously. Our final native close can
     // emit this event again, as can another Alt+F4 during cleanup.
     if (!isMacOS && gFFI.closed) return;
+    if (isWindows) bind.cmBeginClose(force: true);
     // Other platforms keep the old behaviour exactly: the ambiguity this guards against is a
     // Linux session logout, which closes every window in the session.
     final byOperator = _cmClosedByOperator || !isLinux;
@@ -86,7 +87,8 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   }
 
   void onRemoveId(String id) {
-    if (tabController.state.value.tabs.isEmpty) {
+    // On Windows the ServerModel timer also checks IPC connections without a tab.
+    if (!isWindows && tabController.state.value.tabs.isEmpty) {
       windowManager.close();
     }
   }
@@ -185,6 +187,10 @@ class ConnectionManagerState extends State<ConnectionManager>
   ConnectionManagerState() {
     gFFI.serverModel.tabController.onSelected = (client_id_str) {
       final client_id = int.tryParse(client_id_str);
+      final bar = gFFI.serverModel.sessionDropBar;
+      if (bar != null && bar.client.id != client_id) {
+        gFFI.serverModel.endSessionDrag(unavailable: true);
+      }
       if (client_id != null) {
         final client =
             gFFI.serverModel.clients.firstWhereOrNull((e) => e.id == client_id);
@@ -336,8 +342,7 @@ class ConnectionManagerState extends State<ConnectionManager>
               ),
             ),
           );
-    if (isWeb || !(isLinux || isWindows)) return manager;
-    return CmDropSurface(child: manager);
+    return manager;
   }
 
   Widget buildSidePage() {
@@ -421,62 +426,6 @@ class ConnectionManagerState extends State<ConnectionManager>
       }
       return res;
     }
-  }
-}
-
-class CmDropSurface extends StatelessWidget {
-  const CmDropSurface({super.key, required this.child});
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final model = Provider.of<ServerModel>(context);
-    final bar = model.sessionDropBar;
-    final ffi = model.parent.target;
-    return LayoutBuilder(builder: (context, constraints) {
-      // Native resize and Flutter frames can arrive in either order. Keep
-      // tabs alive but inaccessible until the full CM window is restored.
-      final compact = constraints.maxHeight < 160;
-      final hidden = compact || bar != null;
-      final size = compact ? kConnectionManagerWindowSizeClosedChat : null;
-      return Stack(fit: StackFit.expand, children: [
-        Offstage(
-          offstage: hidden,
-          child: ExcludeFocus(
-            excluding: hidden,
-            child: OverflowBox(
-              minWidth: size?.width,
-              maxWidth: size?.width,
-              minHeight: size?.height,
-              maxHeight: size?.height,
-              child: child,
-            ),
-          ),
-        ),
-        if (bar != null && ffi != null)
-          Align(
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              width: 360,
-              height: 64,
-              child: SessionDropTarget(
-                key: ObjectKey(bar),
-                dragToken: bar.token,
-                session: SessionDrop(
-                  peer: bar.client.peerId,
-                  dialogs: ffi.dialogManager,
-                  enabled: () => context.mounted && model.canDropOnBar(bar),
-                  onAction: (action, token, paths) {
-                    model.endSessionDrag();
-                    return bind.cmDrop(connId: bar.client.id,
-                        action: action, offer: token, paths: paths);
-                  },
-                ),
-              ),
-            ),
-          ),
-      ]);
-    });
   }
 }
 
@@ -862,6 +811,9 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
                           setState(() {
                             client.keyboard = enabled;
                           });
+                          if (!enabled && gFFI.serverModel.sessionDropBar?.client == client) {
+                            gFFI.serverModel.endSessionDrag(unavailable: true);
+                          }
                         },
                         translate('Enable keyboard/mouse'),
                         canModify: canModifyPermission,
@@ -907,6 +859,9 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
                           setState(() {
                             client.file = enabled;
                           });
+                          if (!enabled && gFFI.serverModel.sessionDropBar?.client == client) {
+                            gFFI.serverModel.endSessionDrag(unavailable: true);
+                          }
                         },
                         translate('Enable file copy and paste'),
                         canModify: canModifyPermission,
@@ -1353,7 +1308,7 @@ class _CmControlPanel extends StatelessWidget {
 
   void handleClose() async {
     await bind.cmRemoveDisconnectedConnection(connId: client.id);
-    if (await bind.cmGetClientsLength() == 0) {
+    if (!isWindows && await bind.cmGetClientsLength() == 0) {
       windowManager.close();
     }
   }

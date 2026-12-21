@@ -17,7 +17,10 @@ class Peer {
   bool forceAlwaysRelay = false;
   String rdpPort;
   String rdpUsername;
-  bool online = false;
+  // Sorting and filtering need a boolean; badges distinguish an unanswered query.
+  bool? onlineStatus = false;
+  bool get online => onlineStatus == true;
+  set online(bool value) => onlineStatus = value;
   String loginName; //login username
   String device_group_name;
   String note;
@@ -162,9 +165,38 @@ class Peer {
         device_group_name: other.device_group_name,
         note: other.note,
         sameServer: other.sameServer);
-    peer.online = other.online;
+    peer.onlineStatus = other.onlineStatus;
     return peer;
   }
+}
+
+Set<String> splitPeerIds(dynamic ids) => ids is String
+    ? ids.split(',').where((id) => id.isNotEmpty).toSet()
+    : {};
+
+bool updatePeerOnlineStates(List<Peer> peers, {
+  required Set<String> onlines,
+  required Set<String> offlines,
+  required Set<String> unknown,
+}) {
+  var changed = false;
+  for (final peer in peers) {
+    final bool? state;
+    if (onlines.contains(peer.id)) {
+      state = true;
+    } else if (offlines.contains(peer.id)) {
+      state = false;
+    } else if (unknown.contains(peer.id)) {
+      state = null;
+    } else {
+      continue;
+    }
+    if (peer.onlineStatus != state) {
+      peer.onlineStatus = state;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 enum UpdateEvent { online, load }
@@ -217,30 +249,11 @@ class Peers extends ChangeNotifier {
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
-    int changedCount = 0;
-    evt['onlines'].split(',').forEach((online) {
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == online) {
-          if (!peers[i].online) {
-            changedCount += 1;
-            peers[i].online = true;
-          }
-        }
-      }
-    });
-
-    evt['offlines'].split(',').forEach((offline) {
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == offline) {
-          if (peers[i].online) {
-            changedCount += 1;
-            peers[i].online = false;
-          }
-        }
-      }
-    });
-
-    if (changedCount > 0) {
+    final changed = updatePeerOnlineStates(peers,
+        onlines: splitPeerIds(evt['onlines']),
+        offlines: splitPeerIds(evt['offlines']),
+        unknown: splitPeerIds(evt['unknown']));
+    if (changed) {
       event = UpdateEvent.online;
       notifyListeners();
     }
@@ -260,17 +273,18 @@ class Peers extends ChangeNotifier {
     }
 
     for (var peer in peers) {
-      final state = onlineStates[peer.id];
-      peer.online = state != null && state != false;
+      if (onlineStates.containsKey(peer.id)) {
+        peer.onlineStatus = onlineStates[peer.id];
+      }
     }
     event = UpdateEvent.load;
     notifyListeners();
   }
 
-  Map<String, bool> _getOnlineStates() {
-    var onlineStates = <String, bool>{};
+  Map<String, bool?> _getOnlineStates() {
+    var onlineStates = <String, bool?>{};
     for (var peer in peers) {
-      onlineStates[peer.id] = peer.online;
+      onlineStates[peer.id] = peer.onlineStatus;
     }
     return onlineStates;
   }

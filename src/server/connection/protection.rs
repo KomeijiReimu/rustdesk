@@ -1,0 +1,573 @@
+//! Per-connection intent and live status. The connection loop never joins a
+//! driver, display or picture operation while handling an input or video event.
+use super::{privacy_mode as mode, AuthConnType, Connection, Subscriber, AUTHED_CONNS};
+use base::message_proto::{back_notification::PrivacyModeState as Legacy, option_message::BoolOption,
+    Message, PrivacyStatus, TogglePrivacyMode};
+use hbb_common::{log, tokio::{self, task, time::Instant}};
+use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Work {
+    #[default]
+    Idle,
+    Open,
+    Check,
+    Repair,
+    WaitLogin,
+    Close,
+}
+
+pub(super) enum Outcome {
+    Verified(String, bool, bool),
+    WaitLogin,
+    WaitDesktop,
+    Reopen,
+    Retry,
+    Deferred,
+    Unsupported,
+    Failed,
+    Gone,
+    Closed(bool),
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+    Picture(u64, bool, Result<(), &'static str>),
+}
+
+struct Running {
+    started: Instant,
+    cancelled: Arc<AtomicBool>,
+    task: task::JoinHandle<Outcome>,
+    closing: bool,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    login_handled: bool,
+    intent: TogglePrivacyMode,
+    manual: bool,
+    next: Work,
+    retries: usize,
+    due: Option<Instant>,
+    running: Option<Running>,
+    last: Option<PrivacyStatus>,
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+    picture: Option<Running>,
+    picture_failed: bool,
+    custom_picture: bool,
+}
+
+impl State {
+    #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+    fn cancel_upload(&mut self) {
+        if let Some(job) = self.picture.take() {
+            // A blocking worker may already be past abort(). Invalidate it at
+            // the final platform call too, including same-owner reopenings.
+            job.cancelled.store(true, Ordering::Release);
+            job.task.abort();
+        }
+    }
+
+    fn cancel(&mut self) {
+        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+        self.cancel_upload();
+        if let Some(job) = &self.running {
+            job.cancelled.store(true, Ordering::Release);
+        }
+        self.next = Work::Idle;
+        self.due = None;
+        self.retries = 0;
+    }
+
+    pub(super) async fn completed(&mut self) -> Outcome {
+        async fn wait(job: Option<&mut task::JoinHandle<Outcome>>) -> Outcome {
+            match job {
+                None => std::future::pending().await,
+                Some(job) => job.await.unwrap_or_else(|err| {
+                    log::warn!("Privacy task failed: {err}");
+                    Outcome::Failed
+                }),
+            }
+        }
+        let running = self.running.as_mut().map(|r| &mut r.task);
+        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+        {
+            return tokio::select! {
+                outcome = wait(running) => outcome,
+                outcome = wait(self.picture.as_mut().map(|job| &mut job.task)) => {
+                    self.picture = None;
+                    match outcome {
+                        Outcome::Picture(..) => outcome,
+                        _ => Outcome::Picture(0, false, Err("Privacy screen image delivery failed")),
+                    }
+                }
+            };
+        }
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "flutter"))))]
+        wait(running).await
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+pub(super) fn release(id: i32) -> bool {
+    match mode::turn_off_privacy(id, None) {
+        Some(Err(error)) => {
+            hbb_common::throttled_log!(Duration::from_secs(10), warn, "Privacy cleanup: {error}");
+            false
+        }
+        _ => true,
+    }
+}
+
+fn can_open(id: i32, manual: bool) -> bool {
+    let conns = AUTHED_CONNS.lock().unwrap();
+    let mut remotes = conns.iter().filter(|c| c.conn_type == AuthConnType::Remote);
+    remotes.clone().any(|c| c.conn_id == id && !c.sender.is_closed())
+        && (manual || remotes.all(|c| c.conn_id == id))
+}
+
+fn verify(id: i32, key: String) -> Outcome {
+    let (screen, input) = mode::coverage(id, &key);
+    if mode::get_privacy_mode_conn_id() == Some(id) {
+        Outcome::Verified(key, screen, input)
+    } else {
+        Outcome::Gone
+    }
+}
+
+async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, display: usize,
+    cancelled: Arc<AtomicBool>) -> Outcome {
+    // Serialize activation and rollback, not the network loops. A close only
+    // needs the platform owner lock, never a pending service or driver probe.
+    static CHANGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    if work == Work::Check {
+        return task::spawn_blocking(move || verify(id, request.impl_key)).await.unwrap_or(Outcome::Failed);
+    }
+    if work == Work::Close {
+        return Outcome::Closed(task::spawn_blocking(move || release(id)).await.unwrap_or(false));
+    }
+    #[cfg(windows)]
+    if work == Work::WaitLogin && task::spawn_blocking(crate::platform::is_prelogin).await.unwrap_or(true) {
+        return Outcome::WaitLogin;
+    }
+    let Ok(_permit) = CHANGES.acquire().await else { return Outcome::Failed; };
+    if cancelled.load(Ordering::Acquire) { return Outcome::Gone; }
+    if !can_open(id, manual) { return Outcome::Deferred; }
+    if work == Work::Repair {
+        return task::spawn_blocking(move || {
+            // A transient desktop change can resolve during the backoff. Don't
+            // remove a working cover or reopen after a local exit or handoff.
+            let current = verify(id, request.impl_key);
+            if !matches!(current, Outcome::Verified(_, false, _) | Outcome::Verified(_, _, false)) {
+                return current;
+            }
+            #[cfg(windows)]
+            if crate::platform::windows::desktop_changed() { return Outcome::WaitDesktop; }
+            if cancelled.load(Ordering::Acquire) { return Outcome::Gone; }
+            match mode::turn_off_owned(id, None, true) {
+                Some(Ok(true)) => Outcome::Reopen,
+                None | Some(Ok(false)) => Outcome::Gone,
+                Some(Err(_)) => Outcome::Failed,
+            }
+        }).await.unwrap_or(Outcome::Failed);
+    }
+    if !mode::is_privacy_mode_supported() { return Outcome::Unsupported; }
+    let key = request.impl_key;
+    #[cfg(windows)]
+    let (key, prepared) = {
+        let permission = cancelled.clone();
+        let prepare = task::spawn_blocking(move || {
+            let selected = if key == mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY {
+                key
+            } else { mode::get_supported_impl(&key) };
+            if selected == mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+                && (!crate::platform::is_installed() || !crate::platform::windows::is_self_service_running()) {
+                hbb_common::bail!("Virtual display service not running");
+            }
+            let rx = if permission.load(Ordering::Acquire) { None }
+                else { mode::prepare_virtual_display(&selected, id)? };
+            Ok::<_, hbb_common::anyhow::Error>((selected, rx))
+        }).await;
+        match prepare {
+            Ok(Ok((selected, Some(rx)))) => match rx.await {
+                Ok(Ok(index)) => (selected, index),
+                _ => return Outcome::Retry,
+            },
+            Ok(Ok((selected, None))) => (selected, None),
+            _ => return Outcome::Failed,
+        }
+    };
+    if cancelled.load(Ordering::Acquire) || !can_open(id, manual) {
+        #[cfg(windows)]
+        if let Some(index) = prepared {
+            let _ = task::spawn_blocking(move || {
+                if let Err(e) = crate::virtual_display_manager::plug_out_monitor(index as i32, false, false) {
+                    log::warn!("Cancelled privacy display cleanup failed: {e}");
+                }
+            }).await;
+        }
+        return Outcome::Deferred;
+    }
+    let result = mode::turn_on_privacy(&key, id,
+        #[cfg(windows)] prepared,
+        #[cfg(windows)] request.image_pending,
+    ).await;
+    task::spawn_blocking(move || {
+        match result {
+            Some(Ok(true)) => {
+                let err = mode::check_privacy_mode_err(id, display, 5_000);
+                if err.is_empty() {
+                    let outcome = match mode::commit_display(id, manual, &cancelled) {
+                        mode::Commit::Active(key) => return verify(id, key),
+                        mode::Commit::Contended => Outcome::Deferred,
+                        mode::Commit::Lost => Outcome::Gone,
+                    };
+                    return if release(id) { outcome } else { Outcome::Failed };
+                }
+                release(id);
+                hbb_common::throttled_log!(Duration::from_secs(10), warn, "Privacy capture failed: {err}");
+                Outcome::Failed
+            }
+            Some(Err(err)) => {
+                hbb_common::throttled_log!(Duration::from_secs(10), warn, "Privacy activation failed: {err}");
+                #[cfg(windows)]
+                {
+                    if mode::win_topmost_window::waiting_for_login(&err) { return Outcome::WaitLogin; }
+                    if mode::win_topmost_window::retryable_open_error(&err) { return Outcome::Retry; }
+                }
+                Outcome::Failed
+            }
+            _ => Outcome::Unsupported,
+        }
+    }).await.unwrap_or(Outcome::Failed)
+}
+
+fn verified_state(screen: bool, input: bool, image_failed: bool) -> &'static str {
+    match (screen, input, image_failed) {
+        (true, true, false) => "active",
+        (true, true, true) => "image_failed",
+        _ => "partial",
+    }
+}
+
+impl Connection<'_> {
+    pub(super) fn wants_login_protection(&self) -> bool {
+        self.lr.restore_privacy.as_ref().is_some_and(|t| t.on)
+            && self.privacy_mode && self.peer_keyboard_enabled() && self.is_authed_remote_conn()
+            && !self.options_in_login.as_ref().is_some_and(|o| o.disable_keyboard.enum_value() == Ok(BoolOption::Yes))
+    }
+
+    pub(super) fn schedule_login_privacy(&mut self) {
+        if self.protection.login_handled || !self.is_authed_remote_conn() { return; }
+        let Some(request) = self.lr.restore_privacy.as_ref().filter(|r| r.on).cloned() else { return; };
+        self.request_protection(request, true);
+    }
+
+    pub(super) fn resume_inherited_protection(&mut self) {
+        let Some(inherited) = self.inherited_privacy.as_ref() else { return; };
+        self.protection.login_handled = true;
+        self.protection.intent = TogglePrivacyMode { impl_key: inherited.implementation.clone(),
+            on: true, ..Default::default() };
+        self.protection.next = Work::Check;
+        self.drive_protection();
+    }
+
+    pub(super) fn cancel_protection_work(&mut self) {
+        self.protection.cancel();
+        self.clear_protection_pictures();
+    }
+
+    fn clear_protection_pictures(&mut self) {
+        self.protection.custom_picture = false;
+        self.protection.picture_failed = false;
+        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+        self.cancel_privacy_upload();
+        #[cfg(windows)]
+        self.cancel_local_picture();
+    }
+
+    pub(super) fn revoke_protection(&mut self) {
+        if self.protection.next != Work::Idle || mode::get_privacy_mode_conn_id() == Some(self.inner.id) {
+            self.request_protection(TogglePrivacyMode::default(), false);
+        }
+    }
+
+    pub(super) fn request_protection(&mut self, mut t: TogglePrivacyMode, automatic: bool) {
+        if !self.is_authed_remote_conn() || self.closed { return; }
+        if t.impl_key.len() > 128 { t.impl_key.clear(); }
+        self.protection.login_handled = true;
+        let mut allowed = self.peer_keyboard_enabled() && self.privacy_mode
+            && !self.options_in_login.as_ref().is_some_and(|o| o.disable_keyboard.enum_value() == Ok(BoolOption::Yes));
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        if mode::linux::guest_desktop() {
+            allowed &= self.services_subed && !self.lock_after_session_end;
+        }
+        if !automatic && !self.services_subed && t.on { allowed = false; }
+        if t.on && !allowed {
+            // In particular, don't supersede a Close queued by a permission revoke.
+            self.send_protection_status(&t, "denied", false, false);
+            return;
+        }
+        self.cancel_protection_work();
+        if !t.on && self.protection.running.as_ref().is_some_and(|job| !job.closing) {
+            // Cancellation has invalidated commit_display. Keep the old worker
+            // alive for rollback, but don't make revocation wait for it.
+            self.protection.running.take();
+        }
+        self.protection.intent = t;
+        self.protection.manual = !automatic;
+        self.protection.next = if self.protection.intent.on { Work::Open } else { Work::Close };
+        self.report_protection(if self.protection.intent.on { "starting" } else { "stopping" }, false, false);
+        self.drive_protection();
+    }
+
+    fn report_protection(&mut self, state: &str, screen: bool, input: bool) {
+        let request = self.protection.intent.clone();
+        self.send_protection_status(&request, state, screen, input);
+    }
+
+    fn send_protection_status(&mut self, request: &TogglePrivacyMode, state: &str, screen: bool, input: bool) {
+        let (owner, implementation) = mode::active_display();
+        let on = owner == self.inner.id && owner != 0;
+        let status = PrivacyStatus {
+            request_id: request.request_id, state: state.into(),
+            impl_key: if on { implementation } else { request.impl_key.clone() },
+            screen: on && screen, input: on && input, on,
+            ..Default::default()
+        };
+        if self.protection.last.as_ref() == Some(&status) { return; }
+        self.protection.last = Some(status.clone());
+        let message = if self.lr.restore_privacy.is_some() {
+            let mut msg = Message::new();
+            msg.set_privacy_status(status);
+            msg
+        } else {
+            let legacy = match state {
+                "active" | "image_failed" => Legacy::PrvOnSucceeded,
+                "off" => Legacy::PrvOffSucceeded,
+                "unsupported" => Legacy::PrvNotSupported,
+                "denied" => Legacy::PrvOnFailedDenied,
+                "failed" if !request.on => Legacy::PrvOffFailed,
+                "failed" => Legacy::PrvOnFailed,
+                "unknown" | "partial" => Legacy::PrvOffUnknown,
+                _ => return,
+            };
+            crate::common::make_privacy_mode_msg(legacy, request.impl_key.clone())
+        };
+        self.inner.send(message.into());
+    }
+
+    pub(super) fn drive_protection(&mut self) {
+        if self.closed || self.protection.next == Work::Idle { return; }
+        if let Some(job) = &self.protection.running {
+            // A first virtual display can legitimately need 20s of driver
+            // stabilization. A deadline is not a cancellation or a confirmation.
+            if job.started.elapsed() >= Duration::from_secs(10) && !job.cancelled.load(Ordering::Acquire) {
+                self.report_protection("unknown", false, false);
+            }
+            return;
+        }
+        if self.protection.due.is_some_and(|at| Instant::now() < at) { return; }
+        let id = self.inner.id;
+        let work = self.protection.next;
+        if work != Work::Close && (!self.privacy_mode || !self.peer_keyboard_enabled()) {
+            self.revoke_protection();
+            return;
+        }
+        if work == Work::Open && !self.protection.manual && !can_open(id, false) {
+            self.report_protection("deferred", false, false);
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run(id, work, self.protection.intent.clone(),
+            self.protection.manual && work == Work::Open, self.display_idx, cancelled.clone()));
+        self.protection.running = Some(Running { started: Instant::now(), cancelled, task, closing: work == Work::Close });
+    }
+
+    fn retry_protection(&mut self, work: Work) {
+        const DELAYS: [u64; 4] = [1, 2, 4, 8];
+        if let Some(seconds) = DELAYS.get(self.protection.retries) {
+            self.protection.next = work;
+            self.protection.retries += 1;
+            self.protection.due = Some(Instant::now() + Duration::from_secs(*seconds));
+        } else {
+            self.protection.next = Work::Idle;
+            self.report_protection("failed", false, false);
+        }
+    }
+
+    pub(super) fn finish_protection(&mut self, result: Outcome) {
+        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+        if let Outcome::Picture(id, reset, outcome) = result {
+            self.picture_result(id, reset, outcome);
+            return;
+        }
+        let Some(job) = self.protection.running.take() else { return; };
+        if job.cancelled.load(Ordering::Acquire) || self.closed {
+            self.drive_protection();
+            return;
+        }
+        let work = self.protection.next;
+        self.protection.next = Work::Idle;
+        self.protection.due = None;
+        match result {
+            Outcome::Verified(key, screen, input) => {
+                if mode::get_privacy_mode_conn_id() != Some(self.inner.id) {
+                    self.report_protection("unknown", false, false);
+                    return;
+                }
+                self.protection.intent.impl_key = key;
+                self.protection.manual = false;
+                #[cfg(windows)]
+                if screen && (work != Work::Check || self.local_picture.is_none())
+                    && self.protection.intent.impl_key != mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY {
+                    self.request_local_picture();
+                }
+                let failed = self.protection.picture_failed;
+                #[cfg(windows)]
+                let failed = failed || !self.protection.custom_picture && self.local_picture_failed();
+                #[cfg(all(target_os = "linux", feature = "flutter"))]
+                let failed = failed || mode::linux::local_picture_failed(self.inner.id);
+                self.report_protection(verified_state(screen, input, failed), screen, input);
+                if screen && input {
+                    self.protection.retries = 0;
+                    self.protection.next = Work::Check;
+                } else {
+                    self.retry_protection(Work::Repair);
+                }
+            }
+            Outcome::WaitLogin => {
+                self.protection.next = Work::WaitLogin;
+                self.report_protection("login", false, false);
+            }
+            Outcome::WaitDesktop => {
+                // Skipping repair while the secure desktop is selected is not
+                // a failed attempt. Continue observing until it switches back.
+                self.protection.retries = self.protection.retries.saturating_sub(1);
+                self.protection.next = Work::Check;
+                self.report_protection("partial", false, false);
+            }
+            Outcome::Reopen => {
+                self.clear_protection_pictures();
+                self.protection.next = Work::Open;
+                self.report_protection("retrying", false, false);
+                self.drive_protection();
+            }
+            Outcome::Deferred => {
+                self.protection.next = Work::Open;
+                self.protection.manual = false;
+                self.report_protection("deferred", false, false);
+            }
+            Outcome::Retry => {
+                self.report_protection("retrying", false, false);
+                self.retry_protection(Work::Open);
+            }
+            Outcome::Unsupported => self.report_protection("unsupported", false, false),
+            Outcome::Failed | Outcome::Closed(false) => self.report_protection("failed", false, false),
+            Outcome::Gone if work == Work::Check && self.protection.last.as_ref().is_some_and(|s| s.on) => {
+                // Unpublication can race the platform's reason notification.
+                // Keep this request valid for one tick, without claiming coverage.
+                self.clear_protection_pictures();
+                self.protection.next = Work::Check;
+                self.report_protection("unknown", false, false);
+            }
+            Outcome::Closed(true) | Outcome::Gone => {
+                self.protection.intent.on = false;
+                self.clear_protection_pictures();
+                self.report_protection("off", false, false);
+            }
+            #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+            Outcome::Picture(..) => unreachable!(),
+        }
+    }
+
+    pub(super) fn protection_ended(&mut self, state: mode::PrivacyModeState, key: String) {
+        if mode::get_privacy_mode_conn_id() == Some(self.inner.id) || !self.protection.intent.on { return; }
+        let retry = matches!(state, mode::PrivacyModeState::OffUnknown)
+            && self.privacy_mode && self.peer_keyboard_enabled();
+        let retries = self.protection.retries;
+        self.cancel_protection_work();
+        self.protection.intent.impl_key = key;
+        self.protection.manual = false;
+        if retry {
+            self.protection.retries = retries;
+            self.report_protection("retrying", false, false);
+            self.retry_protection(Work::Open);
+        } else {
+            self.protection.intent.on = false;
+            self.report_protection("off", false, false);
+        }
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+impl Connection<'_> {
+    pub(super) fn cancel_privacy_upload(&mut self) {
+        self.privacy_image = Default::default();
+        self.protection.cancel_upload();
+    }
+
+    pub(super) fn deliver_picture(&mut self, id: u64, payload: Vec<u8>) {
+        let reset = payload == [255];
+        if self.protection.picture.is_some() {
+            self.picture_result(id, reset, Err("Privacy screen image delivery in progress"));
+            return;
+        }
+        let owner = self.inner.id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let token = cancelled.clone();
+        let task = task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let result = mode::linux::send_screen_image(owner, &payload, &token);
+            #[cfg(windows)]
+            let result = mode::win_topmost_window::send_screen_image(owner, &payload, &token);
+            Outcome::Picture(id, reset, result)
+        });
+        self.protection.picture = Some(Running { started: Instant::now(), cancelled, task, closing: false });
+    }
+
+    fn picture_result(&mut self, id: u64, reset: bool, outcome: Result<(), &'static str>) {
+        self.protection.picture_failed = outcome.is_err();
+        if outcome.is_ok() {
+            self.protection.custom_picture = !reset;
+            #[cfg(windows)]
+            if reset { self.request_local_picture(); }
+        }
+        let mut reply = Message::new();
+        reply.set_privacy_screen_image(base::message_proto::PrivacyScreenImage {
+            id, reply: true, error: outcome.err().unwrap_or_default().into(), ..Default::default()
+        });
+        self.inner.send(reply.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protection_requires_both_screen_and_input() {
+        for (screen, input) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(verified_state(screen, input, false), "partial");
+        }
+        assert_eq!(verified_state(true, true, true), "image_failed");
+        assert_eq!(verified_state(true, true, false), "active");
+    }
+
+    #[tokio::test]
+    async fn delayed_cover_does_not_hold_the_connection_loop_and_can_be_cancelled() {
+        let mut state = State::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.running = Some(Running { started: Instant::now(), cancelled: cancelled.clone(), closing: false,
+            task: tokio::spawn(async move { rx.await.unwrap() }) });
+        tokio::select! {
+            _ = state.completed() => panic!("unexpected early completion"),
+            _ = tokio::task::yield_now() => state.cancel(),
+        }
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(tx.send(Outcome::Gone).is_ok());
+        assert!(matches!(state.completed().await, Outcome::Gone));
+    }
+}

@@ -23,9 +23,6 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
-  struct CmDropBar;
-  std::unique_ptr<CmDropBar> cm_drop_bar_;
-
   // The project to run.
   flutter::DartProject project_;
 

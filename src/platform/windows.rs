@@ -100,6 +100,7 @@ use windows_service::{
 use winreg::{enums::*, RegKey};
 
 mod acl;
+mod display_service_status;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
@@ -107,6 +108,9 @@ pub(crate) mod keyboard;
 mod verified_update;
 mod msi_registry;
 pub(crate) use acl::{authorize_file_drop_cm_user, current_process_user_sid_string};
+pub(crate) use display_service_status::{
+    self_service_available_for_display, start_display_service_probe,
+};
 pub use acl::{
     set_path_permission, set_path_permission_for_portable_service_shmem_dir,
     set_path_permission_for_portable_service_shmem_file,
@@ -1110,6 +1114,28 @@ pub fn is_physical_console_session() -> Option<bool> {
         return Some(physical_console_session_id == sid);
     }
     None
+}
+
+pub(crate) fn login_stage_timer(conn_id: i32) -> impl FnMut(&'static str) {
+    // Sample whole logins together so a burst doesn't mix stages from different peers.
+    static SAMPLE: hbb_common::log_throttle::LogThrottle =
+        hbb_common::log_throttle::LogThrottle::new(Duration::from_secs(1));
+    let sampled = SAMPLE.due().is_some();
+    let mut previous = Instant::now();
+    move |stage| {
+        let now = Instant::now();
+        let elapsed = now.duration_since(previous);
+        previous = now;
+        if elapsed >= Duration::from_secs(1) {
+            hbb_common::throttled_log!(
+                Duration::from_secs(1),
+                warn,
+                "Windows login #{conn_id} slow stage={stage} elapsed={elapsed:?}"
+            );
+        } else if sampled {
+            log::debug!("Windows login #{conn_id} stage={stage} elapsed={elapsed:?}");
+        }
+    }
 }
 
 pub fn get_active_username() -> String {

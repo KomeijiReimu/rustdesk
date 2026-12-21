@@ -1,5 +1,12 @@
-use base::message_proto::TogglePrivacyMode;
-use hbb_common::tokio::time::{sleep_until, Duration, Instant};
+use super::{InvokeUiSession, Remote, Stream};
+use base::message_proto::{
+    back_notification::PrivacyModeState, option_message::BoolOption, Message, OptionMessage,
+    PrivacyStatus, TogglePrivacyMode,
+};
+use hbb_common::{
+    get_version_number,
+    tokio::time::{sleep_until, Duration, Instant},
+};
 
 const DELAYS: [Duration; 2] = [Duration::from_millis(400), Duration::from_secs(1)];
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -13,12 +20,22 @@ struct Request {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) round: u32,
+    pub(super) managed: bool,
+    pub(super) permission_denied: bool,
+    allow_inherited: bool,
+    active_impl: Option<String>,
+    legacy_restore: Option<TogglePrivacyMode>,
     request: Option<Request>,
+    waiting: bool,
 }
 
 impl State {
     pub(super) fn sent(&mut self, toggle: &TogglePrivacyMode) {
-        self.request = (toggle.on && toggle.request_id != 0).then(|| Request {
+        self.allow_inherited = false;
+        self.legacy_restore = None;
+        self.waiting = toggle.request_id != 0;
+        self.request = self.waiting.then(|| Request {
             toggle: toggle.clone(),
             sent_at: Instant::now(),
             retries: 0,
@@ -27,6 +44,9 @@ impl State {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.allow_inherited = false;
+        self.legacy_restore = None;
+        self.waiting = false;
         self.request = None;
     }
 
@@ -46,13 +66,14 @@ impl State {
     }
 
     pub(super) fn retry(&mut self, impl_key: &str, request_id: u64) -> bool {
-        if !self.matching(request_id) {
+        if self.managed || !self.waiting || !self.matching(request_id) {
             return false;
         }
         let Some(request) = &mut self.request else {
             return false;
         };
-        if request.toggle.impl_key != impl_key
+        if !request.toggle.on
+            || request.toggle.impl_key != impl_key
             || request.retries == DELAYS.len()
             || request.sent_at.elapsed() >= ATTEMPT_TIMEOUT
         {
@@ -63,9 +84,13 @@ impl State {
         true
     }
 
-    pub(super) async fn due(&self) {
-        match self.request.as_ref().and_then(|r| r.due) {
-            Some(deadline) => sleep_until(deadline).await,
+    pub(super) async fn due(&self, first_frame: bool) {
+        // Old peers still restore after frame one, but never hold up its decoder.
+        if first_frame && self.legacy_restore.is_some() {
+            return;
+        }
+        match self.request.as_ref().filter(|_| self.waiting) {
+            Some(r) => sleep_until(r.due.unwrap_or(r.sent_at + ATTEMPT_TIMEOUT)).await,
             None => std::future::pending().await,
         }
     }
@@ -75,13 +100,20 @@ impl State {
             return Ok(None);
         };
         let now = Instant::now();
-        if !request.due.is_some_and(|deadline| deadline <= now) {
+        if !self.waiting {
             return Ok(None);
         }
         if now.duration_since(request.sent_at) >= ATTEMPT_TIMEOUT {
-            let impl_key = std::mem::take(&mut request.toggle.impl_key);
-            self.cancel();
+            // A late acknowledgement can still resolve an unconfirmed in-flight request.
+            self.waiting = false;
+            let impl_key = request.toggle.impl_key.clone();
+            if request.due.is_some() {
+                self.cancel();
+            }
             return Err(impl_key);
+        }
+        if !request.due.is_some_and(|deadline| deadline <= now) {
+            return Ok(None);
         }
         request.retries += 1;
         // Keep the ID matchable for the final attempt's terminal result.
@@ -89,12 +121,312 @@ impl State {
         request.due = None;
         Ok(Some(request.toggle.clone()))
     }
+
+    fn accept(&mut self, status: &PrivacyStatus) -> bool {
+        if !self.managed {
+            return false;
+        }
+        if status.request_id == 0 {
+            // A manual switch supersedes inherited checks, but not local revocation.
+            if !self.allow_inherited && !matches!(status.state.as_str(), "stopping" | "off") {
+                return false;
+            }
+        } else if !self.matching(status.request_id) {
+            return false;
+        }
+        if status.state == "off" {
+            self.cancel();
+        } else {
+            self.waiting = matches!(status.state.as_str(), "starting" | "stopping" | "retrying");
+            if let Some(request) = &mut self.request {
+                request.sent_at = Instant::now();
+            }
+        }
+        true
+    }
+}
+
+fn privacy_message(toggle: TogglePrivacyMode, legacy: bool) -> Message {
+    let mut message = Message::new();
+    if legacy {
+        let value = if toggle.on {
+            BoolOption::Yes
+        } else {
+            BoolOption::No
+        };
+        message.mut_misc().set_option(OptionMessage {
+            privacy_mode: value.into(),
+            ..Default::default()
+        });
+    } else {
+        message.mut_misc().set_toggle_privacy_mode(toggle);
+    }
+    message
+}
+
+fn local_status(state: &str, impl_key: String, on: bool) -> PrivacyStatus {
+    PrivacyStatus {
+        state: state.into(),
+        impl_key,
+        on,
+        ..Default::default()
+    }
+}
+
+impl<T: InvokeUiSession> Remote<T> {
+    fn current_privacy_round(&self) -> bool {
+        !self.sent_close_reason
+            && !self
+                .handler
+                .connection_round_state
+                .lock()
+                .unwrap()
+                .is_round_gt(self.privacy_retry.round)
+            && self.handler.sender.read().unwrap().is_some()
+    }
+
+    fn publish_pending(&mut self, state: &str, target: String) {
+        // A requested switch is not evidence that the old cover was replaced.
+        let active = self.privacy_retry.active_impl.as_ref();
+        let status = local_status(state, active.cloned().unwrap_or(target), active.is_some());
+        self.publish_privacy(status, false);
+    }
+
+    fn publish_privacy(&mut self, status: PrivacyStatus, _activated: bool) {
+        if !self.current_privacy_round() {
+            return;
+        }
+        self.privacy_retry.active_impl = status.on.then(|| status.impl_key.clone());
+        self.handler.lc.write().unwrap().privacy_on = status.on;
+        self.handler.privacy_status(&status);
+        #[cfg(feature = "flutter")]
+        if (!status.on || _activated) && self.privacy_screen.mode_change(&status.impl_key, status.on) {
+            return self.handler.update_privacy_mode_with_image();
+        }
+        self.handler.update_privacy_mode();
+    }
+
+    pub(super) fn begin_privacy(&mut self) {
+        if !self.current_privacy_round() {
+            return;
+        }
+        let (login, inherited) = {
+            let mut lc = self.handler.lc.write().unwrap();
+            let inherited = lc.peer_info.as_ref()
+                .map(|pi| pi.inherited_privacy_impl.clone())
+                .unwrap_or_default();
+            (lc.privacy_login.take(), inherited)
+        };
+        let managed = self.privacy_retry.managed;
+        if let Some(toggle) = login.as_ref().filter(|_| managed) {
+            self.privacy_retry.sent(toggle);
+            self.privacy_retry.allow_inherited = true;
+            // An opt-out is a capability advertisement, not a request to turn privacy off.
+            self.privacy_retry.waiting = toggle.on && inherited.is_empty();
+        }
+        if !inherited.is_empty() {
+            self.publish_privacy(local_status("unknown", inherited, true), !managed);
+        } else if let Some(toggle) = login.filter(|t| t.on) {
+            if !managed && self.defer_privacy_restore {
+                self.publish_privacy(local_status("deferred", toggle.impl_key, false), false);
+            } else if !managed
+                && toggle.impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+                && !self.peer_info.is_support_virtual_display()
+            {
+                self.publish_privacy(local_status("unsupported", toggle.impl_key, false), false);
+            } else {
+                self.publish_privacy(local_status("starting", toggle.impl_key.clone(), false), false);
+                if !managed {
+                    self.privacy_retry.legacy_restore = Some(toggle);
+                }
+            }
+        } else {
+            self.publish_privacy(local_status("off", String::new(), false), false);
+        }
+    }
+
+    #[allow(unused_mut)]
+    pub(super) async fn send_privacy_request(
+        &mut self,
+        peer: &mut Stream,
+        mut toggle: TogglePrivacyMode,
+    ) {
+        if !self.is_connected || !self.handler.is_default() || !self.current_privacy_round() {
+            return;
+        }
+        if toggle.on
+            && (self.privacy_retry.permission_denied
+                || !*self.handler.server_keyboard_enabled.read().unwrap()
+                || self.handler.lc.read().unwrap().view_only.v)
+        {
+            self.privacy_retry.cancel();
+            self.publish_privacy(local_status("denied", toggle.impl_key, false), false);
+            return;
+        }
+        #[cfg(feature = "flutter")]
+        {
+            toggle.image_pending = toggle.on
+                && self.handler.privacy_image_pending(&self.handler.lc.read().unwrap(), &toggle.impl_key);
+            self.privacy_screen.mode_change("", false);
+        }
+        self.privacy_retry.sent(&toggle);
+        let state = if toggle.on { "starting" } else { "stopping" };
+        self.publish_pending(state, toggle.impl_key.clone());
+        self.write_privacy(peer, toggle).await;
+    }
+
+    async fn write_privacy(&mut self, peer: &mut Stream, toggle: TogglePrivacyMode) {
+        let legacy = !self.privacy_retry.managed
+            && self.handler.lc.read().unwrap().version < get_version_number("1.2.4");
+        let message = privacy_message(toggle, legacy);
+        if let Err(error) = peer.send(&message).await {
+            hbb_common::throttled_log!(Duration::from_secs(5), warn, "Privacy request failed: {}", error);
+            if let Some(request) = self.privacy_retry.request.take() {
+                self.publish_pending("failed", request.toggle.impl_key);
+            }
+        }
+    }
+
+    pub(super) fn receive_privacy_status(&mut self, mut status: PrivacyStatus) {
+        if !self.is_connected || !self.handler.is_default() || !self.privacy_retry.accept(&status) {
+            return;
+        }
+        match status.state.as_str() {
+            "active" if !status.on || !status.screen || !status.input => {
+                status.state = if status.screen || status.input {
+                    "partial"
+                } else {
+                    "unknown"
+                }.into();
+            }
+            "starting" | "deferred" | "login" | "retrying" | "active" | "image_failed"
+            | "unsupported" | "denied" | "failed" | "off" | "unknown" | "partial" | "stopping" => {}
+            _ => status.state = "unknown".into(),
+        }
+        let activated = status.on && matches!(status.state.as_str(), "active" | "partial" | "image_failed");
+        self.publish_privacy(status, activated);
+    }
+
+    fn can_retry_privacy_mode(&self) -> bool {
+        #[cfg(all(target_os = "android", feature = "flutter"))]
+        return self.is_connected
+            && !self.privacy_retry.managed
+            && self.peer_info.platform == "Windows"
+            && self.current_privacy_round()
+            && !self.receiver.is_closed()
+            && *self.handler.server_keyboard_enabled.read().unwrap()
+            && !self.handler.lc.read().unwrap().view_only.v
+            && self.handler.recovery.as_ref().is_some_and(|r| r.can_retry());
+        #[cfg(not(all(target_os = "android", feature = "flutter")))]
+        false
+    }
+
+    pub(super) fn stop_privacy_retries(&mut self) {
+        let queued = self.privacy_retry.legacy_restore.take().map(|t| t.impl_key);
+        if let Some(key) = queued.or_else(|| self.privacy_retry.stop_retries()) {
+            self.publish_privacy(local_status("denied", key, false), false);
+        }
+    }
+
+    pub(super) async fn privacy_timer(&mut self, peer: &mut Stream) {
+        if let Some(toggle) = self.privacy_retry.legacy_restore.take() {
+            self.send_privacy_request(peer, toggle).await;
+            return;
+        }
+        match self.privacy_retry.take() {
+            Ok(Some(toggle)) if self.can_retry_privacy_mode() => self.write_privacy(peer, toggle).await,
+            Ok(Some(toggle)) => {
+                self.privacy_retry.cancel();
+                self.publish_privacy(local_status("denied", toggle.impl_key, false), false);
+            }
+            Err(key) => self.publish_pending("unknown", key),
+            Ok(None) => {}
+        }
+    }
+
+    pub(super) fn legacy_privacy_status(&mut self, state: PrivacyModeState, mut key: String, id: u64) {
+        use PrivacyModeState::*;
+        if !self.is_connected
+            || !self.handler.is_default()
+            || (id != 0 && !self.privacy_retry.matching(id))
+        {
+            return;
+        }
+        if self.privacy_retry.managed && !matches!(state, PrvOffByPeer | PrvOffUnknown) {
+            return;
+        }
+        // Old hosts only echo the ID on retryable failure. Ignore acknowledgements
+        // for the opposite direction while the latest switch is in flight.
+        let pending = self.privacy_retry.request.as_ref().map(|r| r.toggle.on);
+        match state {
+            PrvOnSucceeded | PrvOnFailed | PrvOnFailedDenied | PrvOnFailedPlugin
+                if pending != Some(true) => return,
+            PrvOffSucceeded | PrvOffFailed if pending == Some(true) => return,
+            _ => {}
+        }
+        if state == PrvOnFailed && self.can_retry_privacy_mode() && self.privacy_retry.retry(&key, id) {
+            self.publish_privacy(local_status("retrying", key, false), false);
+            return;
+        }
+        let (name, on) = match state {
+            PrvOnSucceeded => ("unknown", true),
+            PrvNotSupported => ("unsupported", false),
+            PrvOnFailedDenied => ("denied", false),
+            PrvOnFailedPlugin | PrvOnFailed => ("failed", false),
+            PrvOffFailed => ("failed", true),
+            PrvOffSucceeded | PrvOffByPeer | PrvOffUnknown => ("off", false),
+            _ => ("unknown", false),
+        };
+        if state == PrvOffFailed {
+            key = self.privacy_retry.active_impl.clone().unwrap_or(key);
+        }
+        if on && key.is_empty() {
+            key = crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_MAG.into();
+        }
+        self.privacy_retry.cancel();
+        self.publish_privacy(local_status(name, key, on), state == PrvOnSucceeded);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hbb_common::tokio;
+
+    #[test]
+    fn legacy_wire_format_uses_explicit_on_and_off() {
+        for (on, expected) in [(true, BoolOption::Yes), (false, BoolOption::No)] {
+            let request = TogglePrivacyMode { on, request_id: 17, ..Default::default() };
+            let old = privacy_message(request.clone(), true);
+            assert_eq!(old.misc().option().privacy_mode.enum_value(), Ok(expected));
+            let new = privacy_message(request.clone(), false);
+            assert_eq!(new.misc().toggle_privacy_mode(), &request);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_managed_status_survives_timeout_but_not_replacement_or_revocation() {
+        let mut state = State { managed: true, ..Default::default() };
+        let mut request = TogglePrivacyMode { request_id: 1, on: true, ..Default::default() };
+        state.sent(&request);
+        state.allow_inherited = true;
+        let mut status = local_status("active", "mag".into(), true);
+        assert!(state.accept(&status));
+        tokio::time::advance(ATTEMPT_TIMEOUT).await;
+        assert_eq!(state.take(), Ok(None));
+        request.request_id = 2;
+        state.sent(&request);
+        assert!(!state.retry("", 2));
+        assert!(!state.accept(&status));
+        status.request_id = 1;
+        assert!(!state.accept(&status));
+        state.due(true).await;
+        assert_eq!(state.take(), Err(String::new()));
+        status.request_id = 2;
+        assert!(state.accept(&status));
+        assert!(state.accept(&local_status("off", String::new(), false)));
+        assert!(!state.accept(&status));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn retries_from_each_attempt_without_resetting_the_budget() {
@@ -114,7 +446,7 @@ mod tests {
             assert!(state.retry("", 7));
             assert!(state.retry("", 7));
             assert_eq!(state.take(), Ok(None));
-            state.due().await;
+            state.due(true).await;
             assert_eq!(start.elapsed(), Duration::from_millis(delay));
             assert_eq!(state.take().unwrap().as_ref(), Some(&toggle));
             assert_eq!(state.take(), Ok(None));
@@ -152,6 +484,7 @@ mod tests {
         tokio::time::advance(ATTEMPT_TIMEOUT).await;
         assert!(state.matching(2));
         assert!(!state.retry("mag", 2));
+        assert_eq!(state.take(), Err("mag".into()));
         assert_eq!(state.take(), Ok(None));
         state.sent(&toggle);
         assert!(state.retry("mag", 2));

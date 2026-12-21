@@ -725,6 +725,21 @@ impl InvokeUiSession for FlutterHandler {
     /// unused in flutter, use switch_display or set_peer_info
     fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {}
 
+    fn privacy_status(&self, status: &PrivacyStatus) {
+        let flag = |value| if value { "true" } else { "false" };
+        self.push_event(
+            "privacy_status",
+            &[
+                ("state", status.state.as_str()),
+                ("impl_key", status.impl_key.as_str()),
+                ("screen", flag(status.screen)),
+                ("input", flag(status.input)),
+                ("on", flag(status.on)),
+            ],
+            &[],
+        );
+    }
+
     fn update_privacy_mode(&self) {
         self.push_event::<&str>("update_privacy_mode", &[], &[]);
     }
@@ -792,6 +807,10 @@ impl InvokeUiSession for FlutterHandler {
             ],
             &[],
         );
+    }
+
+    fn set_connection_routes(&self, routes: String) {
+        self.push_event("connection_routes", &[("routes", routes)], &[]);
     }
 
     fn set_fingerprint(&self, fingerprint: String) {
@@ -2616,11 +2635,12 @@ pub(super) mod async_tasks {
         Ok(())
     }
 
-    fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>) {
+    fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>, unknown: Vec<String>) {
         let data = HashMap::from([
             ("name", "callback_query_onlines".to_owned()),
             ("onlines", onlines.join(",")),
             ("offlines", offlines.join(",")),
+            ("unknown", unknown.join(",")),
         ]);
         let _res = super::push_global_event(
             super::APP_TYPE_MAIN,

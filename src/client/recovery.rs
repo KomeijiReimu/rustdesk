@@ -7,6 +7,9 @@ mod driver;
 pub(crate) use driver::Controller;
 
 const BUDGET: Duration = Duration::from_secs(30);
+const ANDROID_RECOVERY: Duration = Duration::from_secs(120);
+pub(super) const RENDEZVOUS_DIAL_MS: u64 = 8_000;
+const TRANSPORT_LIMIT: Duration = Duration::from_millis(hbb_common::config::CONNECT_TIMEOUT);
 const REFRESH: Duration = Duration::from_secs(3);
 const NO_IMAGE: Duration = Duration::from_secs(10);
 
@@ -49,7 +52,15 @@ enum Action {
     Changed,
 }
 
+#[derive(Default)]
+struct AndroidRecovery {
+    established: bool,
+    route: Option<&'static str>,
+    expedited_round: Option<u32>,
+}
+
 struct State {
+    android: Option<AndroidRecovery>,
     round: u32,
     phase: Phase,
     since: Instant,
@@ -68,6 +79,7 @@ struct State {
 impl State {
     fn new(relay: bool) -> Self {
         Self {
+            android: None,
             round: 0,
             phase: Phase::Connecting,
             since: Instant::now(),
@@ -113,10 +125,69 @@ impl State {
             self.deadline = None;
         }
         if phase == Phase::Ready {
+            if let Some(android) = &mut self.android {
+                android.established = true;
+                android.expedited_round = None;
+            }
             self.reason = "";
             self.restarting = false;
             self.delay = 0;
         }
+    }
+
+    fn budget(&self) -> Duration {
+        if self.android.as_ref().is_some_and(|a| a.established) {
+            ANDROID_RECOVERY
+        } else {
+            BUDGET
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn transport_connected(&mut self, round: u32, route: &'static str) -> bool {
+        if self.round != round || self.phase != Phase::Connecting {
+            return false;
+        }
+        let Some(android) = &mut self.android else {
+            return false;
+        };
+        android.route = Some(route);
+        true
+    }
+
+    // A validated default network can advance one existing backoff. It must
+    // never cancel a transport, submit a login or replenish the interruption.
+    #[cfg(any(target_os = "android", test))]
+    fn network_restored(&mut self, now: Instant) -> bool {
+        let Some(android) = &mut self.android else {
+            return false;
+        };
+        if self.restarting
+            || self.round == 0
+            || android.expedited_round.is_some()
+            || !self.deadline.is_some_and(|end| now < end)
+        {
+            return false;
+        }
+        match self.phase {
+            Phase::Waiting if matches!(self.reason, "network" | "timeout") => {}
+            Phase::Connecting if android.route.is_none() => {}
+            _ => return false,
+        }
+        android.expedited_round = Some(self.round);
+        true
+    }
+
+    fn waiting_delay(&self) -> Duration {
+        let delay = Duration::from_secs(self.delay);
+        if let Some(android) = &self.android {
+            if android.expedited_round == Some(self.round)
+                && matches!(self.reason, "network" | "timeout")
+            {
+                return delay.min(Duration::from_secs(1));
+            }
+        }
+        delay
     }
 
     fn begin(&mut self, round: u32, manual: Option<Action>, restarting: bool, now: Instant) {
@@ -125,6 +196,12 @@ impl State {
         self.restarting = restarting;
         self.allow_lan = round == 1 || manual == Some(Action::Auto);
         self.transition(Phase::Connecting, now);
+        if let Some(android) = &mut self.android {
+            android.route = None;
+            if manual.is_some() {
+                android.expedited_round = None;
+            }
+        }
         if let Some(action) = manual {
             self.relay = match action {
                 Action::Auto => false,
@@ -134,13 +211,13 @@ impl State {
             self.reason = "";
             self.delay = 0;
             self.attempt = u32::from(!restarting);
-            self.deadline = (!restarting).then_some(now + BUDGET);
+            self.deadline = (!restarting).then_some(now + self.budget());
         }
     }
 
     fn interrupted(&mut self, reason: &'static str, try_relay: bool, now: Instant) {
         if self.deadline.is_none() {
-            self.deadline = Some(now + BUDGET);
+            self.deadline = Some(now + self.budget());
             self.attempt = 0;
         }
         self.reason = reason;
@@ -148,6 +225,15 @@ impl State {
         self.attempt += 1;
         if self.phase != Phase::Ready {
             self.delay = (self.delay * 2).clamp(1, 8);
+            // A shorter TCP dial must not turn a black hole into faster polling.
+            let elapsed = now.duration_since(self.since);
+            if self.phase == Phase::Connecting
+                && self.android.as_ref().is_some_and(|a| a.route.is_none())
+                && matches!(reason, "timeout" | "network")
+                && elapsed >= Duration::from_millis(RENDEZVOUS_DIAL_MS)
+            {
+                self.delay += TRANSPORT_LIMIT.as_secs().saturating_sub(elapsed.as_secs());
+            }
         }
         self.transition(Phase::Waiting, now);
     }
@@ -164,7 +250,10 @@ impl State {
             Phase::Auth => return self.last_tick.map(|tick| tick + BUDGET),
             Phase::Image => self.since + if self.refreshed { NO_IMAGE } else { REFRESH },
             Phase::Waiting if self.deadline.is_none() => return None,
-            Phase::Waiting => self.since + Duration::from_secs(self.delay),
+            Phase::Waiting => self.since + self.waiting_delay(),
+            Phase::Connecting if self.android.as_ref().is_some_and(|a| a.route.is_none()) => {
+                self.since + TRANSPORT_LIMIT
+            }
             Phase::Connecting => self.since + BUDGET,
             Phase::Ready => self.last_tick.unwrap_or(self.since) + BUDGET,
             _ => return self.deadline,
@@ -226,6 +315,77 @@ pub(super) fn transport_reason(error: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_relay_survives_long_outage_without_restarting_the_budget() {
+        let mut s = State {
+            android: Some(AndroidRecovery::default()),
+            ..State::new(false)
+        };
+        let start = Instant::now();
+        s.begin(1, None, false, start);
+        s.transition(Phase::Image, start);
+        s.transition(Phase::Ready, start);
+        s.interrupted("network", true, start);
+        assert_eq!(s.wake_at(), Some(start));
+        let mut now = start;
+        for round in 2..=3 {
+            s.begin(round, None, false, now);
+            assert!(s.relay && !s.allow_lan);
+            assert_eq!(s.wake_at(), Some(now + TRANSPORT_LIMIT));
+            s.interrupted("timeout", false, now + Duration::from_millis(RENDEZVOUS_DIAL_MS));
+            assert!(s.wake_at().unwrap() >= now + TRANSPORT_LIMIT);
+            now = s.wake_at().unwrap();
+        }
+        assert!(now > start + BUDGET);
+        let restored = now - Duration::from_secs(2);
+        assert!(s.network_restored(restored));
+        assert!(s.wake_at().unwrap() <= restored);
+        s.begin(4, None, false, restored);
+        assert!(s.relay && !s.allow_lan);
+        assert!(!s.network_restored(restored));
+        assert!(!s.transport_connected(3, "P2P"));
+        assert!(s.transport_connected(4, "Relay"));
+        assert_eq!(s.wake_at(), Some(restored + BUDGET));
+        let end = start + ANDROID_RECOVERY;
+        s.interrupted("network", false, restored + BUDGET);
+        s.begin(5, None, false, end - REFRESH);
+        assert_eq!(s.wake_at(), Some(end));
+        assert!(!s.network_restored(end));
+    }
+
+    #[test]
+    fn android_network_change_does_not_override_prompts_pause_or_manual_routing() {
+        let mut s = State {
+            android: Some(AndroidRecovery::default()),
+            ..State::new(false)
+        };
+        let now = Instant::now();
+        s.begin(1, None, false, now);
+        assert!(!s.network_restored(now));
+        s.interrupted("network", false, now);
+        assert_eq!(s.deadline, Some(now + BUDGET));
+        s.begin(2, Some(Action::Relay), false, now);
+        s.transition(Phase::Auth, now);
+        assert!(!s.network_restored(now));
+        assert_eq!(s.wake_at(), None);
+        s.transition(Phase::Image, now);
+        assert!(!s.network_restored(now));
+        assert_eq!(s.wake_at(), Some(now + REFRESH));
+        s.transition(Phase::Paused, now);
+        assert!(!s.network_restored(now));
+        assert_eq!(s.wake_at(), None);
+        s.begin(3, Some(Action::Retry), false, now);
+        assert!(s.network_restored(now));
+        assert_eq!(s.wake_at(), Some(now + TRANSPORT_LIMIT));
+        s.interrupted("timeout", false, now + TRANSPORT_LIMIT);
+        s.begin(4, None, false, now + TRANSPORT_LIMIT + Duration::from_secs(1));
+        assert!(s.relay && !s.allow_lan);
+        assert_eq!(s.wake_at(), Some(now + BUDGET));
+        s.transition(Phase::Failed, now + BUDGET);
+        assert!(!s.network_restored(now + BUDGET));
+        assert_eq!(s.wake_at(), None);
+    }
 
     #[test]
     fn backoff_and_image_wait_share_a_deadline_until_rendered() {

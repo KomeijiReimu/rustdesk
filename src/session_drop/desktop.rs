@@ -5,9 +5,12 @@ use std::path::Path;
 #[derive(Clone, Debug)]
 pub enum Action {
     Show,
+    Dismiss,
+    Unavailable(u64),
     Send(Vec<String>),
     Place(i32, i32, Vec<String>),
     Drag(u64, Vec<String>),
+    Granted(u64, u64, Vec<String>),
     Accept(u64, String),
     Save(u64, String),
     Cancel(u64),
@@ -18,6 +21,9 @@ impl Action {
     pub(crate) fn from_ui(action: &str, offer: &str, mut paths: Vec<String>) -> Option<Self> {
         if action == "show" && offer.is_empty() && paths.is_empty() {
             return Some(Self::Show);
+        }
+        if action == "dismiss" && offer.is_empty() && paths.is_empty() {
+            return Some(Self::Dismiss);
         }
         if action == "send" && offer.is_empty() && !paths.is_empty() {
             return Some(Self::Send(paths));
@@ -51,7 +57,9 @@ impl Transfer {
         let mut current = std::mem::take(self);
         let (next, output) = task::spawn_blocking(move || {
             let out = match input {
-                Action::Show | Action::Drag(..) => Output::default(),
+                Action::Show | Action::Dismiss | Action::Unavailable(_) | Action::Drag(..)
+                | Action::Granted(0, ..) => Output::default(),
+                Action::Granted(token, id, paths) => current.begin(paths, id, token),
                 Action::Send(paths) => current.local("send", 0, paths),
                 Action::Place(x, y, paths) => {
                     let mut output = current.local("send", 0, paths);
@@ -105,5 +113,9 @@ mod tests {
         ));
         assert!(Action::from_ui("show", "1", vec![]).is_none());
         assert!(Action::from_ui("show", "", vec!["file".into()]).is_none());
+        assert!(matches!(Action::from_ui("dismiss", "", vec![]), Some(Action::Dismiss)));
+        assert!(Action::from_ui("dismiss", "1", vec![]).is_none());
+        assert!(Action::from_ui("dismiss", "", vec!["file".into()]).is_none());
+        assert!(Action::from_ui("unavailable", "1", vec![]).is_none());
     }
 }

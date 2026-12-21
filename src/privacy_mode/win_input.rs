@@ -155,10 +155,14 @@ pub fn hook() -> ResultType<()> {
                     .as_mut()
                     .filter(|mode| mode.pre_conn_id() != super::INVALID_PRIVACY_MODE_CONN_ID)
                 {
+                    let owner = mode.pre_conn_id();
                     allow_err!(mode.turn_off_privacy(
-                        super::INVALID_PRIVACY_MODE_CONN_ID,
+                        owner,
                         Some(super::PrivacyModeState::OffByPeer),
                     ));
+                    if mode.pre_conn_id() == 0 {
+                        super::unpublish(owner);
+                    }
                 } else {
                     allow_err!(unhook());
                 }
@@ -204,14 +208,15 @@ pub fn unhook() -> ResultType<bool> {
     result
 }
 
-// Suppressed Ctrl presses never reach GetKeyState. Track only this hook thread's
-// local keys so a remote Ctrl cannot turn an unrelated local P into an escape.
+// Only physical modifiers seen by this hook count towards emergency exit.
 fn local_escape(ctrl: &Cell<u8>, message: UINT, key: DWORD) -> bool {
     let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
     let bit = match key as i32 {
         VK_LCONTROL | VK_CONTROL => 1,
         VK_RCONTROL => 2,
-        _ => return down && key == b'P' as DWORD && ctrl.get() != 0,
+        VK_LSHIFT | VK_SHIFT => 4,
+        VK_RSHIFT => 8,
+        _ => return down && key == b'P' as DWORD && ctrl.get() & 3 != 0 && ctrl.get() & 12 != 0,
     };
     ctrl.set(if down {
         ctrl.get() | bit
@@ -278,13 +283,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escape_needs_a_held_local_control_key() {
+    fn print_is_not_emergency_exit() {
         let ctrl = Cell::new(0);
         let p = b'P' as DWORD;
         assert!(!local_escape(&ctrl, WM_KEYDOWN, p));
         for key in [VK_LCONTROL, VK_RCONTROL] {
             assert!(!local_escape(&ctrl, WM_KEYDOWN, key as DWORD));
+            assert!(!local_escape(&ctrl, WM_KEYDOWN, p));
+            assert!(!local_escape(&ctrl, WM_KEYDOWN, VK_RSHIFT as DWORD));
             assert!(local_escape(&ctrl, WM_KEYDOWN, p));
+            assert!(!local_escape(&ctrl, WM_KEYUP, VK_RSHIFT as DWORD));
             assert!(!local_escape(&ctrl, WM_KEYUP, p));
             assert!(!local_escape(&ctrl, WM_KEYUP, key as DWORD));
             assert!(!local_escape(&ctrl, WM_KEYDOWN, p));

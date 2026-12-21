@@ -50,7 +50,7 @@ impl Connection<'_> {
             .session_drop
             .last_show
             .is_some_and(|time| time.elapsed() < Duration::from_secs(3))
-            || self.lr.desktop_drop
+            || (self.lr.desktop_drop && !self.lr.session_drop_explicit)
             || !self.authorized
             || !self.can_drop()
             || !self.supports_session_drop_show()
@@ -59,6 +59,9 @@ impl Connection<'_> {
             return self.session_drop_unavailable().await;
         }
         self.session_drop.last_show = Some(Instant::now());
+        if self.lr.session_drop_explicit {
+            return self.arm_drop_gesture() || self.session_drop_unavailable().await;
+        }
         if !interactive()
             || self
                 .tx_to_cm
@@ -118,6 +121,17 @@ impl Connection<'_> {
             self.drop_owner_current()
         };
         if valid {
+            if !peer && self.lr.session_drop_explicit && frame.has_begin() && frame.begin().entries.is_empty() {
+                // bind_drop_offer consumed the single-use CM grant. Never forward a
+                // placeholder manifest, the selected path, or an OS error string.
+                let mut message = Message::new();
+                message.set_session_drop_source_error(id);
+                if let Err(err) = self.stream.send(&message).await {
+                    self.on_close(&err.to_string(), true).await;
+                    return false;
+                }
+                return true;
+            }
             match self.session_drop.route.accept(&frame, peer, one_way()) {
                 Ok(true) => {
                     self.session_drop.last_progress = Some(Instant::now());

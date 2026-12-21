@@ -9,6 +9,7 @@ import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
+import 'package:path/path.dart' as path;
 import 'package:uuid/uuid.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -32,7 +33,7 @@ class CmDropBar {
 
   final Client client;
   final String token;
-  final _ended = Completer<void>();
+  late final Timer _expiry;
   bool _visible = false;
 }
 
@@ -92,7 +93,7 @@ class ServerModel with ChangeNotifier {
   CmDropBar? _bar;
   CmDropBar? get sessionDropBar => _bar;
   bool get sessionDropBarActive => _bar != null;
-  Future<void> _barWindow = Future.value();
+  String? _lastBarToken;
   bool _disposed = false;
 
   bool _canShowBar(Client client) =>
@@ -103,8 +104,9 @@ class ServerModel with ChangeNotifier {
       parent.target?.closed == false &&
       parent.target?.dialogManager.hasOpenDialogs.value == false;
 
-  bool canDropOnBar(CmDropBar bar) =>
-      _bar == bar && bar._visible && !bar._ended.isCompleted && _canShowBar(bar.client);
+  bool _canUseDropArea(Client client) => _canShowBar(client) &&
+      !_clients.any((other) => other != client && other.authorized &&
+          !other.disconnected && other.type_() == ClientType.remote);
 
   String? _legacyBarTag;
 
@@ -135,15 +137,19 @@ class ServerModel with ChangeNotifier {
         }
         return;
       }
-    } catch (e) {
-      debugPrint('Could not show the legacy send bar: $e');
+    } catch (_) {
+      debugPrint('Could not show the legacy send bar');
     }
     if (_disposed || parent.target?.closed != false ||
         (client != null && (client.disconnected || !_clients.contains(client)))) return;
+    await _reportBarUnavailable(id, '');
+  }
+
+  Future<void> _reportBarUnavailable(int id, String token) async {
     try {
-      await bind.cmDrop(connId: id, action: 'unavailable', offer: '', paths: const []);
-    } catch (e) {
-      debugPrint('Could not report the unavailable send bar: $e');
+      await bind.cmDrop(connId: id, action: 'unavailable', offer: token, paths: const []);
+    } catch (_) {
+      debugPrint('Could not report the unavailable send bar');
     }
   }
 
@@ -169,63 +175,111 @@ class ServerModel with ChangeNotifier {
   void onSessionDrag(Map<String, dynamic> event) {
     final token = event['offer'];
     final id = event['id'];
+    if (_disposed || token is! String || id is! String ||
+        !RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(token) ||
+        (token.length == 20 && token.compareTo('18446744073709551615') > 0)) return;
     if (event['state'] == 'drag_end') {
       if (_bar?.token == token && _bar?.client.id.toString() == id) {
         endSessionDrag();
       }
       return;
     }
-    if (event['state'] != 'drag' || token is! String ||
-        !RegExp(r'^[1-9][0-9]*$').hasMatch(token) || _bar?.token == token) return;
+    if (event['state'] != 'drag' || _lastBarToken == token) return;
     final client = _clients.firstWhereOrNull((c) => c.id.toString() == id);
-    if (client == null || !_canShowBar(client)) return;
+    if (client == null || !_canUseDropArea(client)) {
+      final connId = int.tryParse(id);
+      if (connId != null && connId > 0) unawaited(_reportBarUnavailable(connId, token));
+      return;
+    }
     endSessionDrag();
+    _lastBarToken = token;
     final bar = _bar = CmDropBar(client, token);
+    bar._expiry = Timer(const Duration(seconds: 120), () {
+      if (_bar == bar) endSessionDrag(unavailable: true);
+    });
     addListener(_checkSessionDrag);
     parent.target!.dialogManager.hasOpenDialogs.addListener(_checkSessionDrag);
-    // Serialize the native snapshot/restore pairs, even if the mouse is
-    // released or another drag starts before the first show reply arrives.
-    _barWindow = _barWindow.then((_) => _runSessionDrag(bar));
+    _barChannel.setMethodCallHandler(_onNativeDrop);
+    unawaited(_showSessionDrag(bar));
     notifyListeners();
   }
 
   void _checkSessionDrag() {
     final bar = _bar;
-    if (bar != null && !_canShowBar(bar.client)) endSessionDrag();
+    if (bar != null && !_canUseDropArea(bar.client)) endSessionDrag(unavailable: true);
   }
 
-  void endSessionDrag() {
+  Future<bool> _onNativeDrop(MethodCall call) async {
     final bar = _bar;
-    if (bar == null || bar._ended.isCompleted) return;
-    bar._ended.complete();
-    removeListener(_checkSessionDrag);
-    parent.target?.dialogManager.hasOpenDialogs.removeListener(_checkSessionDrag);
-  }
-
-  Future<void> _runSessionDrag(CmDropBar bar) async {
-    Future<bool> request(String method) async {
-      try {
-        return await _barChannel.invokeMethod<bool>(method, bar.token) == true;
-      } catch (e) {
-        debugPrint('Could not $method the session send bar: $e');
+    final args = call.arguments;
+    if (bar == null) return false;
+    if (call.method == 'cancel' && args == bar.token) {
+      endSessionDrag(unavailable: true);
+      return true;
+    }
+    if (call.method != 'drop' || args is! Map || args['token'] != bar.token) return false;
+    try {
+      final paths = args['paths'];
+      if (!bar._visible || !_canUseDropArea(bar.client) || !bar._expiry.isActive ||
+          paths is! List || paths.isEmpty || !paths.every((p) =>
+              p is String && path.isAbsolute(p) && !p.contains('\x00'))) {
+        endSessionDrag(unavailable: true);
         return false;
       }
+      // Consume this exact native delivery before yielding to the bridge. Rust
+      // still pairs it with the mouse release on the authorized connection.
+      endSessionDrag();
+      await bind.cmDrop(connId: bar.client.id, action: 'drag',
+          offer: bar.token, paths: paths.cast<String>());
+      return true;
+    } catch (_) {
+      if (_bar == bar) endSessionDrag();
+      await _reportBarUnavailable(bar.client.id, bar.token);
+      return false;
     }
+  }
 
-    if (!bar._ended.isCompleted && _canShowBar(bar.client)) {
-      bar._visible = await request('show');
-      if (canDropOnBar(bar)) await bar._ended.future;
-      bar._visible = false;
-      if (!await request('hide')) {
-        debugPrint('Session send bar did not confirm restoration');
-      }
-    }
-    if (_bar != bar) return;
-    endSessionDrag();
+  void endSessionDrag({bool unavailable = false}) {
+    final bar = _bar;
+    if (bar == null) return;
     _bar = null;
+    bar._expiry.cancel();
+    removeListener(_checkSessionDrag);
+    parent.target?.dialogManager.hasOpenDialogs.removeListener(_checkSessionDrag);
+    // Do not wait for a pending show reply. Native hide is token-scoped.
+    unawaited(_hideSessionDrag(bar.token));
+    if (unavailable) unawaited(_reportBarUnavailable(bar.client.id, bar.token));
     if (_disposed) return;
     if (cmHiddenTimer?.isActive == false) _minimizeCm();
     notifyListeners();
+  }
+
+  Future<void> _showSessionDrag(CmDropBar bar) async {
+    try {
+      final shown = await _barChannel.invokeMethod<bool>('show', {
+        'token': bar.token,
+        'label': translate('Drop files or folders here'),
+        'cancel': translate('Cancel'),
+      });
+      if (_bar != bar) return;
+      if (shown == true && _canUseDropArea(bar.client)) {
+        bar._visible = true;
+        return;
+      }
+    } catch (_) {
+      debugPrint('Could not show the file drop area');
+    }
+    if (_bar == bar) endSessionDrag(unavailable: true);
+  }
+
+  Future<void> _hideSessionDrag(String token) async {
+    try {
+      if (await _barChannel.invokeMethod<bool>('hide', token) != true) {
+        debugPrint('File drop area did not confirm dismissal');
+      }
+    } catch (_) {
+      debugPrint('Could not hide the file drop area');
+    }
   }
 
   @override
@@ -233,6 +287,7 @@ class ServerModel with ChangeNotifier {
     _disposed = true;
     dismissLegacySendBar();
     endSessionDrag();
+    if (_lastBarToken != null) _barChannel.setMethodCallHandler(null);
     cmHiddenTimer?.cancel();
     super.dispose();
   }
@@ -357,8 +412,11 @@ class ServerModel with ChangeNotifier {
         } else {
           if (_clients.isEmpty) {
             hideCmWindow();
-            if (_zeroClientLengthCounter++ == 12) {
-              // 6 second
+            // The Windows listener measures continuous idle time, including
+            // pipes accepted between ticks and logins not yet visible here.
+            if (isWindows
+                ? parent.target?.closed == false && bind.cmBeginClose(force: false)
+                : _zeroClientLengthCounter++ == 12) {
               windowManager.close();
             }
           } else {

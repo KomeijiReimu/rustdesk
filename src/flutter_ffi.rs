@@ -1196,7 +1196,18 @@ pub fn main_get_option(key: String) -> String {
 }
 
 pub fn main_get_option_sync(key: String) -> SyncReturn<String> {
-    SyncReturn(get_option(key))
+    SyncReturn(match key.as_str() {
+        "public-stun-servers" => {
+            // Use the same custom override and versioned fallback as WAN ICE, without querying it.
+            let servers: Vec<_> = hbb_common::webrtc::WebRTCStream::wan_stun_servers(true)
+                .into_iter()
+                .map(|endpoint| format!("stun:{endpoint}"))
+                .collect();
+            serde_json::json!(servers).to_string()
+        }
+        "lan-ip-addrs" => crate::lan_route::lan_ip_addrs(),
+        _ => get_option(key),
+    })
 }
 
 pub fn main_get_error() -> String {
@@ -2045,6 +2056,16 @@ pub fn cm_check_clients_length(length: usize) -> Option<String> {
 
 pub fn cm_get_clients_length() -> usize {
     crate::ui_cm_interface::get_clients_length()
+}
+
+pub fn cm_begin_close(force: bool) -> SyncReturn<bool> {
+    #[cfg(windows)]
+    return SyncReturn(crate::ui_cm_interface::cm_begin_close(force));
+    #[cfg(not(windows))]
+    {
+        let _ = force;
+        SyncReturn(true)
+    }
 }
 
 pub fn main_init(app_dir: String, custom_client_config: String) {
@@ -3317,6 +3338,16 @@ pub mod server_side {
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_refreshScreen(_env: JNIEnv, _class: JClass) {
         crate::server::video_service::refresh()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_onNetworkRestored(_env: JNIEnv, _class: JClass) {
+        #[cfg(feature = "flutter")]
+        for session in crate::flutter::sessions::get_sessions() {
+            if let Some(recovery) = &session.recovery {
+                recovery.network_restored();
+            }
+        }
     }
 
     /// Close outgoing sessions when the UI goes away but the process may not,

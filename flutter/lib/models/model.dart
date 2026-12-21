@@ -12,11 +12,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
+import 'package:flutter_hbb/common/widgets/privacy_status.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/connection_recovery.dart';
+import 'package:flutter_hbb/models/connection_routes.dart';
 import 'package:flutter_hbb/common/widgets/session_control.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
@@ -70,6 +72,7 @@ class CachedPeerData {
   bool secure = false;
   bool? direct;
   String streamType = '';
+  Map<ConnectionRoute, ConnectionRouteState> routes = const {};
 
   CachedPeerData();
 
@@ -83,6 +86,11 @@ class CachedPeerData {
       'secure': secure,
       'direct': direct,
       'streamType': streamType,
+      if (direct != null && routes.isNotEmpty)
+        'routes': [
+          for (final entry in routes.entries)
+            {'kind': entry.key.kind, 'state': entry.value.name},
+        ],
     });
   }
 
@@ -99,6 +107,7 @@ class CachedPeerData {
       data.secure = map['secure'];
       data.direct = map['direct'];
       data.streamType = map['streamType'];
+      data.routes = decodeConnectionRoutes(map['routes']) ?? const {};
       return data;
     } catch (e) {
       debugPrint('Failed to parse CachedPeerData: $e');
@@ -168,12 +177,13 @@ class FfiModel with ChangeNotifier {
   PeerInfo get pi => _pi;
 
   bool get inputBlocked => _inputBlocked;
-  bool get privacyInputGuarded {
-    final mode = cachedPeerData.updatePrivacyMode['inherited'];
-    return !recovery.obscured &&
-        _pi.platformAdditions['privacy_input_guard'] == true &&
-        mode is String && mode.isNotEmpty;
-  }
+  PrivacyStatus get privacyStatus =>
+      PrivacyStatus(cachedPeerData.updatePrivacyMode);
+  bool get privacyInputGuarded =>
+      !recovery.obscured &&
+      _pi.platformAdditions['privacy_input_guard'] == true &&
+      privacyStatus.activeImpl.isNotEmpty &&
+      privacyStatus.input;
 
   bool get touchMode => _touchMode;
 
@@ -307,15 +317,26 @@ class FfiModel with ChangeNotifier {
   }
 
   void _clearConnectionType() {
-    if (direct == null) return;
+    if (direct == null && cachedPeerData.routes.isEmpty) return;
     _secure = null;
     cachedPeerData.direct = null;
     cachedPeerData.streamType = '';
+    if (!_showLastAttempt) cachedPeerData.routes = const {};
     parent.target?.qualityMonitorModel._onConnectionChanged();
   }
 
+  bool get _showLastAttempt => recovery.phase == 'waiting' ||
+      recovery.phase == 'paused' || recovery.phase == 'failed';
+
   setConnectionType(
       String peerId, bool secure, bool direct, String streamType) {
+    // A report can precede connection_ready. Keep it on first connection or
+    // when it already describes the new route, not when switching away from it.
+    final next = ConnectionRoute.fromTransport(direct, streamType);
+    if (this.direct != null &&
+        cachedPeerData.routes[next] != ConnectionRouteState.current) {
+      cachedPeerData.routes = const {};
+    }
     cachedPeerData.secure = secure;
     cachedPeerData.direct = direct;
     cachedPeerData.streamType = streamType;
@@ -359,6 +380,18 @@ class FfiModel with ChangeNotifier {
   clearPermissions() {
     _inputBlocked = false;
     _permissions.clear();
+    _clearPrivacyMode();
+  }
+
+  void _clearPrivacyMode() {
+    if (cachedPeerData.updatePrivacyMode.isEmpty) return;
+    cachedPeerData.updatePrivacyMode = {};
+    final peerId = parent.target?.id;
+    if (peerId != null &&
+        Get.isRegistered<RxString>(tag: PrivacyModeState.tag(peerId))) {
+      PrivacyModeState.find(peerId).value = '';
+    }
+    if (!recovery.obscured && parent.target?.closed == false) notifyListeners();
   }
 
   Future<void> recoveryAction(String action) => bind.sessionRecoveryAction(
@@ -375,6 +408,7 @@ class FfiModel with ChangeNotifier {
         recovery.phase == 'paused' ||
         recovery.phase == 'failed') {
       sessionControl.reset();
+      _clearPrivacyMode();
     }
     if (recovery.phase == 'image' &&
         (previousPhase != 'image' || previousRound != recovery.round)) {
@@ -388,10 +422,6 @@ class FfiModel with ChangeNotifier {
         _cancelPendingMonitorRestore();
         waitForFirstImage.value = true;
         ffi.inputModel.suspendForRecovery();
-        cachedPeerData.updatePrivacyMode = {};
-        if (Get.isRegistered<RxString>(tag: PrivacyModeState.tag(peerId))) {
-          PrivacyModeState.find(peerId).value = '';
-        }
       }
       // After submitting credentials the login spinner lives above the panel.
       // A failed transport may never send PeerInfo to dismiss it.
@@ -421,12 +451,12 @@ class FfiModel with ChangeNotifier {
       'text': kMsgboxTextWaitingForImage,
       'link': '',
     }, sessionId, peerId);
-    if (cachedPeerData.updatePrivacyMode.isEmpty) {
-      updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
-    }
+    updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
     // A live connection_ready can arrive before the other window's snapshot.
     final cachedDirect = data.direct;
-    if (direct == null && cachedDirect != null) {
+    if (direct == null && cachedDirect != null &&
+        cachedPeerData.routes.isEmpty && !_showLastAttempt) {
+      cachedPeerData.routes = data.routes;
       setConnectionType(peerId, data.secure, cachedDirect, data.streamType);
     }
     await handlePeerInfo(data.peerInfo, peerId, true);
@@ -475,6 +505,8 @@ class FfiModel with ChangeNotifier {
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
+      } else if (name == 'connection_routes') {
+        parent.target?.qualityMonitorModel._updateRoutes(evt['routes']);
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
@@ -539,8 +571,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
-      } else if (name == 'update_privacy_mode') {
-        updatePrivacyMode(evt, sessionId, peerId, confirmed: true);
+      } else if (name == 'privacy_status' || name == 'update_privacy_mode') {
+        updatePrivacyMode(evt, sessionId, peerId, live: true);
       } else if (name == 'show_elevation') {
         final show = evt['show'].toString() == 'true';
         parent.target?.serverModel.setShowElevation(show);
@@ -1035,13 +1067,9 @@ class FfiModel with ChangeNotifier {
     final text = evt['text'];
     final link = evt['link'];
 
-    // A successful privacy transition is informational. The checked toolbar
-    // entry remains the durable state; failures still use their original dialog.
-    if (type == 'custom-nocancel' &&
-        title == 'Privacy mode' &&
-        (text == 'Enter privacy mode' || text == 'Exit privacy mode' ||
-            text == 'Retrying privacy mode…')) {
-      showToast(translate(text));
+    // Legacy notices are not proof of protection or connection errors.
+    if (title == 'Privacy mode') {
+      if (type == 'custom-error' && text is String) showToast(translate(text));
       return;
     }
 
@@ -1117,10 +1145,6 @@ class FfiModel with ChangeNotifier {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
-    } else if (title == 'Privacy mode') {
-      final hasRetry = evt['hasRetry'] == 'true';
-      showPrivacyFailedDialog(
-          sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
       if (!hasRetry && recovery.round == 0) {
@@ -1368,25 +1392,6 @@ class FfiModel with ChangeNotifier {
       }
     });
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
-  }
-
-  void showPrivacyFailedDialog(
-      SessionID sessionId,
-      String type,
-      String title,
-      String text,
-      String link,
-      bool hasRetry,
-      OverlayDialogManager dialogManager) {
-    // There are display changes on the remote side,
-    // which will cause some messages to refresh the canvas and dismiss dialogs.
-    // So we add a delay here to ensure the dialog is displayed.
-    final round = recovery.round;
-    Future.delayed(Duration(milliseconds: 3000), () {
-      if (parent.target?.closed == true || recovery.round != round ||
-          recovery.obscured) return;
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
-    });
   }
 
   _updateSessionWidthHeight(SessionID sessionId) {
@@ -1985,46 +1990,38 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  updatePrivacyMode(
+  void updatePrivacyMode(
       Map<String, dynamic> evt, SessionID sessionId, String peerId,
-      {bool confirmed = false}) async {
-    notifyListeners();
-    final inherited = evt['inherited'];
-    if (inherited is String) {
-      // Inherited shielding is live session state, not a new saved preference.
-      cachedPeerData.updatePrivacyMode = {'inherited': inherited};
-      PrivacyModeState.find(peerId).value = inherited;
+      {bool live = false}) {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed || ffi.sessionId != sessionId) return;
+    final current = cachedPeerData.updatePrivacyMode;
+    if (!live &&
+        (current.isNotEmpty ||
+            (evt['round'] != null && evt['round'] != '${recovery.round}'))) {
       return;
     }
-    // A live notification outranks a window snapshot, even during option lookup.
-    final update = <String, dynamic>{if (confirmed) 'name': 'update_privacy_mode'};
-    cachedPeerData.updatePrivacyMode = update;
-    try {
-      final isOn = bind.sessionGetToggleOptionSync(
-          sessionId: sessionId, arg: 'privacy-mode');
-      if (isOn) {
-        final round = recovery.round;
-        var privacyModeImpl = await bind.sessionGetOption(
-            sessionId: sessionId, arg: 'privacy-mode-impl-key');
-        if (round != recovery.round ||
-            !identical(cachedPeerData.updatePrivacyMode, update)) return;
-        // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
-        final initDefaultPrivacyMode = 'privacy_mode_impl_mag';
-        final mode = privacyModeImpl ?? initDefaultPrivacyMode;
-        if (confirmed) update['inherited'] = mode;
-        PrivacyModeState.find(peerId).value = mode;
-        final ffi = parent.target;
-        if (confirmed && ffi != null && ffi.sessionId == sessionId &&
-            evt['restore_image_session'] == sessionId.toString() &&
-            isPrivacyScreenImageImpl(privacyModeImpl)) {
-          unawaited(restorePrivacyScreenImage(ffi, peerId));
-        }
-      } else {
-        if (confirmed) update['inherited'] = '';
-        PrivacyModeState.find(peerId).value = '';
+    // The compatibility notification follows the actual report. A legacy
+    // inherited mode is useful until we have a full report for this round.
+    if (evt['name'] == 'privacy_status' ||
+        (evt['inherited'] is String && current['name'] != 'privacy_status')) {
+      final previous = privacyStatus.activeImpl;
+      cachedPeerData.updatePrivacyMode = {
+        ...evt,
+        'round': '${recovery.round}',
+        if (evt['on'] == 'true' && evt['impl_key'] == '' && previous.isNotEmpty)
+          'impl_key': previous,
+      };
+      if (Get.isRegistered<RxString>(tag: PrivacyModeState.tag(peerId))) {
+        PrivacyModeState.find(peerId).value = privacyStatus.activeImpl;
       }
-    } catch (e) {
-      //
+      notifyListeners();
+    }
+    // Each monitor receives the event, but only the designated window uploads.
+    if (live &&
+        evt['restore_image_session'] == sessionId.toString() &&
+        isPrivacyScreenImageImpl(privacyStatus.activeImpl)) {
+      unawaited(restorePrivacyScreenImage(ffi, peerId));
     }
   }
 
@@ -4196,7 +4193,7 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   var _data = QualityMonitorData();
-  final _delayAge = Stopwatch();
+  Timer? _delayExpiry;
   final _timings = <String, int>{};
   static const _stages = {
     'encode_us': 'Encode',
@@ -4226,24 +4223,75 @@ class QualityMonitorModel with ChangeNotifier {
             stage.value: us < 1000 ? '$us µs' : '${(us / 1000).toStringAsFixed(1)} ms',
       };
 
-  String? get recentDelay => _delayAge.isRunning && _delayAge.elapsed.inSeconds < 3
-      ? _data.delay
-      : null;
+  String? get recentDelay => _data.delay;
+  Map<ConnectionRoute, ConnectionRouteState> get routes {
+    final model = parent.target?.ffiModel;
+    if (model == null) return const {};
+    final results = model.cachedPeerData.routes;
+    if (model.direct != null && !model._showLastAttempt) return results;
+    return {
+      for (final entry in results.entries)
+        if (entry.value != ConnectionRouteState.current) entry.key: entry.value,
+    };
+  }
+
+  ConnectionRoute? get currentRoute {
+    final model = parent.target?.ffiModel;
+    final direct = model?.direct;
+    if (model == null || direct == null || model._showLastAttempt) return null;
+    final transport = ConnectionRoute.fromTransport(
+        direct, model.cachedPeerData.streamType);
+    for (final entry in model.cachedPeerData.routes.entries) {
+      if (entry.value != ConnectionRouteState.current) continue;
+      final route = entry.key;
+      if (direct && route == ConnectionRoute.direct) return transport;
+      if (!direct && route == ConnectionRoute.relay) return transport;
+      return route;
+    }
+    return transport;
+  }
+
+  void _updateRoutes(Object? raw) {
+    final model = parent.target?.ffiModel;
+    if (model == null) return;
+    final previous = currentRoute;
+    final next = decodeConnectionRoutes(raw);
+    // Native publishes an empty report at the start of a round and clears
+    // current on disconnect, including when the attempt never connected.
+    if (next != null && !next.containsValue(ConnectionRouteState.current)) {
+      model._clearConnectionType();
+    }
+    model.cachedPeerData.routes = next ?? const {};
+    if (previous != currentRoute) _clearMeasurements();
+    notifyListeners();
+  }
+
+  void _clearMeasurements() {
+    _delayExpiry?.cancel();
+    _data.delay = null;
+    _timings.clear();
+  }
+
+  @override
+  void dispose() {
+    _delayExpiry?.cancel();
+    super.dispose();
+  }
 
   void resetForRecovery() {
-    _delayAge.stop();
-    _timings.clear();
+    final model = parent.target?.ffiModel;
+    if (model != null && !model._showLastAttempt) {
+      model.cachedPeerData.routes = const {};
+    }
     _data = QualityMonitorData();
-    notifyListeners();
+    _onConnectionChanged();
   }
 
   bool get show => _show;
   QualityMonitorData get data => _data;
 
   void _onConnectionChanged() {
-    _delayAge.stop();
-    _data.delay = null;
-    _timings.clear();
+    _clearMeasurements();
     notifyListeners();
   }
 
@@ -4253,10 +4301,15 @@ class QualityMonitorModel with ChangeNotifier {
     if (model == null) return null;
     final direct = model.direct;
     if (direct == null) return null;
+    if (model.cachedPeerData.routes.isNotEmpty) {
+      final route = currentRoute;
+      if (route == null) return null;
+      return [translate(route.label), if (route.protocol case final p?) p];
+    }
     // Native UDP and IPv6 punches use KCP. Only the dedicated LAN WebRTC
     // path restricts ICE to UDP; ordinary WebRTC reports no such guarantee.
     final transport = switch (model.cachedPeerData.streamType) {
-      'Relay' => 'TCP',
+      'Relay' => '',
       final type when type.startsWith('Relay/') => type.substring(6),
       'UDP' => 'UDP/KCP',
       'IPv6' => 'UDP/KCP (IPv6)',
@@ -4327,9 +4380,13 @@ class QualityMonitorModel with ChangeNotifier {
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
         final delay = int.tryParse(evt['delay'], radix: 10);
         _data.delay = delay != null && delay > 0 ? '$delay' : null;
-        _delayAge
-          ..reset()
-          ..start();
+        _delayExpiry?.cancel();
+        if (_data.delay != null) {
+          _delayExpiry = Timer(const Duration(seconds: 3), () {
+            _data.delay = null;
+            notifyListeners();
+          });
+        }
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -4474,6 +4531,8 @@ class FFI {
   /// Mobile reuse FFI
   void mobileReset() {
     ffiModel.recovery.reset();
+    ffiModel._clearConnectionType();
+    ffiModel._clearPrivacyMode();
     ffiModel.sessionControl.reset();
     ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;

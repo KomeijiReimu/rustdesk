@@ -292,7 +292,8 @@ void main() {
     session.qualityMonitorModel.refresh();
     session.imageModel.frame(880, 300);
     await tester.pump();
-    expect(find.textContaining('Relay Connection · TCP'), findsOneWidget);
+    expect(find.textContaining('Relay Connection'), findsOneWidget);
+    expect(find.textContaining('Relay Connection · TCP'), findsNothing);
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
 
     // A short landscape screen has a scrollable settings dialog. A vertical
@@ -323,7 +324,7 @@ void main() {
     await tap(find.text('Restore default'));
     await tap(find.text('Apply'));
     await mount(tester);
-    expect(find.text('60 FPS · 18 ms\nRelay Connection · TCP'), findsOneWidget);
+    expect(find.text('60 FPS · 18 ms\nRelay Connection'), findsOneWidget);
     expect(tester.getRect(badge).top, greaterThanOrEqualTo(300));
   });
 }

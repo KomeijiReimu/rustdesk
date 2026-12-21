@@ -259,10 +259,19 @@ void setPrivacyModeDialog(
   dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
       title: Text(translate('Privacy mode')),
-      content: Obx(() => Column(
+      content: ListenableBuilder(
+        listenable: gFFI.ffiModel,
+        builder: (context, _) => Column(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
             ...privacyModeMenus().map(privacyModeCheckbox),
+            if (toolbarPrivacyAction(gFFI) case final action?)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                title: action.child,
+                onTap: action.onPressed,
+              ),
             if (canSetPrivacyScreenImage(gFFI)) ...[
               const Divider(color: MyTheme.border),
               ListTile(
@@ -272,7 +281,9 @@ void setPrivacyModeDialog(
                 onTap: () => showPrivacyScreenImageDialog(ffi: gFFI),
               ),
             ],
-          ])),
+          ],
+        ),
+      ),
     );
   }, backDismiss: true, clickMaskDismiss: true);
 }

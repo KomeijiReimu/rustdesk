@@ -170,7 +170,7 @@ fn notice(
     let (mut left, mut top, mut bottom) = (bounds.width as i16 / 2, bounds.height as i16, 0);
     for (text, offset) in [
         (b"RustDesk privacy mode".as_slice(), -5),
-        (b"Ctrl+P to exit", 15),
+        (b"Ctrl+Shift+P to exit", 15),
     ] {
         let chars: Vec<_> = text
             .iter()

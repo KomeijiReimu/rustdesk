@@ -6,8 +6,10 @@ mod policy;
 pub(crate) mod quality;
 
 pub(crate) use network::{label, route, transport_rtt_ms};
+#[cfg(any(feature = "flutter", target_os = "android", target_os = "ios"))]
+pub(crate) use network::lan_ip_addrs;
 
-use crate::client::wan_route;
+use crate::client::{routes::Kind, wan_route};
 use base::{
     config::keys,
     message_proto::{lan_route::Stage, message, LanRoute, LoginRequest, Message},
@@ -218,12 +220,15 @@ impl Controller {
             || offer.endpoint.is_empty()
             || policy::verify(&self.root, &self.nonce, &offer.host_challenge, &offer.grant).is_err()
         {
+            Kind::LanWebrtc.skipped();
             send(peer, stage(Stage::ABORT)).await?;
             return Ok(false);
         }
+        Kind::LanWebrtc.pending();
         let Ok(Ok((mut lan, endpoint))) =
             timeout_at(deadline, Candidate::open(&offer.endpoint)).await
         else {
+            // Gathering can stop before any peer check, e.g. no eligible interface.
             send(peer, stage(Stage::ABORT)).await?;
             return Ok(false);
         };
@@ -239,16 +244,16 @@ impl Controller {
             },
         )
         .await?;
-        if !matches!(
+        let proven = matches!(
             timeout_at(
                 deadline,
                 lan.prove(false, &self.nonce, &offer.host_challenge)
             )
             .await,
             Ok(Ok(()))
-        ) || !policy::permitted()
-            || !self.scope.allowed()
-        {
+        );
+        Kind::LanWebrtc.outcome(proven);
+        if !proven || !policy::permitted() || !self.scope.allowed() {
             send(peer, stage(Stage::ABORT)).await?;
             return Ok(false);
         }

@@ -1,3 +1,4 @@
+use super::{failure::Failure, send};
 use base::{
     file_drag::MAX_READ,
     message_proto::{FileDragChunk, FileDragEntry, FileDragRead},
@@ -8,10 +9,13 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::HashMap,
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{DirBuilder, File, Metadata, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+#[cfg(any(test, target_os = "linux"))]
+use std::fs;
 
 struct Created {
     path: PathBuf,
@@ -30,10 +34,10 @@ impl Created {
         self.path.join(leaf)
     }
 
-    fn pin_directory(&mut self) -> Result<(), &'static str> {
-        let (pin, metadata, _) = super::send::pin(&self.path)?;
+    fn pin_directory(&mut self) -> Result<(), Failure> {
+        let (pin, metadata, _) = send::directory(&self.path).map_err(|e| e.at("create"))?;
         if !self.matches(&metadata) {
-            return Err("Invalid drop folder");
+            return Err(Failure::new("create", "invalid"));
         }
         self.pin = Some(pin);
         Ok(())
@@ -55,9 +59,98 @@ impl Created {
         }
         true
     }
+
+    fn inspect(&self, stage: &'static str) -> Result<Metadata, Failure> {
+        #[cfg(target_os = "linux")]
+        let now = self.path.symlink_metadata().map_err(|e| Failure::io(stage, e))?;
+        #[cfg(windows)]
+        let now = {
+            use winapi::um::{
+                winbase::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
+                winnt::{FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
+            };
+
+            // This is a probe, not the pin. It must coexist with our own write
+            // handle and must inspect the link itself rather than its target.
+            let io = |e| Failure::io(stage, e);
+            let probe = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path)
+                .map_err(io)?;
+            if let Some(pin) = &self.pin {
+                if Self::identity(pin).map_err(io)? != Self::identity(&probe).map_err(io)? {
+                    return Err(Failure::new(stage, "invalid"));
+                }
+            }
+            probe.metadata().map_err(io)?
+        };
+        if !self.matches(&now) {
+            return Err(Failure::new(stage, "invalid"));
+        }
+        Ok(now)
+    }
+
+    #[cfg(windows)]
+    fn identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
+        let info = send::file_info(file)?;
+        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    }
+
+    #[cfg(windows)]
+    fn remove(&mut self) -> Result<(), Failure> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ,
+            },
+        };
+
+        // The pin denies DELETE, so reacquire only on rollback. Recheck the
+        // identity after reopening and delete by the checked handle, not path.
+        let io = |e| Failure::io("cleanup", e);
+        let invalid = || Failure::new("cleanup", "invalid");
+        let pin = self.pin.take().ok_or_else(invalid)?;
+        let identity = Self::identity(&pin).map_err(io)?;
+        drop(pin);
+        let target = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(&self.path)
+            .map_err(io)?;
+        if Self::identity(&target).map_err(io)? != identity
+            || !self.matches(&target.metadata().map_err(io)?)
+        {
+            return Err(invalid());
+        }
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(target.as_raw_handle()),
+                FileDispositionInfo,
+                &disposition as *const _ as *const _,
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        }.map_err(|e| io(std::io::Error::from_raw_os_error(e.code().0 & 0xffff)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove(&mut self) -> Result<(), Failure> {
+        let result = if self.metadata.is_dir() {
+            fs::remove_dir(&self.path)
+        } else {
+            fs::remove_file(&self.path)
+        };
+        result.map_err(|e| Failure::io("cleanup", e))
+    }
 }
 
-fn available_path(parent: &Created, leaf: &str, directory: bool) -> Result<PathBuf, &'static str> {
+fn available_path(parent: &Created, leaf: &str, directory: bool) -> Result<PathBuf, Failure> {
     let (stem, suffix) = match leaf.rfind('.') {
         Some(i) if i > 0 && !directory => leaf.split_at(i),
         _ => (leaf, ""),
@@ -71,24 +164,24 @@ fn available_path(parent: &Created, leaf: &str, directory: bool) -> Result<PathB
         match path.symlink_metadata() {
             Ok(_) => continue,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(path),
-            Err(_) => return Err("Cannot inspect drop destination"),
+            Err(err) => return Err(Failure::io("target", err)),
         }
     }
-    Err("Too many items with the same name")
+    Err(Failure::new("target", "busy"))
 }
 
-fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, &'static str> {
+fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, Failure> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     builder
         .create(&path)
-        .map_err(|_| "Cannot create drop folder")?;
+        .map_err(|e| Failure::io("create", e))?;
     let metadata = path
         .symlink_metadata()
-        .map_err(|_| "Cannot inspect drop folder")?;
+        .map_err(|e| Failure::io("create", e))?;
     if !metadata.is_dir() {
-        return Err("Invalid drop folder");
+        return Err(Failure::new("create", "invalid"));
     }
     Ok(Created {
         path,
@@ -98,99 +191,147 @@ fn create_dir(path: PathBuf, parent: Option<usize>) -> Result<Created, &'static 
     })
 }
 
+#[cfg(target_os = "linux")]
+fn check_pin_budget(
+    parent: &Path,
+    entries: usize,
+    direct: bool,
+    limit: usize,
+    open: usize,
+) -> Result<(), Failure> {
+    use std::path::Component;
+
+    // Completed files still need live inodes for rollback. Directory children
+    // also use the exact /proc/self/fd/N of their parent until commit.
+    let ancestors = parent.components().filter(|c| matches!(c, Component::Normal(_))).count();
+    let pins = ancestors + usize::from(!direct) + entries;
+    // Leave room for sockets and unrelated work even when a manifest consists
+    // entirely of empty files or directories (no read round trips).
+    let reserve = (limit / 4).min(64);
+    if pins > limit.saturating_sub(open).saturating_sub(reserve) {
+        return Err(Failure::new("target", "resource"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_receive_capacity(parent: &Path, entries: usize, direct: bool) -> Result<(), Failure> {
+    use hbb_common::libc;
+
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(Failure::io("target", std::io::Error::last_os_error()));
+    }
+    let io = |e| Failure::io("target", e);
+    let open = fs::read_dir("/proc/self/fd").map_err(io)?
+        .try_fold(0usize, |n, fd| fd.map(|_| n + 1)).map_err(io)?;
+    let limit = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+    check_pin_budget(parent, entries, direct, limit, open)
+}
+
 pub(crate) struct Receiver {
-    entries: Vec<FileDragEntry>,
+    entries: Arc<[FileDragEntry]>,
     folders: HashMap<String, usize>,
     created: Vec<Created>,
-    // In direct mode created[0] is borrowed; retain its pinned ancestors too.
-    direct_guards: Option<Vec<File>>,
-    file: Option<File>,
+    // In direct mode created[0] is borrowed. Both modes retain the ancestor pins.
+    direct: bool,
+    _guards: Vec<File>,
+    offer: u64,
     read: FileDragRead,
 }
 
 impl Receiver {
-    /// `entries` passed base::file_drag::validate_entries before the local offer was shown.
-    pub(crate) fn new(parent: &Path, entries: Vec<FileDragEntry>) -> Result<Self, &'static str> {
-        let name = format!(
-            "RustDesk-{}-{}",
-            chrono::Local::now().format("%Y%m%d-%H%M%S"),
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        );
-        let mut receiver = Self {
-            entries,
-            folders: HashMap::new(),
-            created: vec![create_dir(parent.join(name), None)?],
-            direct_guards: None,
-            file: None,
-            read: FileDragRead {
-                request_id: 1,
-                ..Default::default()
-            },
-        };
-        receiver.advance()?;
-        Ok(receiver)
+    #[cfg(test)]
+    fn new(parent: &Path, entries: Vec<FileDragEntry>) -> Result<Self, Failure> {
+        Self::start(parent, entries.into(), false, 0)
     }
 
-    pub(crate) fn direct(parent: &Path, entries: Vec<FileDragEntry>) -> Result<Self, &'static str> {
-        base::file_drag::validate_entries(&entries)?;
-        let (pinned, mut guards) = super::send::pin_folder(parent)?;
-        let metadata = pinned
-            .metadata()
-            .map_err(|_| "Cannot inspect drop folder")?;
-        let mut receiver = Self {
-            entries,
-            folders: HashMap::new(),
-            created: vec![Created {
+    #[cfg(test)]
+    fn direct(parent: &Path, entries: Vec<FileDragEntry>) -> Result<Self, Failure> {
+        Self::start(parent, entries.into(), true, 0)
+    }
+
+    pub(super) fn start(
+        parent: &Path,
+        entries: Arc<[FileDragEntry]>,
+        direct: bool,
+        offer: u64,
+    ) -> Result<Self, Failure> {
+        base::file_drag::validate_entries(&entries)
+            .map_err(|_| Failure::new("protocol", "invalid"))?;
+        #[cfg(target_os = "linux")]
+        check_receive_capacity(parent, entries.len(), direct)?;
+        let (pinned, mut guards) = send::open_folder(parent).map_err(|e| e.at("target"))?;
+        let root = if direct {
+            let metadata = match guards.last() {
+                Some(guard) => guard.metadata(),
+                None => pinned.metadata(),
+            }.map_err(|e| Failure::io("target", e))?;
+            Created {
                 path: parent.to_owned(),
                 parent: None,
                 metadata,
                 pin: guards.pop(),
-            }],
-            direct_guards: Some(guards),
-            file: None,
+            }
+        } else {
+            let name = format!(
+                "RustDesk-{}-{}",
+                chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            let mut root = create_dir(pinned.join(&name), None)?;
+            root.path = parent.join(name);
+            root
+        };
+        let mut receiver = Self {
+            entries,
+            folders: HashMap::new(),
+            created: vec![root],
+            direct,
+            _guards: guards,
+            offer,
             read: FileDragRead {
                 request_id: 1,
                 ..Default::default()
             },
         };
+        if !direct {
+            receiver.created[0].pin_directory()?;
+        }
         receiver.advance()?;
         Ok(receiver)
     }
 
     // Recheck the entire chain before creating a child or removing an unfinished item.
-    fn in_place(&self, mut index: usize) -> bool {
+    fn in_place(&self, mut index: usize) -> Result<(), Failure> {
         loop {
             let item = &self.created[index];
-            let Ok(now) = item.path.symlink_metadata() else {
-                return false;
-            };
-            if !item.matches(&now) {
-                return false;
-            }
+            item.inspect("target")?;
             let Some(parent) = item.parent else {
-                return true;
+                return Ok(());
             };
             index = parent;
         }
     }
 
-    fn advance(&mut self) -> Result<(), &'static str> {
+    fn advance(&mut self) -> Result<(), Failure> {
+        self.read.length = 0;
         while let Some(entry) = self.entries.get(self.read.index as usize) {
             let (parent, leaf) = match entry.name.rsplit_once('\\') {
                 Some((name, leaf)) => (
                     *self
                         .folders
                         .get(&name.to_lowercase())
-                        .ok_or("Missing drop folder")?,
+                        .ok_or_else(|| Failure::new("protocol", "invalid"))?,
                     leaf,
                 ),
                 None => (0, entry.name.as_str()),
             };
-            if !self.in_place(parent) || Path::new(leaf).file_name() != Some(leaf.as_ref()) {
-                return Err("Invalid drop destination");
+            self.in_place(parent)?;
+            if Path::new(leaf).file_name() != Some(leaf.as_ref()) {
+                return Err(Failure::new("protocol", "invalid"));
             }
-            let direct = self.direct_guards.is_some();
-            let path = if direct && parent == 0 {
+            let path = if self.direct && parent == 0 {
                 available_path(&self.created[parent], leaf, entry.directory)?
             } else {
                 self.created[parent].child_path(leaf)
@@ -198,9 +339,7 @@ impl Receiver {
             if entry.directory {
                 let index = self.created.len();
                 self.created.push(create_dir(path, Some(parent))?);
-                if direct {
-                    self.created[index].pin_directory()?;
-                }
+                self.created[index].pin_directory()?;
                 self.folders.insert(entry.name.to_lowercase(), index);
             } else {
                 let mut options = OpenOptions::new();
@@ -208,27 +347,25 @@ impl Receiver {
                 #[cfg(unix)]
                 options.mode(0o600);
                 #[cfg(windows)]
-                if direct {
-                    options.share_mode(winapi::um::winnt::FILE_SHARE_READ);
+                {
+                    use winapi::um::winnt::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GENERIC_WRITE};
+                    options.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ);
                 }
                 let file = options
                     .open(&path)
-                    .map_err(|_| "Cannot create dropped file")?;
+                    .map_err(|e| Failure::io("create", e))?;
                 self.created.push(Created {
                     path,
                     parent: Some(parent),
-                    metadata: file.metadata().map_err(|_| "Cannot inspect dropped file")?,
-                    pin: None,
+                    metadata: file.metadata().map_err(|e| Failure::io("create", e))?,
+                    pin: Some(file),
                 });
                 if entry.size != 0 {
-                    self.file = Some(file);
                     self.read.offset = 0;
                     self.read.length = entry.size.min(MAX_READ as u64) as u32;
                     return Ok(());
                 }
-                if direct {
-                    self.created.last_mut().ok_or("Missing dropped file")?.pin = Some(file);
-                }
+                self.current_file()?.sync_data().map_err(|e| Failure::io("sync", e))?;
             }
             self.read.index += 1;
         }
@@ -236,43 +373,46 @@ impl Receiver {
     }
 
     pub(crate) fn next_read(&self) -> Option<FileDragRead> {
-        self.file.as_ref().map(|_| self.read.clone())
+        (self.read.length != 0).then(|| self.read.clone())
     }
 
-    pub(crate) fn write(&mut self, chunk: FileDragChunk) -> Result<(), &'static str> {
-        let mut file = self.file.take().ok_or("Unexpected drop data")?;
-        if !chunk.error.is_empty()
+    fn current_file(&self) -> Result<&File, Failure> {
+        self.created.last().and_then(|item| item.pin.as_ref())
+            .ok_or_else(|| Failure::new("verify", "invalid"))
+    }
+
+    pub(super) fn write(&mut self, chunk: FileDragChunk) -> Result<(), Failure> {
+        if self.read.length == 0 || !chunk.error.is_empty()
             || chunk.request_id != self.read.request_id
             || chunk.data.len() != self.read.length as usize
         {
-            return Err("Invalid drop data");
+            return Err(Failure::new("protocol", "invalid"));
         }
-        file.write_all(&chunk.data)
-            .map_err(|_| "Cannot write dropped file")?;
+        self.current_file()?.write_all(&chunk.data)
+            .map_err(|e| Failure::io("write", e))?;
         self.read.request_id = self.read.request_id.wrapping_add(1).max(1);
         self.read.offset += self.read.length as u64;
         let remaining = self.entries[self.read.index as usize].size - self.read.offset;
         if remaining != 0 {
             self.read.length = remaining.min(MAX_READ as u64) as u32;
-            self.file = Some(file);
             return Ok(());
         }
-        file.sync_data().map_err(|_| "Cannot save dropped file")?;
-        if self.direct_guards.is_some() {
-            // Keep the inode alive so a replacement cannot reuse its identity during cleanup.
-            self.created.last_mut().ok_or("Missing dropped file")?.pin = Some(file);
-        } else {
-            drop(file);
-        }
+        self.current_file()?.sync_data().map_err(|e| Failure::io("sync", e))?;
         self.read.index += 1;
         self.advance()
     }
 
-    pub(crate) fn finish(mut self) -> Result<PathBuf, &'static str> {
-        if self.read.index as usize != self.entries.len()
-            || !(0..self.created.len()).all(|index| self.in_place(index))
-        {
-            return Err("Incomplete drop");
+    pub(super) fn finish(mut self) -> Result<PathBuf, Failure> {
+        if self.read.index as usize != self.entries.len() || self.created.len() != self.entries.len() + 1 {
+            return Err(Failure::new("verify", "invalid"));
+        }
+        // Parents precede children. Verify each exactly once, including empty files.
+        self.created[0].inspect("verify")?;
+        for (item, entry) in self.created[1..].iter().zip(self.entries.iter()) {
+            let now = item.inspect("verify")?;
+            if now.is_dir() != entry.directory || (!entry.directory && now.len() != entry.size) {
+                return Err(Failure::new("verify", "invalid"));
+            }
         }
         let folder = self.created[0].path.clone();
         self.created.clear();
@@ -282,23 +422,24 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.file.take();
         // Never recursively delete a folder: it may also contain a user's own files.
-        let first_owned = usize::from(self.direct_guards.is_some());
+        let first_owned = usize::from(self.direct);
+        let mut removed = 0;
+        let mut code = None;
         for index in (first_owned..self.created.len()).rev() {
-            if !self.in_place(index) {
+            if let Err(error) = self.in_place(index) {
+                code = error.code;
                 continue;
             }
-            let item = &mut self.created[index];
-            item.pin.take();
-            let result = if item.metadata.is_dir() {
-                fs::remove_dir(&item.path)
-            } else {
-                fs::remove_file(&item.path)
-            };
-            if let Err(err) = result {
-                hbb_common::log::trace!("Could not clean up unfinished drop: {err}");
+            match self.created[index].remove() {
+                Ok(()) => removed += 1,
+                Err(err) => code = err.code,
             }
+        }
+        let owned = self.created.len().saturating_sub(first_owned);
+        if owned > 0 {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(2), info,
+                "Session drop operation={} direction=receive stage=cleanup removed={removed}/{owned} os={code:?}", self.offer);
         }
     }
 }
@@ -307,6 +448,24 @@ impl Drop for Receiver {
 mod tests {
     use super::*;
     use base::file_drag::validate_entries;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn budget_counts_empty_items_ancestors_and_manual_upload_wrapper_before_creation() {
+        let parent = Path::new("/home/user/Downloads");
+        // 1024 - 100 in use - 64 spare - 3 pinned directories = 857 entries.
+        assert!(check_pin_budget(parent, 857, true, 1024, 100).is_ok());
+        assert!(check_pin_budget(parent, 856, false, 1024, 100).is_ok());
+        for (count, direct, open) in [(857, false, 100), (858, true, 100), (1, false, 1024)] {
+            let failure = check_pin_budget(parent, count, direct, 1024, open).unwrap_err();
+            assert_eq!(failure.end("save_error"), "save_error:target:resource");
+        }
+        for direct in [true, false] {
+            let count = base::file_drag::MAX_ENTRIES;
+            assert!(check_pin_budget(parent, count, direct, 1024, 0).is_err());
+            assert!(check_pin_budget(parent, count, direct, 8192, 100).is_ok());
+        }
+    }
 
     fn fixture(items: &[(&str, Option<u64>)]) -> (PathBuf, Vec<FileDragEntry>) {
         let entries: Vec<_> = items
@@ -380,6 +539,36 @@ mod tests {
         assert!(!parent.join("Docs/partial").exists());
         assert_eq!(fs::read(parent.join("Docs/local")).unwrap(), b"mine");
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_or_truncated_file_cannot_complete_or_delete_the_replacement() {
+        for replace in [false, true] {
+            let (parent, entries) = fixture(&[("first", Some(1)), ("last", Some(1))]);
+            let mut receiver = Receiver::direct(&parent, entries).unwrap();
+            let chunk = |request_id| FileDragChunk {
+                request_id,
+                data: vec![1].into(),
+                ..Default::default()
+            };
+            receiver.write(chunk(1)).unwrap();
+            let first = parent.join("first");
+            if replace {
+                fs::rename(&first, parent.join("moved")).unwrap();
+                fs::write(&first, [99]).unwrap();
+            } else {
+                fs::write(&first, b"").unwrap();
+            }
+            receiver.write(chunk(2)).unwrap();
+            assert_eq!(receiver.finish().unwrap_err().stage, "verify");
+            assert!(!parent.join("last").exists());
+            if replace {
+                assert_eq!(fs::read(&first).unwrap(), [99]);
+                assert_eq!(fs::read(parent.join("moved")).unwrap(), [1]);
+            }
+            fs::remove_dir_all(parent).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

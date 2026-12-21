@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/connection_settings.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -47,9 +48,7 @@ class _Binding extends Fake implements RustdeskImpl {
   @override
   String translate(
       {required String name, required String locale, dynamic hint}) {
-    if (name == 'secure-signal-enable-tip') return 'Save the key for {}.';
-    if (name == 'secure-signal-disable-tip') return 'Forget the key for {}?';
-    return name;
+    return name.replaceAll(RegExp('[{}]'), '');
   }
 }
 
@@ -91,7 +90,8 @@ void main() {
       final command = stun ? key : 'secure-signal-consent-$key';
       binding.options[contextKey] = first;
       final signal = SecureSignalSettings();
-      expect(signal.hint, 'Save the key for $scope.');
+      expect(signal.hint, isEmpty);
+      expect(signal.summary, isNot(contains(scope)));
       expect(signal.getOption(key), isFalse);
       expect(binding.writes, isEmpty);
       await signal.setOption(key, true);
@@ -145,7 +145,7 @@ void main() {
       'secure-signal-key-mismatch': 'Y',
     });
     final signal = SecureSignalSettings();
-    expect(signal.hint, contains('Check it'));
+    expect(signal.hint, contains('Check your server settings first.'));
     expect(signal.canForget, isTrue);
     for (final key in [...methods, kOptionSecureSignalPublicStun]) {
       expect(signal.canChange(key), isFalse);
@@ -165,11 +165,12 @@ void main() {
     for (final changeDuringDialog in [true, false]) {
       final response = SecureSignalSettings().forgetKey();
       await tester.pumpAndSettle();
+      expect(find.text('Forget this server key?'), findsOneWidget);
       expect(tester.widget<SelectableText>(find.byType(SelectableText)).data,
-          'Forget the key for $scope?');
+          scope);
       expect(binding.writes, isEmpty);
       if (changeDuringDialog) binding.options[contextKey] = first;
-      await tester.tap(find.text('OK'));
+      await tester.tap(find.text('Forget'));
       await tester.pump();
       await response;
       await tester.pump(const Duration(seconds: 4));
@@ -177,5 +178,64 @@ void main() {
     expect(binding.writes, [(kOptionSecureSignalEnrolled, '$tokenA|')]);
     binding.fixed.add(kOptionSecureSignalEnrolled);
     expect(SecureSignalSettings().canForget, isFalse);
+  });
+
+  testWidgets('small screens can review services before granting a single method',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 400);
+    addTearDown(tester.view.reset);
+    binding.options.addAll({
+      contextKey: first,
+      'local-ip-addr': '198.18.1.23',
+      'lan-ip-addrs': '192.168.1.2,10.0.0.8',
+    });
+    for (final invalid in ['', 'not json', '{}']) {
+      binding.options['public-stun-servers'] = invalid;
+      expect(SecureSignalSettings().publicStunServers, isEmpty);
+    }
+    binding.options['public-stun-servers'] = '["stun:one.example:1234"]';
+    binding.fixed.add(kOptionEnableIpv6Punch);
+    isTest = true;
+    await initGlobalFFI();
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      theme: MyTheme.lightTheme,
+      home: const Scaffold(),
+    ));
+    addTearDown(gFFI.dialogManager.dismissAll);
+    Future<void> tap(String title) async {
+      final target = find.text(title).last;
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    final dialog = showConnectionSettings();
+    await tester.pumpAndSettle();
+    expect(find.text('Connection address: 198.18.1.23\nLAN addresses: 192.168.1.2, 10.0.0.8'),
+        findsOneWidget);
+    expect(find.text('Enable UDP hole punching'), findsNothing);
+    await tap('Advanced settings');
+    expect(find.textContaining(scope), findsNothing);
+    expect(find.textContaining('one.example'), findsNothing);
+    final ipv6 = find.widgetWithText(SwitchListTile, 'Enable IPv6 P2P connection');
+    expect(tester.widget<SwitchListTile>(ipv6).onChanged, isNull);
+    await tap('View services');
+    expect(find.text('stun:one.example:1234'), findsOneWidget);
+    await tap('Close');
+    await tap('Allow public STUN servers');
+    expect(find.text(scope), findsOneWidget);
+    expect(find.textContaining('will also require WebRTC'), findsOneWidget);
+    await tap('Cancel');
+    expect(binding.writes, isEmpty);
+    await tap('Enable UDP hole punching');
+    expect(find.textContaining('may see your public IP address'), findsOneWidget);
+    await tap('Enable');
+    expect(binding.writes, [('secure-signal-consent-$kOptionEnableUdpPunch', '$tokenA|Y')]);
+    await tap('Close');
+    await dialog;
+    expect(tester.takeException(), isNull);
   });
 }

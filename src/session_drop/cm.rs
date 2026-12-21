@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::mpsc, time::{Duration, Instant}};
 pub(super) struct Bar {
     token: u64,
     started: Instant,
-    selection: Option<Vec<String>>,
+    selection: Option<(u64, Vec<String>)>,
 }
 
 // The general CM timestamps are process-wide caches. A missing or late reply
@@ -59,12 +59,21 @@ pub(super) fn drain_before_exit(tx: &super::UnboundedSender<Data>) {
 }
 
 pub(crate) fn session_drop(conn_id: i32, action: &str, offer: &str, paths: Vec<String>) {
-    let data = if action == "unavailable" && offer.is_empty() && paths.is_empty() {
-        Data::SessionDropUnavailable
+    let data = if action == "unavailable" && paths.is_empty() {
+        if offer.is_empty() {
+            Data::SessionDropUnavailable
+        } else if let Ok(token) = offer.parse::<u64>() {
+            if token == 0 || !offer.bytes().all(|b| b.is_ascii_digit()) { return; }
+            Data::SessionDropLocal(Action::Unavailable(token))
+        } else {
+            return;
+        }
     } else {
         match Action::from_ui(action, offer, paths) {
-            None | Some(Action::Show | Action::Save(..) | Action::Place(..)) => return,
-            Some(action) => Data::SessionDropLocal(action),
+            Some(action @ (Action::Send(_) | Action::Drag(..) | Action::Accept(..) | Action::Cancel(_))) => {
+                Data::SessionDropLocal(action)
+            }
+            _ => return,
         }
     };
     if let Some(client) = CLIENTS.read().unwrap().get(&conn_id).filter(|c| c.session_drop && c.authorized && !c.disconnected) {
@@ -125,7 +134,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 
     pub(super) fn close_session_drop(&mut self) {
         self.hide_drop_bar();
-        notify(self.conn_id, self.drop_transfer.cancel());
+        notify(self.conn_id, self.drop_transfer.interrupt("interrupted"));
     }
 
     fn can_drag_out(&self) -> bool {
@@ -163,20 +172,30 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 self.hide_drop_bar();
                 if self.bar_event(token, "drag") {
                     self.drop_bar = Some(Bar { token, started: Instant::now(), selection: None });
+                    return Ok(());
                 }
             }
+            self.stream.send(&Data::SessionDropUnavailable).await?;
         } else if self.drop_bar.as_ref().is_some_and(|b| b.token == token) {
             let Some(bar) = self.hide_drop_bar() else { return Ok(()) };
-            if phase == DropGesture::Grant && bar.started.elapsed() < Duration::from_secs(120) && self.can_drag_out() {
-                if let Some(paths) = bar.selection {
-                    let mut output = self.drop_transfer.process(Action::Send(paths)).await?;
-                    if let Some(mut frame) = output.frame.take() {
-                        if !self.can_drag_out() || !frame.has_begin() {
-                            self.close_session_drop();
-                            return Ok(());
-                        }
-                        frame.mut_begin().gesture = token;
+            if phase == DropGesture::Grant {
+                if bar.started.elapsed() >= Duration::from_secs(120) || !self.can_drag_out() {
+                    self.stream.send(&Data::SessionDropUnavailable).await?;
+                    return Ok(());
+                }
+                if let Some((id, paths)) = bar.selection {
+                    hbb_common::throttled_log!(Duration::from_secs(2), info,
+                        "Session drop operation={id} direction=send stage=grant elapsed_ms={}", bar.started.elapsed().as_millis());
+                    let mut output = self.drop_transfer.process(Action::Granted(token, id, paths)).await?;
+                    if !self.can_drag_out() {
+                        self.close_session_drop();
+                        self.stream.send(&Data::SessionDropUnavailable).await?;
+                        return Ok(());
+                    }
+                    if let Some(frame) = output.frame.take().filter(|f| f.has_begin() && f.begin().gesture == token) {
                         self.stream.send_session_drop(frame).await?;
+                    } else {
+                        self.stream.send(&Data::SessionDropUnavailable).await?;
                     }
                     notify(self.conn_id, output);
                 }
@@ -192,20 +211,39 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             let Some(client) = clients.get_mut(&self.conn_id).filter(|c| c.tx.same_channel(&self.tx)) else { return };
             if name == "keyboard" { client.keyboard = enabled; } else { client.file = enabled; }
         }
-        if !enabled { self.close_session_drop(); }
+        if !enabled {
+            self.hide_drop_bar();
+            notify(self.conn_id, self.drop_transfer.interrupt("permission_revoked"));
+        }
     }
 
     pub(super) async fn drop_action(&mut self, action: Action) -> ResultType<()> {
+        if let Action::Unavailable(token) = action {
+            let current = CLIENTS.read().unwrap().get(&self.conn_id)
+                .is_some_and(|client| self.our_client(client) && client.session_drop);
+            if current && self.drop_bar.as_ref().is_some_and(|bar| bar.token == token) {
+                self.hide_drop_bar();
+                self.stream.send(&Data::SessionDropUnavailable).await?;
+            }
+            return Ok(());
+        }
         if let Action::Drag(token, paths) = action {
             if self.can_drag_out() {
                 if let Some(bar) = &mut self.drop_bar {
                     if bar.token == token && bar.selection.is_none() && bar.started.elapsed() < Duration::from_secs(120) {
                         // Retain only the native selection until this connection confirms release.
-                        bar.selection = Some(paths);
+                        let id = hbb_common::rand::random::<u64>().max(1);
+                        hbb_common::throttled_log!(Duration::from_secs(2), info,
+                            "Session drop operation={id} direction=send stage=drop elapsed_ms={}", bar.started.elapsed().as_millis());
+                        bar.selection = Some((id, paths));
                         self.stream.send(&Data::SessionDropGesture { token, phase: DropGesture::Claim }).await?;
                     }
                 }
             }
+            return Ok(());
+        }
+        let local_selection = matches!(action, Action::Send(_));
+        if local_selection && self.drop_bar.is_some() {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -216,12 +254,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         };
         let allowed = CLIENTS.read().unwrap().get(&self.conn_id).is_some_and(|client| {
             self.our_client(client) && client.session_drop && client.file && client.keyboard
-                && (!matches!(action, Action::Send(_)) || client.session_drop_send)
+                && (!local_selection || client.session_drop_send)
         });
         let mut output = if allowed {
-            self.drop_transfer.process(action).await?
+            let mut output = self.drop_transfer.process(action).await?;
+            if local_selection {
+                if let Some(frame) = output.frame.as_mut().filter(|f| f.has_begin() && !f.begin().entries.is_empty()) {
+                    frame.mut_begin().locally_selected = true;
+                }
+            }
+            output
         } else {
-            let mut output = self.drop_transfer.cancel();
+            let mut output = self.drop_transfer.interrupt("permission_revoked");
             if let Action::Incoming(frame) = action {
                 if frame.has_begin() { output.frame = Some(cancel(frame.offer_id)); }
             }
@@ -237,7 +281,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     self.our_client(client) && client.session_drop && client.file && client.keyboard
                 });
                 output = if !current || !ipc::verified_drop_server(&self.stream) {
-                    self.drop_transfer.cancel()
+                    self.drop_transfer.interrupt("permission_revoked")
                 } else if let Some(path) = folder {
                     self.drop_transfer.process(Action::Save(offer, path)).await?
                 } else {

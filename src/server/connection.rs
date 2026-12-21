@@ -82,6 +82,9 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod lan_video;
+mod protection;
+#[cfg(windows)]
+mod privacy_local_picture;
 #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
 mod privacy_preview;
 mod session_control;
@@ -455,12 +458,9 @@ pub struct Connection<'a> {
     privacy_image: privacy_mode::screen_image::Upload,
     #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
     preview: privacy_preview::Preview,
-    // Dropping the receiver cancels the pending activation.
     #[cfg(windows)]
-    privacy_preparation: Option<(
-        String,
-        hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
-    )>,
+    local_picture: Option<privacy_local_picture::LocalPicture>,
+    protection: protection::State,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
@@ -731,7 +731,8 @@ impl Connection<'_> {
             #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
             preview: Default::default(),
             #[cfg(windows)]
-            privacy_preparation: None,
+            local_picture: None,
+            protection: Default::default(),
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
@@ -895,6 +896,7 @@ impl Connection<'_> {
             }
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+                result = conn.protection.completed() => conn.finish_protection(result),
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
                 // told to go to make room, or past the grace for its authorization. Neither
@@ -971,7 +973,7 @@ impl Connection<'_> {
                             }
                             #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
                             if !enabled && matches!(name.as_str(), "file" | "keyboard" | "privacy_mode") {
-                                conn.privacy_image = Default::default();
+                                conn.cancel_privacy_upload();
                                 #[cfg(feature = "flutter")]
                                 { conn.preview = Default::default(); }
                             }
@@ -990,6 +992,7 @@ impl Connection<'_> {
                                     conn.set_host_pointer_feedback(false);
                                 }
                                 conn.keyboard = enabled;
+                                if !enabled { conn.revoke_protection(); }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -1057,48 +1060,8 @@ impl Connection<'_> {
                                 conn.block_input = enabled;
                                 conn.send_permission(Permission::BlockInput, enabled).await;
                             } else if &name == "privacy_mode" {
-                                #[cfg(windows)]
-                                if !enabled {
-                                    conn.privacy_preparation = None;
-                                }
-                                // Keep permission state and runtime state consistent:
-                                // when revoking the permission, try to leave privacy mode first.
-                                // Otherwise we could end up in an inconsistent state where
-                                // permission looks disabled while privacy mode is still active.
-                                if !enabled && privacy_mode::is_in_privacy_mode() {
-                                    if let Some(conn_id) = privacy_mode::get_privacy_mode_conn_id() {
-                                        if conn_id == conn.inner.id() {
-                                            let impl_key =
-                                                privacy_mode::get_cur_impl_key().unwrap_or_default();
-                                            let turn_off_res =
-                                                privacy_mode::turn_off_privacy(conn_id, None);
-                                            match turn_off_res {
-                                                Some(Ok(_)) => {
-                                                    let msg_out = crate::common::make_privacy_mode_msg(
-                                                        back_notification::PrivacyModeState::PrvOffByPeer,
-                                                        impl_key.clone(),
-                                                    );
-                                                    conn.send(msg_out).await;
-                                                }
-                                                _ => {
-                                                    let msg_out = Self::turn_off_privacy_result_to_msg(
-                                                        turn_off_res,
-                                                        impl_key,
-                                                    );
-                                                    conn.send(msg_out).await;
-                                                    // Turn-off failed, so revert CM's optimistic toggle
-                                                    // and keep the previous permission value.
-                                                    conn.send_to_cm(ipc::Data::SwitchPermission {
-                                                        name: "privacy_mode".to_owned(),
-                                                        enabled: conn.privacy_mode,
-                                                    });
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
                                 conn.privacy_mode = enabled;
+                                if !enabled { conn.revoke_protection(); }
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
                             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -1114,10 +1077,13 @@ impl Connection<'_> {
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         ipc::Data::SessionDropUnavailable => {
+                            conn.end_drop_gesture();
                             if conn.supports_session_drop() && !conn.session_drop_unavailable().await { break; }
                         }
                         #[cfg(all(windows, feature = "flutter"))]
                         ipc::Data::PrivacyPreviewReply { token, image } => conn.preview_ready(token, image).await,
+                        #[cfg(windows)]
+                        ipc::Data::PrivacyLocalPictureReply { token, image } => conn.local_picture_ready(token, image),
                         #[cfg(windows)]
                         ipc::Data::FileDragFrame { frame } => conn.handle_file_drag(frame, false).await,
                         ipc::Data::RawMessage(bytes) => {
@@ -1150,33 +1116,8 @@ impl Connection<'_> {
                                 }
                             }
                         }
-                        ipc::Data::PrivacyModeState((_, state, impl_key)) => {
-                            #[cfg(windows)]
-                            {
-                                conn.privacy_image = Default::default();
-                                conn.privacy_preparation.take();
-                            }
-                            let msg_out = match state {
-                                privacy_mode::PrivacyModeState::OffSucceeded => {
-                                    crate::common::make_privacy_mode_msg(
-                                        back_notification::PrivacyModeState::PrvOffSucceeded,
-                                        impl_key,
-                                    )
-                                }
-                                privacy_mode::PrivacyModeState::OffByPeer => {
-                                    crate::common::make_privacy_mode_msg(
-                                        back_notification::PrivacyModeState::PrvOffByPeer,
-                                        impl_key,
-                                    )
-                                }
-                                privacy_mode::PrivacyModeState::OffUnknown => {
-                                     crate::common::make_privacy_mode_msg(
-                                        back_notification::PrivacyModeState::PrvOffUnknown,
-                                        impl_key,
-                                    )
-                                }
-                            };
-                            conn.send(msg_out).await;
+                        ipc::Data::PrivacyModeState((owner, state, key)) => {
+                            if owner == id || owner == 0 { conn.protection_ended(state, key); }
                         }
                         #[cfg(windows)]
                         ipc::Data::DataPortableService(ipc::DataPortableService::RequestStart) => {
@@ -1394,16 +1335,8 @@ impl Connection<'_> {
                     match data {
                         #[cfg(all(target_os = "linux", feature = "flutter"))]
                         ipc::Data::PrivacyPreviewReply { token, image } => conn.preview_ready(token, image).await,
-                        #[cfg(all(target_os = "linux", feature = "flutter"))]
                         ipc::Data::PrivacyModeState((owner, state, key)) => {
-                            if owner == id && privacy_mode::get_privacy_mode_conn_id() != Some(id) {
-                                conn.privacy_image = Default::default();
-                                let state = match state {
-                                    privacy_mode::PrivacyModeState::OffByPeer => back_notification::PrivacyModeState::PrvOffByPeer,
-                                    _ => back_notification::PrivacyModeState::PrvOffUnknown,
-                                };
-                                conn.send(crate::common::make_privacy_mode_msg(state, key)).await;
-                            }
+                            if owner == id { conn.protection_ended(state, key); }
                         }
                         ipc::Data::EndRemoteControl(ready) => {
                             if ready.is_closed() { continue; }
@@ -1457,17 +1390,6 @@ impl Connection<'_> {
                             conn.on_close("privacy mode", false).await;
                             break;
                         }
-                        #[cfg(windows)]
-                        ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
-                            if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
-                                conn.privacy_image = Default::default();
-                                conn.privacy_preparation = None;
-                                conn.send(crate::common::make_privacy_mode_msg(
-                                    back_notification::PrivacyModeState::PrvOffUnknown,
-                                    impl_key,
-                                )).await;
-                            }
-                        }
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
                             if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
@@ -1499,11 +1421,7 @@ impl Connection<'_> {
                     conn.portable_check();
                     #[cfg(all(any(windows, target_os = "linux"), feature = "flutter"))]
                     conn.preview.expire();
-                    #[cfg(windows)]
-                    if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
-                        let impl_key = impl_key.clone();
-                        conn.turn_on_privacy(impl_key).await;
-                    }
+                    conn.drive_protection();
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -1578,9 +1496,9 @@ impl Connection<'_> {
             let inherited = conn.inherited_privacy.take().is_some_and(|p| p.lock_on_failure);
             conn.host_lock.leave(handed_off, inherited, id, conn.controller_lock_requested).await;
         }
-        if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
-            if video_privacy_conn_id == id {
-                let _ = Self::turn_off_privacy_to_msg(id, String::new());
+        if privacy_mode::get_privacy_mode_conn_id() == Some(id) {
+            if let Err(err) = tokio::task::spawn_blocking(move || protection::release(id)).await {
+                log::error!("Privacy cleanup worker failed: {err}");
             }
         }
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
@@ -2244,6 +2162,8 @@ impl Connection<'_> {
         if self.authorized {
             return true;
         }
+        #[cfg(windows)]
+        let authorization_started = Instant::now();
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -2315,6 +2235,14 @@ impl Connection<'_> {
             self.stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
             return self.send_control_status(true).await;
         }
+        #[cfg(windows)]
+        hbb_common::throttled_log!(
+            Duration::from_secs(1),
+            debug,
+            "Windows login #{} stage=authorization_checks elapsed={:?}",
+            self.inner.id(),
+            authorization_started.elapsed()
+        );
         self.finish_authorization().await
     }
 
@@ -2331,6 +2259,8 @@ impl Connection<'_> {
     }
 
     async fn finish_authorization(&mut self) -> bool {
+        #[cfg(windows)]
+        let mut login_stage = crate::platform::windows::login_stage_timer(self.inner.id());
         #[cfg(all(target_os = "linux", feature = "flutter"))]
         if self.lr.union.is_none() && privacy_mode::linux::guest_desktop()
             && (self.requires_desktop_admission() || self.options_in_login.as_ref().is_some_and(|o| {
@@ -2391,8 +2321,12 @@ impl Connection<'_> {
             audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
         }
         self.post_conn_audit(audit);
+        #[cfg(windows)]
+        login_stage("registration");
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
+        #[cfg(windows)]
+        login_stage("active_user");
         let mut res = LoginResponse::new();
         let mut pi = PeerInfo {
             username: username.clone(),
@@ -2441,6 +2375,7 @@ impl Connection<'_> {
         }
         #[cfg(target_os = "windows")]
         {
+            login_stage("host_info");
             platform_additions.insert("host_pointer_feedback".into(), json!(true));
             if self.supports_file_drag() {
                 platform_additions.insert("windows_file_drop_v1".into(), json!(true));
@@ -2452,7 +2387,9 @@ impl Connection<'_> {
             if crate::platform::is_installed() {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
             }
+            login_stage("display_capabilities");
             let modes = privacy_mode::get_supported_privacy_mode_impl();
+            login_stage("privacy_capabilities");
             if self.is_authed_remote_conn() && !modes.is_empty() {
                 platform_additions.insert("privacy_input_guard".into(), json!(true));
             }
@@ -2507,10 +2444,14 @@ impl Connection<'_> {
         if self.is_authed_remote_conn() && self.supports_control() {
             platform_additions.insert("session_control".into(), json!(true));
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.is_authed_remote_conn() && self.lr.restore_privacy.is_some() {
+            platform_additions.insert("privacy_status".into(), json!(true));
+        }
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         if self.supports_session_drop() {
             platform_additions.insert("session_drop".into(), json!(true));
-            if self.lr.desktop_drop {
+            if self.lr.desktop_drop || self.lr.desktop_drop_target {
                 platform_additions.insert("desktop_drop".into(), json!(true));
                 #[cfg(target_os = "linux")]
                 if crate::session_drop::supports_placement() {
@@ -2519,6 +2460,9 @@ impl Connection<'_> {
             }
             if self.supports_session_drop_show() {
                 platform_additions.insert("session_drop_show".into(), json!(true));
+                if self.lr.session_drop_explicit {
+                    platform_additions.insert("session_drop_explicit".into(), json!(true));
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -2616,13 +2560,18 @@ impl Connection<'_> {
         #[allow(unused_mut)]
         let mut wait_session_id_confirm = false;
         #[cfg(windows)]
+        login_stage("peer_features");
+        #[cfg(windows)]
         if !self.terminal {
             self.handle_windows_specific_session(&mut pi, &mut wait_session_id_confirm);
+            login_stage("sessions");
         }
         if self.file_transfer.is_some() || self.terminal {
             res.set_peer_info(pi);
         } else if self.view_camera {
             let supported_encoding = scrap::codec::Encoder::supported_encoding();
+            #[cfg(windows)]
+            login_stage("camera_encoding");
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
@@ -2664,12 +2613,16 @@ impl Connection<'_> {
             self.update_codec_on_login();
         } else {
             let supported_encoding = scrap::codec::Encoder::supported_encoding();
+            #[cfg(windows)]
+            login_stage("encoding");
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
             let select_screen_msg = super::display_service::is_inited_msg();
 
-            try_activate_screen();
+            if !self.wants_login_protection() {
+                try_activate_screen();
+            }
 
             let displays_on_login = match select_screen_msg {
                 Some(msg_out) => {
@@ -2680,6 +2633,8 @@ impl Connection<'_> {
                 }
                 None => super::display_service::update_get_sync_displays_on_login().await,
             };
+            #[cfg(windows)]
+            login_stage("displays");
             match displays_on_login {
                 Err(err) => {
                     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -2725,6 +2680,8 @@ impl Connection<'_> {
                 }
             }
             self.on_remote_authorized();
+            #[cfg(windows)]
+            login_stage("remote_setup");
         }
         // Do not replace a trusted-device credential before desktop admission succeeds.
         let defer_enrollment = cfg!(any(windows, target_os = "linux", target_os = "macos"))
@@ -2804,7 +2761,15 @@ impl Connection<'_> {
             }
             res.mut_peer_info().suppress_auto_login = self.host_lock.suppress_auto_login();
         }
+        // Do not change the desktop before lock-on-connect and trusted-device
+        // rechecks have passed. Session selection still defers to subscription.
+        #[cfg(windows)]
+        if res.has_peer_info() && !wait_session_id_confirm && self.inherited_privacy.is_none() {
+            self.schedule_login_privacy();
+        }
         let control = res.has_peer_info() && self.is_authed_remote_conn() && self.supports_control();
+        #[cfg(windows)]
+        login_stage("route_and_admission");
         if control {
             let info = res.mut_peer_info();
             info.other_remote_sessions = AUTHED_CONNS.lock().unwrap().iter()
@@ -2963,11 +2928,14 @@ impl Connection<'_> {
                 if self.admit_remote(|conn| s.add_monitor_connection(conn.inner.clone(), &noperms, conn.display_idx)).is_none() {
                     return false;
                 }
+                drop(s);
+                self.resume_inherited_protection();
                 self.inherited_privacy = None;
             } else if self.inherited_privacy.is_some() {
                 return false;
             }
             self.services_subed = true;
+            self.schedule_login_privacy();
         }
         true
     }
@@ -3027,7 +2995,7 @@ impl Connection<'_> {
     #[cfg(windows)]
     fn supports_file_drag(&self) -> bool {
         self.authorized && self.is_authed_remote_conn() && self.stream.is_secured()
-            && (self.lr.my_platform == "Windows" || (self.lr.desktop_drop && self.lr.my_platform == "Linux"))
+            && (self.lr.my_platform == "Windows" || ((self.lr.desktop_drop || self.lr.desktop_drop_target) && self.lr.my_platform == "Linux"))
     }
 
     #[cfg(windows)]
@@ -3672,10 +3640,22 @@ impl Connection<'_> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
+            #[cfg(all(windows, feature = "flutter"))]
+            let conn_id = self.inner.id();
             tokio::spawn(async move {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
-                if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
+                if let Err(err) = start_ipc(
+                    p.rx_to_cm,
+                    p.tx_from_cm,
+                    #[cfg(all(windows, feature = "flutter"))]
+                    conn_id,
+                )
+                .await
+                {
+                    #[cfg(all(windows, feature = "flutter"))]
+                    log::warn!("ipc to connection manager exit: conn_id={conn_id}, {err}");
+                    #[cfg(not(all(windows, feature = "flutter")))]
                     log::warn!("ipc to connection manager exit: {}", err);
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
@@ -4031,6 +4011,10 @@ impl Connection<'_> {
                 #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                 Some(message::Union::SessionDropShow(true)) if self.supports_session_drop() => {
                     return self.show_session_drop().await;
+                }
+                #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
+                Some(message::Union::SessionDropShow(false)) if self.lr.session_drop_explicit => {
+                    self.end_drop_gesture();
                 }
                 #[cfg(windows)]
                 Some(message::Union::FileDrag(f)) => self.handle_file_drag(f, true).await,
@@ -5692,12 +5676,7 @@ impl Connection<'_> {
     }
 
     async fn toggle_privacy_mode(&mut self, t: TogglePrivacyMode) {
-        if t.on {
-            self.turn_on_privacy_with_image(t.impl_key, t.image_pending, t.request_id)
-                .await;
-        } else {
-            self.turn_off_privacy(t.impl_key).await;
-        }
+        self.request_protection(t, false);
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5953,6 +5932,7 @@ impl Connection<'_> {
                     self.set_host_pointer_feedback(false);
                 }
                 self.disable_keyboard = q == BoolOption::Yes;
+                if self.disable_keyboard { self.revoke_protection(); }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5989,10 +5969,10 @@ impl Connection<'_> {
                 if self.keyboard {
                     match q {
                         BoolOption::Yes => {
-                            self.turn_on_privacy("".to_owned()).await;
+                            self.request_protection(TogglePrivacyMode { on: true, ..Default::default() }, !self.services_subed);
                         }
                         BoolOption::No => {
-                            self.turn_off_privacy("".to_owned()).await;
+                            self.request_protection(TogglePrivacyMode::default(), false);
                         }
                         _ => {}
                     }
@@ -6075,35 +6055,6 @@ impl Connection<'_> {
         }
     }
 
-    // Return while pending instead of awaiting here: the connection must keep
-    // processing remote input and video while its timer polls for completion.
-    #[cfg(windows)]
-    fn poll_privacy_preparation(
-        &mut self,
-        impl_key: &str,
-    ) -> ResultType<std::task::Poll<Option<u32>>> {
-        use hbb_common::tokio::sync::oneshot::error::TryRecvError;
-        use std::task::Poll;
-        if matches!(&self.privacy_preparation, Some((key, _)) if key != impl_key) {
-            self.privacy_preparation = None;
-        }
-        if let Some((_, receiver)) = self.privacy_preparation.as_mut() {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return Ok(Poll::Pending),
-                Err(error) => Err(error.into()),
-            };
-            self.privacy_preparation = None;
-            return result.map(Poll::Ready);
-        }
-        self.privacy_preparation = privacy_mode::prepare_virtual_display(impl_key, self.inner.id)?
-            .map(|receiver| (impl_key.to_owned(), receiver));
-        Ok(if self.privacy_preparation.is_some() {
-            Poll::Pending
-        } else {
-            Poll::Ready(None)
-        })
-    }
 
     #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     async fn handle_privacy_screen_image(&mut self, chunk: PrivacyScreenImage) {
@@ -6118,7 +6069,8 @@ impl Connection<'_> {
         }
         let conn_id = self.inner.id();
         #[cfg(windows)]
-        let active = privacy_mode::image_broker_pid(conn_id).is_some();
+        let active = privacy_mode::get_privacy_mode_conn_id() == Some(conn_id)
+            && privacy_mode::image_broker_pid(conn_id).is_some();
         #[cfg(target_os = "linux")]
         let active = self.stream.is_secured() && privacy_mode::get_privacy_mode_conn_id() == Some(conn_id);
         // Like file drop, one-way transfer permits uploads, independent of clipboard sync.
@@ -6128,18 +6080,12 @@ impl Connection<'_> {
             && self.privacy_mode
             && self.file
             && active;
-        let result = match self.privacy_image.receive(&chunk, permitted) {
+        let result: Result<(), &'static str> = match self.privacy_image.receive(&chunk, permitted) {
             Ok(None) => return,
             Err(error) => Err(error),
-            // Await delivery so an earlier refresh cannot overtake a reset or newer image.
-            Ok(Some(payload)) => tokio::task::spawn_blocking(move || {
-                #[cfg(target_os = "linux")]
-                return privacy_mode::linux::send_screen_image(conn_id, &payload);
-                #[cfg(windows)]
-                privacy_mode::win_topmost_window::send_screen_image(conn_id, &payload)
-            })
-            .await
-            .unwrap_or(Err("Privacy screen image delivery failed")),
+            Ok(Some(payload)) => {
+                return self.deliver_picture(chunk.id, payload);
+            }
         };
         let mut msg = Message::new();
         msg.set_privacy_screen_image(PrivacyScreenImage {
@@ -6151,234 +6097,12 @@ impl Connection<'_> {
         self.send(msg).await;
     }
 
-    async fn turn_on_privacy(&mut self, impl_key: String) {
-        self.turn_on_privacy_with_image(impl_key, false, 0).await;
-    }
-
-    async fn turn_on_privacy_with_image(&mut self, impl_key: String, _image_pending: bool, _request_id: u64) {
-        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
-        {
-            self.privacy_image = Default::default();
-        }
-        #[cfg(all(target_os = "linux", feature = "flutter"))]
-        if privacy_mode::linux::guest_desktop()
-            && (!self.services_subed || !self.peer_keyboard_enabled() || self.lock_after_session_end)
-        {
-            self.send(crate::common::make_privacy_mode_msg(
-                back_notification::PrivacyModeState::PrvOnFailedDenied, impl_key,
-            )).await;
-            return;
-        }
-        if !self.is_authed_remote_conn() || !self.privacy_mode {
-            #[cfg(windows)]
-            self.privacy_preparation.take();
-            let msg_out = crate::common::make_privacy_mode_msg(
-                back_notification::PrivacyModeState::PrvOnFailedDenied,
-                impl_key,
-            );
-            self.send(msg_out).await;
-            return;
-        }
-
-        #[cfg(windows)]
-        let prepared_display = match self.poll_privacy_preparation(&impl_key) {
-            Ok(std::task::Poll::Pending) => return,
-            Ok(std::task::Poll::Ready(display)) => display,
-            Err(error) => {
-                const LOG_INTERVAL: Duration = Duration::from_secs(1);
-                hbb_common::throttled_log!(
-                    LOG_INTERVAL,
-                    error,
-                    "Failed to prepare privacy mode: {}",
-                    error
-                );
-                self.send(crate::common::make_privacy_mode_msg_with_details(
-                    back_notification::PrivacyModeState::PrvOnFailed,
-                    error.to_string(),
-                    impl_key,
-                ))
-                .await;
-                return;
-            }
-        };
-
-        let msg_out = if !privacy_mode::is_privacy_mode_supported() {
-            crate::common::make_privacy_mode_msg_with_details(
-                back_notification::PrivacyModeState::PrvNotSupported,
-                "Unsupported. 1 Multi-screen is not supported. 2 Please confirm the license is activated.".to_string(),
-                impl_key,
-            )
-        } else {
-            let is_pre_privacy_on = privacy_mode::is_in_privacy_mode();
-            let pre_impl_key = privacy_mode::get_cur_impl_key();
-
-            if is_pre_privacy_on {
-                if let Some(pre_impl_key) = pre_impl_key {
-                    if !privacy_mode::is_current_privacy_mode_impl(&pre_impl_key) {
-                        let off_msg = crate::common::make_privacy_mode_msg(
-                            back_notification::PrivacyModeState::PrvOffSucceeded,
-                            pre_impl_key,
-                        );
-                        self.send(off_msg).await;
-                    }
-                }
-            }
-
-            #[cfg(windows)]
-            let image_pending =
-                _image_pending && self.services_subed && self.peer_keyboard_enabled() && self.file;
-            let turn_on_res = privacy_mode::turn_on_privacy(
-                &impl_key,
-                self.inner.id,
-                #[cfg(windows)]
-                prepared_display,
-                #[cfg(windows)]
-                image_pending,
-            )
-            .await;
-            match turn_on_res {
-                Some(Ok(res)) => {
-                    if res {
-                        let err_msg = privacy_mode::check_privacy_mode_err(
-                            self.inner.id,
-                            self.display_idx,
-                            5_000,
-                        );
-                        if err_msg.is_empty() {
-                            match privacy_mode::close_other_remote_connections_for_privacy(
-                                self.inner.id,
-                            ) {
-                                Some(active_impl_key) => crate::common::make_privacy_mode_msg(
-                                    back_notification::PrivacyModeState::PrvOnSucceeded,
-                                    active_impl_key,
-                                ),
-                                None => crate::common::make_privacy_mode_msg(
-                                    back_notification::PrivacyModeState::PrvOnFailed,
-                                    impl_key,
-                                ),
-                            }
-                        } else {
-                            log::error!(
-                                "Check privacy mode failed: {}, turn off privacy mode.",
-                                &err_msg
-                            );
-                            let _ = Self::turn_off_privacy_to_msg(self.inner.id, String::new());
-                            crate::common::make_privacy_mode_msg_with_details(
-                                back_notification::PrivacyModeState::PrvOnFailed,
-                                err_msg,
-                                impl_key,
-                            )
-                        }
-                    } else {
-                        crate::common::make_privacy_mode_msg(
-                            back_notification::PrivacyModeState::PrvOnFailed,
-                            impl_key,
-                        )
-                    }
-                }
-                Some(Err(e)) => {
-                    hbb_common::throttled_log!(Duration::from_secs(5), error, "Failed to turn on privacy mode. {}", e);
-                    #[cfg(windows)]
-                    if _request_id != 0 && !is_pre_privacy_on && !privacy_mode::is_in_privacy_mode()
-                        && privacy_mode::win_topmost_window::retryable_open_error(&e)
-                    {
-                        let mut reply = crate::common::make_privacy_mode_msg_with_details(
-                            back_notification::PrivacyModeState::PrvOnFailed,
-                            "The remote desktop is still getting ready. Please try privacy mode again.".into(),
-                            impl_key,
-                        );
-                        reply.mut_misc().mut_back_notification().privacy_request_id = _request_id;
-                        self.send(reply).await;
-                        return;
-                    }
-                    if privacy_mode::is_in_privacy_mode() {
-                        // Use this connection's ID so a failed request cannot disable another
-                        // connection's privacy mode: INVALID_PRIVACY_MODE_CONN_ID would bypass
-                        // the ownership check (see `check_off_conn_id`).
-                        let _ = Self::turn_off_privacy_to_msg(self.inner.id, String::new());
-                    }
-                    crate::common::make_privacy_mode_msg_with_details(
-                        back_notification::PrivacyModeState::PrvOnFailed,
-                        e.to_string(),
-                        impl_key,
-                    )
-                }
-                None => crate::common::make_privacy_mode_msg_with_details(
-                    back_notification::PrivacyModeState::PrvOffFailed,
-                    "Not supported".to_string(),
-                    impl_key,
-                ),
-            }
-        };
-        self.send(msg_out).await;
-    }
-
-    async fn turn_off_privacy(&mut self, impl_key: String) {
-        #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
-        {
-            self.privacy_image = Default::default();
-        }
-        #[cfg(windows)]
-        if self.privacy_preparation.take().is_some() && !privacy_mode::is_in_privacy_mode() {
-            // The worker cleans up preparation. Restoring an inactive Mode 2 here
-            // would unplug all virtual displays and race that cleanup.
-            self.send(crate::common::make_privacy_mode_msg(
-                back_notification::PrivacyModeState::PrvOffSucceeded,
-                impl_key,
-            ))
-            .await;
-            return;
-        }
-        let msg_out = if !privacy_mode::is_privacy_mode_supported() {
-            crate::common::make_privacy_mode_msg_with_details(
-                back_notification::PrivacyModeState::PrvNotSupported,
-                // This error message is used for magnifier. It is ok to use it here.
-                "Unsupported. 1 Multi-screen is not supported. 2 Please confirm the license is activated.".to_string(),
-                impl_key,
-            )
-        } else {
-            Self::turn_off_privacy_to_msg(self.inner.id, impl_key)
-        };
-        self.send(msg_out).await;
-    }
-
-    pub fn turn_off_privacy_to_msg(_conn_id: i32, impl_key: String) -> Message {
-        Self::turn_off_privacy_result_to_msg(
-            privacy_mode::turn_off_privacy(_conn_id, None),
-            impl_key,
-        )
-    }
-
-    fn turn_off_privacy_result_to_msg(
-        turn_off_res: Option<hbb_common::ResultType<()>>,
-        impl_key: String,
-    ) -> Message {
-        match turn_off_res {
-            Some(Ok(_)) => crate::common::make_privacy_mode_msg(
-                back_notification::PrivacyModeState::PrvOffSucceeded,
-                impl_key,
-            ),
-            Some(Err(e)) => {
-                log::error!("Failed to turn off privacy mode {}", e);
-                crate::common::make_privacy_mode_msg_with_details(
-                    back_notification::PrivacyModeState::PrvOffFailed,
-                    e.to_string(),
-                    impl_key,
-                )
-            }
-            None => crate::common::make_privacy_mode_msg_with_details(
-                back_notification::PrivacyModeState::PrvOffFailed,
-                "Not supported".to_string(),
-                impl_key,
-            ),
-        }
-    }
-
     async fn on_close(&mut self, reason: &str, lock: bool) {
         if self.closed {
             return;
         }
         self.closed = true;
+        self.cancel_protection_work();
         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
         self.end_drop_gesture();
         #[cfg(windows)]
@@ -6387,7 +6111,6 @@ impl Connection<'_> {
             self.revoke_queued_input();
             self.set_host_pointer_feedback(false);
             self.privacy_image = Default::default();
-            self.privacy_preparation.take();
         }
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
@@ -7491,6 +7214,7 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 async fn start_ipc(
     mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+    #[cfg(all(windows, feature = "flutter"))] conn_id: i32,
 ) -> ResultType<()> {
     use hbb_common::anyhow::anyhow;
 
@@ -7553,6 +7277,11 @@ async fn start_ipc(
     }
 
     let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    #[cfg(all(windows, feature = "flutter"))]
+    let mut awaiting_login = {
+        log::debug!("CM pipe connected: conn_id={conn_id}");
+        Some(Instant::now())
+    };
     #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     let mut file_cm = false;
     loop {
@@ -7587,6 +7316,12 @@ async fn start_ipc(
                                 if !file_cm { bail!("Unverified privacy preview CM"); }
                                 let image = stream.next_privacy_preview().await?;
                                 tx_from_cm.send(Data::PrivacyPreviewReply { token, image })?;
+                            }
+                            #[cfg(windows)]
+                            Data::PrivacyLocalPictureReply { token, .. } => {
+                                let image = stream.next_privacy_preview().await?;
+                                let image = if ipc::verified_file_cm(&stream) { image } else { vec![255].into() };
+                                tx_from_cm.send(Data::PrivacyLocalPictureReply { token, image })?;
                             }
                             #[cfg(windows)]
                             ipc::Data::FileDragFrame { .. } => {
@@ -7633,6 +7368,15 @@ async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        #[cfg(windows)]
+                        if let Data::PrivacyLocalPictureRequest(token) = data {
+                            if ipc::verified_file_cm(&stream) {
+                                stream.send(&Data::PrivacyLocalPictureRequest(token)).await?;
+                            } else {
+                                tx_from_cm.send(Data::PrivacyLocalPictureReply { token, image: vec![255].into() })?;
+                            }
+                            continue;
+                        }
                         #[cfg(all(windows, feature = "flutter"))]
                         if let Data::PrivacyPreviewRequest(token) = data {
                             if !file_cm { file_cm = ipc::verified_file_cm(&stream); }
@@ -7649,7 +7393,12 @@ async fn start_ipc(
                             if !file_cm { continue; }
                         }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
-                        if !file_cm && matches!(data, Data::SessionDropGesture { .. }) { continue; }
+                        if !file_cm && matches!(data, Data::SessionDropGesture { .. }) {
+                            if matches!(data, Data::SessionDropGesture { phase: ipc::DropGesture::Show, .. }) {
+                                tx_from_cm.send(Data::SessionDropUnavailable)?;
+                            }
+                            continue;
+                        }
                         #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
                         if !file_cm && matches!(data, Data::SessionDropShow) {
                             tx_from_cm.send(Data::SessionDropUnavailable)?;
@@ -7683,9 +7432,15 @@ async fn start_ipc(
                             data,
                             compressed}) = data {
                                 stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
-                                stream.send_raw(data).await?;
+                            stream.send_raw(data).await?;
                         } else {
                             stream.send(&data).await?;
+                            #[cfg(all(windows, feature = "flutter"))]
+                            if matches!(data, Data::Login { .. }) {
+                                if let Some(start) = awaiting_login.take() {
+                                    log::debug!("CM login written: conn_id={conn_id}, elapsed_ms={}", start.elapsed().as_millis());
+                                }
+                            }
                         }
                     }
                     None => {

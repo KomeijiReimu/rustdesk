@@ -1696,6 +1696,35 @@ class SecureSignalSettings {
 
   bool get canForget => scope.isNotEmpty && enrolled && !_locked;
 
+  String get summary {
+    if (_keyMismatch) return translate('Check the server key');
+    if (_relayOnly) return translate('Always connect via relay');
+    final enabled = [
+      if (mainGetLocalBoolOptionSync(kOptionEnableTcpPunch)) 'TCP',
+      if (getOption(kOptionEnableUdpPunch)) 'UDP',
+      if (getOption(kOptionEnableIpv6Punch)) 'IPv6',
+      if (getOption(kOptionEnableWebrtc)) 'WebRTC',
+    ];
+    return enabled.isEmpty
+        ? translate('No direct connection options selected')
+        : translate('Direct connection options: {${enabled.join(', ')}}');
+  }
+
+  List<String> get publicStunServers {
+    if (isWeb || _hidden || scope.isEmpty) return const [];
+    final raw = bind.mainGetOptionSync(key: 'public-stun-servers');
+    if (raw.isEmpty) return const [];
+    try {
+      final servers = jsonDecode(raw);
+      if (servers is List) {
+        return servers.whereType<String>().where((s) => s.isNotEmpty).toList();
+      }
+    } on FormatException {
+      return const [];
+    }
+    return const [];
+  }
+
   bool canChange(String key) {
     final method = _isSecureSignalMethod(key);
     if (!method && key != kOptionSecureSignalPublicStun) return false;
@@ -1712,7 +1741,7 @@ class SecureSignalSettings {
     if (isWeb || _hidden) return '';
     if (_keyMismatch) {
       return translate(
-          'The server key has changed or is missing. Check it before forgetting the trusted key.');
+          'The server key has changed or is missing. Check your server settings first.');
     }
     if (scope.isEmpty) {
       if (_context.isEmpty &&
@@ -1722,8 +1751,7 @@ class SecureSignalSettings {
       return translate(
           'Authenticated direct connections require a supported server and a trusted server key.');
     }
-    if (_relayOnly) return translate('Always connect via relay');
-    return translate('secure-signal-enable-tip').replaceFirst('{}', scope);
+    return '';
   }
 
   bool getOption(String key) {
@@ -1759,12 +1787,24 @@ class SecureSignalSettings {
     if (!canForget || !_checkContext()) return;
     final confirmed = await gFFI.dialogManager.show<bool>(
       (setState, close, context) => CustomAlertDialog(
-        title: Text(translate('Forget trusted server key')),
-        content: SelectableText(
-            translate('secure-signal-disable-tip').replaceFirst('{}', scope)),
+        title: Text(translate('Forget this server key?')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SelectableText(scope),
+            const SizedBox(height: 12),
+            Text(translate('This revokes permission for direct UDP, IPv6 and WebRTC '
+                'connections over the internet and for public STUN. RustDesk will '
+                'stop checking for changes to the server key.')),
+            const SizedBox(height: 8),
+            Text(translate('LAN connections will use the previous settings. '
+                'Regular TCP connections are unaffected.')),
+          ],
+        ),
         actions: [
           dialogButton('Cancel', onPressed: close, isOutline: true),
-          dialogButton('OK', onPressed: () => close(true)),
+          dialogButton('Forget', onPressed: () => close(true)),
         ],
         onCancel: close,
       ),
@@ -4378,10 +4418,7 @@ String getConnectionText(bool secure, bool direct, String streamType) {
   } else {
     connectionText = translate("Relayed and unencrypted connection");
   }
-  if (streamType == 'Relay') {
-    streamType = 'TCP';
-  }
-  if (streamType.isEmpty) {
+  if (streamType.isEmpty || streamType == 'Relay') {
     return connectionText;
   } else {
     return '$connectionText ($streamType)';

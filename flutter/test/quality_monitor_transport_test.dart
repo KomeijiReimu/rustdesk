@@ -75,7 +75,7 @@ void main() {
     expect(find.textContaining('Connection'), findsNothing);
 
     for (final (direct, stream, label) in const [
-      (false, 'Relay', 'Relay Connection · TCP'),
+      (false, 'Relay', 'Relay Connection'),
       (false, 'Relay/TCP', 'Relay Connection · TCP'),
       (false, 'Relay/WebSocket', 'Relay Connection · WebSocket'),
       (true, 'LAN/TCP', 'Direct Connection · LAN/TCP'),
@@ -176,8 +176,7 @@ void main() {
     final cache =
         CachedPeerData.fromString(source.ffiModel.cachedPeerData.toString())!;
     await display.ffiModel.handleCachedPeerData(cache, 'peer');
-    expect(display.qualityMonitorModel.connectionLabels,
-        ['Relay Connection', 'TCP']);
+    expect(display.qualityMonitorModel.connectionLabels, ['Relay Connection']);
     display.ffiModel.setConnectionType('peer', true, true, 'LAN/WebRTC');
     await display.ffiModel.handleCachedPeerData(cache, 'peer');
     expect(display.qualityMonitorModel.connectionLabels,

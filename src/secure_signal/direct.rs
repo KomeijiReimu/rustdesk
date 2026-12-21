@@ -1,5 +1,5 @@
 use super::{pair, receive, wan_route, Pair, MAX_CANDIDATES, MAX_CANDIDATE_BYTES};
-use crate::kcp_stream::KcpStream;
+use crate::{client::routes::Kind as RouteKind, kcp_stream::KcpStream};
 use hbb_common::{
     anyhow::{anyhow, ensure, Context},
     bail,
@@ -103,8 +103,10 @@ pub(crate) async fn connect<T: Send + Sync + 'static>(
                 });
                 out.send(msg).map_err(|_| anyhow!("KCP signaling closed"))?;
                 let remote = receiver.await?;
-                let (guard, stream) =
-                    super::kcp::establish(socket, local, remote, secret, host).await?;
+                RouteKind::method(family).pending();
+                let result = super::kcp::establish(socket, local, remote, secret, host).await;
+                RouteKind::method(family).outcome(result.is_ok());
+                let (guard, stream) = result?;
                 candidate((stream, Some(guard), family), host).await
             }
             .boxed(),
@@ -252,7 +254,12 @@ async fn web_rtc<T: Send + 'static>(
     let session = channel.session_key();
     ensure!(!session.is_empty(), "Missing ICE session");
     let mut waiter = channel.clone();
-    let connected = waiter.wait_connected(CONNECT_TIMEOUT);
+    RouteKind::DirectWebrtc.pending();
+    let connected = waiter.wait_connected(CONNECT_TIMEOUT).inspect(|result| {
+        if result.is_err() {
+            RouteKind::DirectWebrtc.outcome(false);
+        }
+    });
     tokio::pin!(connected);
     let mut sent = 0;
     loop {
@@ -279,6 +286,7 @@ async fn web_rtc<T: Send + 'static>(
         }
     }
     channel.check_wan_pair().await?;
+    RouteKind::DirectWebrtc.outcome(true);
     pending.1.take();
     Ok(Stream::WebRTC(channel))
 }

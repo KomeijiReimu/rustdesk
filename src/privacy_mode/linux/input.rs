@@ -145,7 +145,7 @@ impl Input {
         }
         ensure!(
             xtest_pointer && xtest_keyboard && local_pointer && !exit_keys.is_empty(),
-            "Incomplete XInput protection or unavailable Ctrl+P"
+            "Incomplete XInput protection or unavailable Ctrl+Shift+P"
         );
         let mut input = Self {
             conn,
@@ -181,7 +181,7 @@ impl Input {
                 Event::XinputKeyPress(e)
                     if e.response_type & 0x80 == 0
                         && e.deviceid == e.sourceid
-                        && e.mods.base == u32::from(ModMask::CONTROL)
+                        && e.mods.base == u32::from(ModMask::CONTROL | ModMask::SHIFT)
                         && self.exit_keys.contains(&(e.deviceid, e.detail)) =>
                 {
                     return Ok(true)
@@ -202,7 +202,9 @@ fn exit_key(conn: &RustConnection, d: &XIDeviceInfo) -> ResultType<Option<(Devic
         .reply()?
         .keymaps;
     let width = modifiers.len() / 8;
-    if !modifiers[2 * width..3 * width].iter().any(|&key| key != 0) {
+    if !modifiers[2 * width..3 * width].iter().any(|&key| key != 0)
+        || !modifiers[..width].iter().any(|&key| key != 0)
+    {
         return Ok(None);
     }
     let first = conn.setup().min_keycode;

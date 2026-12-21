@@ -140,6 +140,7 @@ void main() {
     showPrivacyScreenImageDialog(ffi: window);
     await settle(tester);
     expect(find.text(remote), findsOneWidget);
+    expect(find.textContaining('Ctrl+P'), findsOneWidget);
     expect(find.text('Restore default'), findsNothing);
     await tester.tap(find.text('Contain'));
     await tester.pump();
@@ -183,6 +184,7 @@ void main() {
     tester.view.physicalSize = const Size(412, 892);
     window.ffiModel.pi
       ..platform = kPeerPlatformLinux
+      ..platformAdditions['privacy_status'] = true
       ..platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl] = const [
         [kPrivacyModeImplLinux, 'Privacy mode']
       ];
@@ -194,6 +196,7 @@ void main() {
     showPrivacyScreenImageDialog(ffi: window);
     await settle(tester);
     expect(find.text(remote), findsOneWidget);
+    expect(find.textContaining('Ctrl+Shift+P'), findsOneWidget);
     expect(find.text('Choose from gallery'), findsOneWidget);
     await tester.tap(find.text('Stretch'));
     await tester.pump();
@@ -204,7 +207,7 @@ void main() {
     expect(bridge.uploads, isEmpty);
     expect(bridge.hints, ['Y']);
 
-    bridge.privacyOn = true;
+    // An inherited live mode may be on without changing this device's preference.
     state.value = kPrivacyModeImplLinux;
     await tester.runAsync(() => restorePrivacyScreenImage(window, window.id));
     expect(bridge.uploads.single, [2, ...data.skip(1)]);

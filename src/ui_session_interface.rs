@@ -451,20 +451,15 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn toggle_privacy_mode(&self, impl_key: String, on: bool) {
-        let mut misc = Misc::new();
-        misc.set_toggle_privacy_mode(TogglePrivacyMode {
-            #[cfg(feature = "flutter")]
-            image_pending: on && self.privacy_image_pending(&self.lc.read().unwrap(), &impl_key),
-            impl_key,
-            on,
-            ..Default::default()
-        });
-        let mut msg_out = Message::new();
-        msg_out.set_misc(misc);
+        let msg_out = self.lc.write().unwrap().manual_privacy_message(impl_key, on);
         self.send(Data::Message(msg_out));
     }
 
     pub fn get_toggle_option(&self, name: String) -> bool {
+        #[cfg(not(feature = "flutter"))]
+        if name == "privacy-mode" {
+            return self.lc.read().unwrap().privacy_on;
+        }
         self.lc.read().unwrap().get_toggle_option(&name)
     }
 
@@ -1791,6 +1786,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_displays(&self, displays: &Vec<DisplayInfo>);
     fn set_platform_additions(&self, data: &str);
     fn on_connected(&self, conn_type: ConnType);
+    fn privacy_status(&self, _status: &PrivacyStatus) {}
     fn update_privacy_mode(&self);
     #[cfg(feature = "flutter")]
     fn update_privacy_mode_with_image(&self);
@@ -1798,6 +1794,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
+    fn set_connection_routes(&self, _routes: String) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
@@ -1947,7 +1944,6 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         } else if !self.is_port_forward() && !self.is_terminal() {
             if pi.displays.is_empty() {
                 self.lc.write().unwrap().handle_peer_info(&pi);
-                self.update_privacy_mode();
                 let msg = if self.is_view_camera() {
                     "No cameras"
                 } else {
@@ -1985,14 +1981,6 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 current.scale,
             );
         }
-        #[cfg(feature = "flutter")]
-        if let Some(control) = self.recovery.as_ref().filter(|_| pi.other_remote_sessions || !pi.inherited_privacy_impl.is_empty()) {
-            control.ui.push_event("update_privacy_mode", &[("inherited", &pi.inherited_privacy_impl)], &[]);
-        } else {
-            self.update_privacy_mode();
-        }
-        #[cfg(not(feature = "flutter"))]
-        self.update_privacy_mode();
         // Clear audit_guid when connection is established successfully
         *self.audit_guid.lock().unwrap() = String::new();
         *self.last_audit_note.lock().unwrap() = String::new();

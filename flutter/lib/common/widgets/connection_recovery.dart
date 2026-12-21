@@ -6,7 +6,9 @@ import 'package:get/get.dart' show Obx;
 import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import 'connection_route_details.dart';
 import 'overlay.dart';
+import 'privacy_status.dart';
 
 // The normal dialog overlay lives inside the remote page and can move when the
 // first frame arrives. Keep recovery prompts above the shield and session-local.
@@ -58,9 +60,10 @@ class ConnectionRecoveryLayer extends OverlayKeyState {
               child: Center(
                 child: Text(translate('Connected, waiting for image...'),
                     textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white70)),
+                  style: const TextStyle(color: Colors.white70)),
               ),
             ),
+          if (!waiting) Positioned.fill(child: PrivacyStatusBadge(ffi.ffiModel)),
         ]);
       }),
     );
@@ -201,6 +204,8 @@ class _RecoveryPanelState extends State<_RecoveryPanel> {
           ),
         ],
       ),
+      if (!brief && (stopped || recovery.phase == 'waiting'))
+        LastConnectionAttempt(quality: widget.quality),
       const SizedBox(height: 4),
       Wrap(alignment: WrapAlignment.center, spacing: 12, children: [
         Text(progress.join(' · '), textAlign: TextAlign.center),
@@ -287,19 +292,7 @@ Future<void> showConnectionMethodDialog(FFI ffi) async {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          ListenableBuilder(
-            listenable: ffi.qualityMonitorModel,
-            builder: (context, _) {
-              final labels = ffi.qualityMonitorModel.connectionLabels;
-              final delay = ffi.qualityMonitorModel.recentDelay;
-              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                if (labels != null)
-                  Text(translate('Current connection: {${labels.join(' · ')}}')),
-                if (delay != null && delay.isNotEmpty)
-                  Text(translate('Recent delay: {$delay} ms')),
-              ]);
-            },
-          ),
+          ConnectionRouteDetails(ffi: ffi),
           if (model.recovery.forcedRelay)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),

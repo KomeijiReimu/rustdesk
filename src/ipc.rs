@@ -422,6 +422,15 @@ pub enum Data {
         #[serde(skip)]
         image: Bytes,
     },
+    // Local rendering is independent of permission to share a preview with a peer.
+    #[cfg(windows)]
+    PrivacyLocalPictureRequest(u64),
+    #[cfg(windows)]
+    PrivacyLocalPictureReply {
+        token: u64,
+        #[serde(skip)]
+        image: Bytes,
+    },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     SessionDropReady { reverse: bool },
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -1357,6 +1366,9 @@ async fn handle(data: Data, stream: &mut Connection, _postfix: &str) {
         #[cfg(feature = "hwcodec")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::CheckHwcodec => {
+            #[cfg(target_os = "linux")]
+            scrap::hwcodec::linux_probe::recheck();
+            #[cfg(not(target_os = "linux"))]
             scrap::hwcodec::start_check_process();
         }
         #[cfg(feature = "hwcodec")]
@@ -1364,6 +1376,8 @@ async fn handle(data: Data, stream: &mut Connection, _postfix: &str) {
         Data::HwCodecConfig(c) => {
             match c {
                 None => {
+                    #[cfg(target_os = "linux")]
+                    scrap::hwcodec::linux_probe::on_demand();
                     let v = match scrap::hwcodec::HwCodecConfig::get_set_value() {
                         Some(v) => Some(serde_json::to_string(&v).unwrap_or_default()),
                         None => None,
@@ -1935,7 +1949,7 @@ where
         Ok(())
     }
 
-    #[cfg(all(windows, feature = "flutter"))]
+    #[cfg(windows)]
     pub(crate) async fn next_privacy_preview(&mut self) -> ResultType<Bytes> {
         self.inner.codec_mut().set_max_packet_length(4 * 1024 * 1024 + 1);
         let bytes = self.next_raw().await;
@@ -2542,7 +2556,7 @@ pub fn client_get_hwcodec_config_thread(wait_sec: u64) {
     {
         return;
     }
-    ONCE.call_once(move || {
+    let request = move || {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let mut intervals: Vec<u64> = vec![wait_sec, 3, 3, 6, 9];
@@ -2555,7 +2569,13 @@ pub fn client_get_hwcodec_config_thread(wait_sec: u64) {
                 }
             }
         });
-    });
+    };
+    #[cfg(target_os = "linux")]
+    if wait_sec > 0 {
+        // Re-enabling hardware codecs requests fresh results even after the startup query.
+        return request();
+    }
+    ONCE.call_once(request);
 }
 
 #[cfg(feature = "hwcodec")]

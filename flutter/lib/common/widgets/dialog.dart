@@ -391,8 +391,7 @@ void changeIdWhiteList({Function()? callback}) async {
   });
 }
 
-Future<String> changeDirectAccessPort(
-    String currentIP, String currentPort) async {
+Future<String> changeDirectAccessPort(String currentPort) async {
   final controller = TextEditingController(text: currentPort);
   await gFFI.dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
@@ -410,7 +409,7 @@ Future<String> changeDirectAccessPort(
                         decoration: InputDecoration(
                             hintText: '21118',
                             isCollapsed: true,
-                            prefix: Text('$currentIP : '),
+                            prefix: Text('${translate('Port')}: '),
                             suffix: IconButton(
                                 padding: EdgeInsets.zero,
                                 icon: const Icon(Icons.clear, size: 16),

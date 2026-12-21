@@ -95,6 +95,11 @@ message LoginRequest {
   bool lan_quality = 25;
   bool desktop_drop = 26;
   SessionRouteHello session_route = 27;
+  // Older hosts also used desktop_drop to infer a reverse drop from any drag.
+  bool desktop_drop_target = 28;
+  bool session_drop_explicit = 29;
+  // Optional intent only. Never a condition for authentication or desktop access.
+  TogglePrivacyMode restore_privacy = 30;
 }
 
 // Upgrade an already authenticated desktop only. Neither endpoint is an ID registration.
@@ -1119,6 +1124,15 @@ message FileDragBegin {
   sint32 y = 3;
   uint64 gesture = 4; // CM -> host only, consumed before forwarding the offer.
   FileDragPoint destination = 5; // Present only on a negotiated desktop drop.
+  bool locally_selected = 6; // CM picker only; never accepted from the network.
+}
+message PrivacyStatus {
+  uint64 request_id = 1;
+  string state = 2;
+  string impl_key = 3;
+  bool screen = 4;
+  bool input = 5;
+  bool on = 6;
 }
 message FileDragPoint {
   sint32 x = 1;
@@ -1206,5 +1220,8 @@ message Message {
     // true requests the remote send bar; false reports it was unavailable.
     bool session_drop_show = 39;
     SessionRoute session_route = 40;
+    // A confirmed local drop failed before the host could prepare its manifest.
+    uint64 session_drop_source_error = 41;
+    PrivacyStatus privacy_status = 42;
   }
 }

@@ -38,7 +38,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub(super) async fn cancel_session_drop(&mut self, peer: &mut Stream) -> bool {
-        let output = self.session_drop.cancel();
+        let output = self.session_drop.interrupt("permission_revoked");
         self.send_session_drop(peer, output).await
     }
 
@@ -62,6 +62,17 @@ impl<T: InvokeUiSession> Remote<T> {
             && *self.handler.server_keyboard_enabled.read().unwrap()
             && *self.handler.server_file_transfer_enabled.read().unwrap()
             && !self.handler.lc.read().unwrap().view_only.v;
+        if matches!(action, Action::Dismiss) {
+            if ui.is_some() && self.peer_info.session_drop_explicit {
+                let mut message = Message::new();
+                message.set_session_drop_show(false);
+                if peer.send(&message).await.is_err() {
+                    self.file_drag_send_failed();
+                    return false;
+                }
+            }
+            return true;
+        }
         if matches!(action, Action::Show) {
             if ui.is_none() || !allowed || !self.peer_info.session_drop_show {
                 self.session_drop_unavailable();
@@ -84,7 +95,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         if let Action::Incoming(frame) = &action {
             if !allowed || frame.compute_size() > MAX_FRAME as u64
-                || matches!(frame.union.as_ref(), Some(Union::Begin(b)) if b.gesture != 0 || b.destination.is_some())
+                || matches!(frame.union.as_ref(), Some(Union::Begin(b)) if b.gesture != 0 || b.locally_selected || b.destination.is_some())
             {
                 if matches!(frame.union, Some(Union::Begin(_))) {
                     let output = Output { frame: Some(cancel(frame.offer_id)), event: None };

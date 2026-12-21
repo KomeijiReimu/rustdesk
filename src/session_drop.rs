@@ -1,3 +1,4 @@
+mod failure;
 mod receive;
 pub(crate) mod route;
 mod send;
@@ -29,12 +30,12 @@ pub(crate) async fn destination(x: i32, y: i32) -> Option<String> {
     }
     match task::spawn_blocking(move || linux_target::resolve(x, y)).await {
         Ok(Ok(path)) => path.into_os_string().into_string().ok(),
-        Ok(Err(err)) => {
-            log::trace!("File manager declined drop: {err}");
+        Ok(Err(_)) => {
+            log::trace!("File manager declined drop");
             None
         }
-        Err(err) => {
-            log::trace!("Drop destination worker stopped: {err}");
+        Err(_) => {
+            log::trace!("Drop destination worker stopped");
             None
         }
     }
@@ -44,12 +45,14 @@ use base::{
     file_drag::validate_entries,
     message_proto::{file_drag::Union, FileDrag, FileDragBegin, FileDragEntry},
 };
+use failure::Failure;
 use receive::Receiver;
 #[cfg(target_os = "linux")]
 pub(crate) use send::{pin, pin_folder};
 use send::Sender;
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -69,7 +72,7 @@ fn frame(offer_id: u64, message: Union) -> FileDrag {
 
 enum Step {
     Sending(Sender),
-    Offered(Vec<FileDragEntry>),
+    Offered { entries: Arc<[FileDragEntry]>, placement: bool },
     Receiving(Receiver),
 }
 
@@ -80,9 +83,28 @@ pub(crate) struct Transfer {
     summary: Vec<(&'static str, String)>,
     transferred: u128,
     last_progress: Option<Instant>,
+    started: Option<Instant>,
+    sending: bool,
+}
+
+// A separate throttle per call site keeps an offer from hiding its own outcome.
+macro_rules! drop_stage {
+    ($this:expr, $stage:expr) => {
+        hbb_common::throttled_log!(Duration::from_secs(2), info,
+            "Session drop operation={} direction={} stage={} elapsed_ms={}",
+            $this.offer, $this.direction(), $stage, $this.elapsed_ms())
+    };
 }
 
 impl Transfer {
+    fn direction(&self) -> &'static str {
+        if self.sending { "send" } else { "receive" }
+    }
+
+    fn elapsed_ms(&self) -> u128 {
+        self.started.map_or(0, |start| start.elapsed().as_millis())
+    }
+
     fn summarize(&mut self, entries: &[FileDragEntry]) {
         let bytes: u128 = entries.iter().map(|entry| u128::from(entry.size)).sum();
         self.summary = vec![
@@ -120,19 +142,49 @@ impl Transfer {
     }
 
     fn stop(&mut self, state: &'static str, message: Option<Union>) -> Output {
+        drop_stage!(self, state);
         std::mem::take(self).event(state, message)
     }
 
+    fn failed(&mut self, state: &'static str, failure: Failure, message: Option<Union>) -> Output {
+        hbb_common::throttled_log!(Duration::from_secs(2), warn,
+            "Session drop operation={} direction={} stage={} state={state} reason={} os={:?} elapsed_ms={}",
+            self.offer, self.direction(), failure.stage, failure.reason, failure.code, self.elapsed_ms());
+        let mut output = if state == "save_retry" {
+            self.event(state, None)
+        } else {
+            self.stop(state, message)
+        };
+        if let Some(event) = &mut output.event {
+            event.push(("stage", failure.stage.into()));
+            event.push(("reason", failure.reason.into()));
+        }
+        output
+    }
+
+    fn fail_transfer(&mut self, failure: Failure) -> Output {
+        if failure.stage == "protocol" {
+            return self.failed("error", failure, Some(Union::Cancel(true)));
+        }
+        let state = if self.sending { "source_error" } else { "save_error" };
+        let end = Union::End(failure.end(state));
+        self.failed(state, failure, Some(end))
+    }
+
     pub(crate) fn cancel(&mut self) -> Output {
+        self.interrupt("cancelled")
+    }
+
+    pub(crate) fn interrupt(&mut self, state: &'static str) -> Output {
         if self.offer == 0 {
             return Output::default();
         }
-        self.stop("cancelled", Some(Union::Cancel(true)))
+        self.stop(state, Some(Union::Cancel(true)))
     }
 
     #[cfg(all(feature = "flutter", any(target_os = "linux", test)))]
     pub(crate) fn reject_target(&mut self, id: u64) -> Output {
-        if id != self.offer || !matches!(self.step, Some(Step::Offered(_))) {
+        if id != self.offer || !matches!(self.step, Some(Step::Offered { .. })) {
             return Output::default();
         }
         self.stop(
@@ -146,41 +198,53 @@ impl Transfer {
             return Output::default();
         }
         match action {
-            "send" if offer == 0 => {
-                self.offer = hbb_common::rand::random::<u64>().max(1);
-                let Ok((sender, entries)) = Sender::new(paths) else {
-                    return self.stop("error", None);
-                };
-                self.summarize(&entries);
-                self.step = Some(Step::Sending(sender));
-                self.event(
-                    "sending",
-                    Some(Union::Begin(FileDragBegin {
-                        entries,
-                        ..Default::default()
-                    })),
-                )
-            }
+            "send" if offer == 0 => self.begin(paths, hbb_common::rand::random::<u64>().max(1), 0),
             "cancel" | "reject" => self.cancel(),
             "accept" | "save" if offer != 0 => {
-                if let (Some(Step::Offered(entries)), [folder]) =
-                    (self.step.take(), paths.as_slice())
-                {
-                    let parent = Path::new(folder);
-                    if action == "save" {
-                        if let Ok(receiver) = Receiver::direct(parent, entries) {
-                            return self.receive(receiver, true);
-                        }
-                    } else if let Ok(_guards) = send::pin_folder(parent) {
-                        if let Ok(receiver) = Receiver::new(parent, entries) {
-                            return self.receive(receiver, true);
-                        }
+                let (Some(Step::Offered { entries, placement }), [folder]) =
+                    (&self.step, paths.as_slice()) else {
+                    return Output::default();
+                };
+                let direct = action == "save";
+                // Only a picker can retry, and only until the first read is issued.
+                // A Linux placement has no picker and must finish with a peer reply.
+                let retry = direct && !*placement;
+                drop_stage!(self, "target");
+                match Receiver::start(Path::new(folder), Arc::clone(entries), direct, offer) {
+                    Ok(receiver) => self.receive(receiver, true),
+                    Err(error) if retry && error.stage != "protocol" && error.reason != "resource" => {
+                        self.failed("save_retry", error, None)
                     }
+                    Err(error) => self.fail_transfer(error),
                 }
-                self.stop("error", Some(Union::Cancel(true)))
             }
             _ => Output::default(),
         }
+    }
+
+    fn begin(&mut self, paths: Vec<String>, id: u64, gesture: u64) -> Output {
+        if self.offer != 0 || id == 0 {
+            return Output::default();
+        }
+        self.offer = id;
+        self.sending = true;
+        self.started = Some(Instant::now());
+        drop_stage!(self, "open");
+        let mut begin = FileDragBegin { gesture, ..Default::default() };
+        let (sender, entries) = match Sender::new(paths) {
+            Ok(result) => result,
+            Err(error) => {
+                // CM-to-server only. The server consumes this grant before
+                // reporting the error; empty offers cannot enter the route.
+                let failure = (gesture != 0).then_some(Union::Begin(begin));
+                return self.failed("source_error", error.at("open"), failure);
+            }
+        };
+        self.summarize(&entries);
+        self.step = Some(Step::Sending(sender));
+        drop_stage!(self, "sending");
+        begin.entries = entries;
+        self.event("sending", Some(Union::Begin(begin)))
     }
 
     pub(crate) fn peer(&mut self, incoming: FileDrag) -> Output {
@@ -193,10 +257,17 @@ impl Transfer {
                 return Output::default();
             }
             if let (0, Some(Union::Begin(begin))) = (self.offer, incoming.union) {
-                if begin.x == 0 && begin.y == 0 && validate_entries(&begin.entries).is_ok() {
+                if begin.x == 0 && begin.y == 0 && begin.gesture == 0
+                    && !begin.locally_selected && validate_entries(&begin.entries).is_ok()
+                {
                     self.offer = id;
+                    self.started = Some(Instant::now());
                     self.summarize(&begin.entries);
-                    self.step = Some(Step::Offered(begin.entries));
+                    self.step = Some(Step::Offered {
+                        entries: begin.entries.into(),
+                        placement: begin.destination.is_some(),
+                    });
+                    drop_stage!(self, "offer");
                     return self.event("offer", None);
                 }
             }
@@ -211,12 +282,22 @@ impl Transfer {
             (Some(Step::Sending(_)), Some(Union::End(end))) if end == TARGET_UNAVAILABLE => {
                 return self.stop(TARGET_UNAVAILABLE, None);
             }
-            (Some(Step::Sending(mut sender)), Some(Union::Read(read))) => {
-                if let Ok(chunk) = sender.read(read) {
-                    self.transferred += chunk.data.len() as u128;
-                    self.step = Some(Step::Sending(sender));
-                    return self.progress(Union::Chunk(chunk));
+            (Some(Step::Sending(_) | Step::Receiving(_)), Some(Union::End(end))) if !end.is_empty() => {
+                if let Some((state, failure)) = Failure::from_end(&end, !self.sending) {
+                    return self.failed(state, failure, None);
                 }
+            }
+            (Some(Step::Sending(mut sender)), Some(Union::Read(read))) => {
+                let chunk = match sender.read(read) {
+                    Ok(chunk) => chunk,
+                    Err(error) => return self.fail_transfer(error),
+                };
+                if self.transferred == 0 {
+                    drop_stage!(self, "read");
+                }
+                self.transferred += chunk.data.len() as u128;
+                self.step = Some(Step::Sending(sender));
+                return self.progress(Union::Chunk(chunk));
             }
             (Some(Step::Sending(sender)), Some(Union::End(end)))
                 if sender.complete() && end.is_empty() =>
@@ -225,28 +306,36 @@ impl Transfer {
             }
             (Some(Step::Receiving(mut receiver)), Some(Union::Chunk(chunk))) => {
                 let len = chunk.data.len();
-                if receiver.write(chunk).is_ok() {
-                    self.transferred += len as u128;
-                    return self.receive(receiver, false);
+                if let Err(error) = receiver.write(chunk) {
+                    return self.fail_transfer(error);
                 }
+                if self.transferred == 0 {
+                    drop_stage!(self, "write");
+                }
+                self.transferred += len as u128;
+                return self.receive(receiver, false);
             }
             _ => {}
         }
-        self.stop("error", Some(Union::Cancel(true)))
+        self.fail_transfer(Failure::new("protocol", "invalid"))
     }
 
     fn receive(&mut self, receiver: Receiver, start: bool) -> Output {
         if let Some(read) = receiver.next_read() {
             self.step = Some(Step::Receiving(receiver));
             return if start {
+                drop_stage!(self, "create");
                 self.event("receiving", Some(Union::Read(read)))
             } else {
                 self.progress(Union::Read(read))
             };
         }
-        let Ok(folder) = receiver.finish() else {
-            return self.stop("error", Some(Union::Cancel(true)));
+        drop_stage!(self, "sync");
+        let folder = match receiver.finish() {
+            Ok(folder) => folder,
+            Err(error) => return self.fail_transfer(error),
         };
+        drop_stage!(self, "verify");
         self.summary
             .push(("folder", folder.to_string_lossy().into_owned()));
         self.stop("done", Some(Union::End(String::new())))
@@ -278,6 +367,122 @@ mod tests {
             .find(|(k, _)| *k == key)
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn retry_before_first_read_preserves_offer_and_checks_saved_tree() {
+        use sha2::{Digest, Sha256};
+
+        let dir = fixture();
+        let source = dir.join("source");
+        let destination = dir.join("destination");
+        let deep = Path::new("资料").join("一").join("二").join("三").join("四");
+        fs::create_dir_all(source.join(&deep).join("空目录")).unwrap();
+        fs::write(source.join("空文件"), b"").unwrap();
+        let bytes: Vec<_> = (0..(9 * MAX_READ + 123)).map(|n| (n % 251) as u8).collect();
+        fs::write(source.join(&deep).join("照片.bin"), &bytes).unwrap();
+        fs::write(destination.join("source"), b"local").unwrap();
+        let (mut sender, mut receiver) = (Transfer::default(), Transfer::default());
+        let begin = sender.local("send", 0, vec![source.to_str().unwrap().into()]).frame.unwrap();
+        let id = begin.offer_id;
+        receiver.peer(begin);
+        let failure = receiver.local("save", id, vec![destination.join("source").to_str().unwrap().into()]);
+        assert_eq!(value(&failure, "state"), "save_retry");
+        assert_eq!(value(&failure, "stage"), "target");
+        assert_eq!(value(&failure, "reason"), "unsupported");
+        assert_eq!(value(&failure, "offer"), id.to_string());
+        assert!(failure.frame.is_none());
+        let mut response = receiver.local("save", id, vec![destination.to_str().unwrap().into()]);
+        assert_eq!(value(&response, "state"), "receiving");
+        assert!(receiver.local("save", id, vec![destination.to_str().unwrap().into()]).frame.is_none());
+        for _ in 0..10 {
+            let data = sender.peer(response.frame.unwrap());
+            response = receiver.peer(data.frame.unwrap());
+        }
+        assert_eq!(value(&response, "state"), "done");
+        assert_eq!(value(&sender.peer(response.frame.unwrap()), "state"), "done");
+        assert_eq!(fs::read(destination.join("source")).unwrap(), b"local");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+        let saved = destination.join("source (1)");
+        assert!(saved.join(&deep).join("空目录").is_dir());
+        assert_eq!(fs::metadata(saved.join("空文件")).unwrap().len(), 0);
+        let data = fs::read(saved.join(deep).join("照片.bin")).unwrap();
+        assert_eq!(data.len(), bytes.len());
+        assert_eq!(Sha256::digest(data), Sha256::digest(bytes));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_conflict_is_busy_and_retry_keeps_write_pin_until_cancel() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::um::{winbase::FILE_FLAG_BACKUP_SEMANTICS, winnt::FILE_ADD_FILE};
+
+        let dir = fixture();
+        let source = dir.join("source").join("文档.txt");
+        let target = dir.join("destination");
+        fs::write(&source, b"text").unwrap();
+        let (mut sender, mut receiver) = (Transfer::default(), Transfer::default());
+        let paths = vec![source.to_str().unwrap().to_owned()];
+        let lock = fs::OpenOptions::new().write(true).share_mode(0).open(&source).unwrap();
+        let failed = sender.local("send", 0, paths.clone());
+        assert_eq!(value(&failed, "state"), "source_error");
+        assert_eq!(value(&failed, "stage"), "open");
+        assert_eq!(value(&failed, "reason"), "busy");
+        assert!(failed.frame.is_none());
+        drop(lock);
+        let begin = sender.local("send", 0, paths).frame.unwrap();
+        let id = begin.offer_id;
+        receiver.peer(begin);
+        let lock = fs::OpenOptions::new().access_mode(FILE_ADD_FILE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&target).unwrap();
+        let paths = vec![target.to_str().unwrap().to_owned()];
+        let failed = receiver.local("save", id, paths.clone());
+        assert_eq!(value(&failed, "state"), "save_retry");
+        assert_eq!(value(&failed, "reason"), "busy");
+        assert!(failed.frame.is_none());
+        drop(lock);
+        let read = receiver.local("save", id, paths);
+        assert_eq!(value(&read, "state"), "receiving");
+        let partial = target.join("文档.txt");
+        assert!(fs::rename(&partial, target.join("replacement")).is_err());
+        assert!(fs::rename(&target, dir.join("moved")).is_err());
+        assert_eq!(value(&receiver.interrupt("permission_revoked"), "state"), "permission_revoked");
+        assert!(!partial.exists());
+        sender.cancel();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn truncated_source_reaches_receiver_as_read_failure_and_removes_partial() {
+        let dir = fixture();
+        let source = dir.join("source/data");
+        let destination = dir.join("destination");
+        fs::write(&source, vec![1; MAX_READ as usize + 1]).unwrap();
+        let (mut sender, mut receiver) = (Transfer::default(), Transfer::default());
+        let begin = sender.local("send", 0, vec![source.to_str().unwrap().into()]).frame.unwrap();
+        let id = begin.offer_id;
+        let mut route = route::Route::default();
+        assert_eq!(route.accept(&begin, false, false), Ok(true));
+        receiver.peer(begin);
+        let first = receiver.local("save", id, vec![destination.to_str().unwrap().into()]).frame.unwrap();
+        assert_eq!(route.accept(&first, true, false), Ok(true));
+        let data = sender.peer(first).frame.unwrap();
+        assert_eq!(route.accept(&data, false, false), Ok(true));
+        let next = receiver.peer(data).frame.unwrap();
+        assert_eq!(route.accept(&next, true, false), Ok(true));
+        fs::write(&source, b"").unwrap();
+        let error = sender.peer(next);
+        assert_eq!(value(&error, "state"), "source_error");
+        let end = error.frame.unwrap();
+        assert_eq!(route.accept(&end, false, false), Ok(true));
+        let failed = receiver.peer(end);
+        assert_eq!(value(&failed, "state"), "source_error");
+        assert_eq!(value(&failed, "stage"), "read");
+        assert!(failed.frame.is_none());
+        assert!(!destination.join("data").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

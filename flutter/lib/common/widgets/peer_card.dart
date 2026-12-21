@@ -186,7 +186,7 @@ class _PeerCardState extends State<_PeerCard>
                   child: Column(
                     children: [
                       Row(children: [
-                        getOnline(isPortrait ? 4 : 8, peer.online),
+                        getOnline(isPortrait ? 4 : 8, peer.onlineStatus),
                         Expanded(
                             child: Text(
                           peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
@@ -368,7 +368,7 @@ class _PeerCardState extends State<_PeerCard>
                     children: [
                       Expanded(
                           child: Row(children: [
-                        getOnline(8, peer.online),
+                        getOnline(8, peer.onlineStatus),
                         Expanded(
                             child: Text(
                           peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
@@ -1484,14 +1484,21 @@ void _rdpDialog(String id) async {
   });
 }
 
-Widget getOnline(double rightPadding, bool online) {
+Widget getOnline(double rightPadding, bool? online) {
   return Tooltip(
-      message: translate(online ? 'Online' : 'Offline'),
+      message: translate(switch (online) {
+        true => 'Online',
+        false => 'Offline',
+        null => 'Status unknown',
+      }),
       waitDuration: const Duration(seconds: 1),
       child: Padding(
-          padding: EdgeInsets.fromLTRB(0, 4, rightPadding, 4),
-          child: CircleAvatar(
-              radius: 3, backgroundColor: online ? Colors.green : kColorWarn)));
+          padding: EdgeInsets.symmetric(vertical: online == null ? 1 : 4)
+              .copyWith(right: rightPadding),
+          child: online == null
+              ? const Icon(Icons.help_outline, size: 12, color: Colors.grey)
+              : CircleAvatar(radius: 3,
+                  backgroundColor: online ? Colors.green : kColorWarn)));
 }
 
 Widget build_more(BuildContext context,

@@ -53,7 +53,9 @@ impl State {
         }
     }
 
-    pub(super) fn mode_change(&mut self, key: &str, on: bool) {
+    // Return true only for the first acknowledgement of a live image-capable cover.
+    pub(super) fn mode_change(&mut self, key: &str, on: bool) -> bool {
+        let was_active = self.active;
         self.active = on
             && matches!(
                 key,
@@ -62,6 +64,7 @@ impl State {
         if !self.active {
             self.finish("Privacy mode ended");
         }
+        self.supported && self.active && !was_active
     }
 
     pub(super) fn start(&mut self, data: Vec<u8>, result: Arc<StreamSink<String>>) -> bool {
@@ -104,6 +107,22 @@ impl State {
                 self.finish("");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_image_once_per_cover_including_after_repair() {
+        let mut image = State { supported: true, ..Default::default() };
+        let key = PRIVACY_MODE_IMPL_WIN_MAG;
+        assert!(image.mode_change(key, true)); // partial
+        assert!(!image.mode_change(key, true)); // active
+        assert!(!image.mode_change(key, true)); // image_failed
+        assert!(!image.mode_change(key, false)); // retrying after losing the cover
+        assert!(image.mode_change(key, true));
     }
 }
 

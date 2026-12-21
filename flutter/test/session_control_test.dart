@@ -6,8 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/privacy_status.dart';
 import 'package:flutter_hbb/common/widgets/session_control.dart';
-import 'package:flutter_hbb/common/widgets/toolbar.dart' show toolbarPrivacyMode;
+import 'package:flutter_hbb/common/widgets/toolbar.dart'
+    show toolbarPrivacyAction, toolbarPrivacyMode;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/models/model.dart';
@@ -18,7 +20,7 @@ class _Binding extends Fake implements RustdeskImpl {
   _Binding(this.send);
   final Future<void> Function(String, String) send;
   bool privacyOn = true;
-  Future<String?>? savedMode;
+  final privacyRequests = <(String, bool)>[];
 
   @override
   Future<void> sessionControlAction(
@@ -34,9 +36,16 @@ class _Binding extends Fake implements RustdeskImpl {
       arg == 'privacy-mode' && privacyOn;
 
   @override
-  Future<String?> sessionGetOption(
-          {required SessionID sessionId, required String arg, dynamic hint}) =>
-      savedMode ?? Future.value(kPrivacyModeImplMag);
+  bool sessionIsMultiUiSession({required SessionID sessionId, dynamic hint}) =>
+      false;
+
+  @override
+  Future<void> sessionTogglePrivacyMode({
+    required SessionID sessionId,
+    required String implKey,
+    required bool on,
+    dynamic hint,
+  }) async => privacyRequests.add((implKey, on));
 
   @override
   String translate(
@@ -71,6 +80,7 @@ class _Window extends Fake implements FFI {
   @override
   late final ffiModel = _Peer(WeakReference(this))
     ..waitForFirstImage.value = false
+    ..pi.features.privacyMode = true
     ..pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl] = const [
       [kPrivacyModeImplMag, 'Magnifier'],
       [kPrivacyModeImplExcludeFromCapture, 'Exclude from capture'],
@@ -204,26 +214,30 @@ void main() {
     expect(display.checkedModes(tester), ['Exclude from capture']);
   });
 
-  testWidgets('inherited off beats saved privacy and a late option read',
+  testWidgets('a saved request does not check a mode or prevent retry or cancel',
       (tester) async {
     await mount(tester);
     final model = window.ffiModel;
-    await model.updatePrivacyMode({}, window.sessionId, window.id);
-    expect(window.checkedModes(tester), ['Magnifier']);
-    final delayed = Completer<String?>();
-    binding.savedMode = delayed.future;
-    final read = model.updatePrivacyMode({}, window.sessionId, window.id);
-    await window.event({'name': 'update_privacy_mode', 'inherited': ''});
+    model.pi.currentDisplay = 0;
+    model.pi.platformAdditions.remove(kPlatformAdditionsSupportedPrivacyModeImpl);
+    await window.event({'name': 'update_privacy_mode'});
     expect(window.checkedModes(tester), isEmpty);
-    delayed.complete(kPrivacyModeImplMag);
-    await read;
-    expect(window.checkedModes(tester), isEmpty);
+    await window.event({'name': 'privacy_status', 'state': 'failed', 'on': 'false'});
+    final retry = toolbarPrivacyMode(PrivacyModeState.find(window.id),
+        tester.element(find.byType(Scaffold)), window.id, window).single;
+    expect(retry.value, isFalse);
+    retry.onChanged!(true);
+    toolbarPrivacyAction(window)!.onPressed!();
+    expect(binding.privacyRequests, [('', true), ('', false)]);
 
-    final display = _Window('second');
-    await display.ffiModel.updatePrivacyMode({}, display.sessionId, display.id);
-    expect(display.checkedModes(tester), ['Magnifier']);
-    await display.ffiModel.handleCachedPeerData(window.snapshot, display.id);
-    expect(display.checkedModes(tester), isEmpty);
+    binding.privacyOn = false;
+    for (final state in ['starting', 'deferred', 'login', 'retrying']) {
+      binding.privacyRequests.clear();
+      await window.event({'name': 'privacy_status', 'state': state, 'on': 'false'});
+      expect(window.checkedModes(tester), isEmpty);
+      toolbarPrivacyAction(window)!.onPressed!();
+      expect(binding.privacyRequests, [('', false)]);
+    }
   });
 
   testWidgets('a late display snapshot cannot undo a newer live privacy event',
@@ -249,27 +263,77 @@ void main() {
     });
     final oldSnapshot = window.snapshot;
     final display = _Window('second');
-    // PrvOffByPeer saves the toggle before sending a fieldless update.
-    binding.privacyOn = false;
+    await display.event({'name': 'privacy_status', 'state': 'off', 'on': 'false'});
     await display.event({'name': 'update_privacy_mode'});
     expect(display.checkedModes(tester), isEmpty);
     await display.ffiModel.handleCachedPeerData(oldSnapshot, display.id);
     expect(display.checkedModes(tester), isEmpty);
   });
 
-  testWidgets('confirmed privacy on beats a stale snapshot during mode lookup',
+  testWidgets('a monitor inherits the live checks only for its current round',
       (tester) async {
     await mount(tester);
-    await window.event({'name': 'update_privacy_mode', 'inherited': ''});
-    final oldSnapshot = window.snapshot;
+    binding.privacyOn = false;
+    await window.event({
+      'name': 'privacy_status', 'state': 'active', 'on': 'true',
+      'impl_key': kPrivacyModeImplMag, 'screen': 'true', 'input': 'true',
+    });
+    await window.event({'name': 'update_privacy_mode'});
     final display = _Window('second');
-    final delayed = Completer<String?>();
-    binding.savedMode = delayed.future;
-    await display.event({'name': 'update_privacy_mode'});
-    await display.ffiModel.handleCachedPeerData(oldSnapshot, display.id);
-    delayed.complete(kPrivacyModeImplMag);
-    await tester.pump();
+    await display.ffiModel.handleCachedPeerData(window.snapshot, display.id);
     expect(display.checkedModes(tester), ['Magnifier']);
+    expect(display.ffiModel.privacyStatus.protected, isTrue);
+    await display.event({
+      'name': 'recovery', 'round': '2', 'phase': 'ready',
+      'attempt': '0', 'delay': '0', 'reason': '',
+    });
+    await display.ffiModel.handleCachedPeerData(window.snapshot, display.id);
+    expect(display.checkedModes(tester), isEmpty);
+    expect(display.ffiModel.privacyStatus.protected, isFalse);
+  });
+
+  testWidgets('privacy warnings persist without intercepting remote input',
+      (tester) async {
+    var taps = 0;
+    final model = window.ffiModel;
+    model.pi.platformAdditions['privacy_input_guard'] = true;
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      theme: MyTheme.lightTheme,
+      home: Scaffold(body: Stack(fit: StackFit.expand, children: [
+        GestureDetector(behavior: HitTestBehavior.opaque, onTap: () => taps++),
+        PrivacyStatusBadge(model),
+      ])),
+    ));
+    Future<void> report(String state, {bool input = true}) async {
+      await window.event({
+        'name': 'privacy_status', 'state': state, 'on': 'true',
+        'impl_key': kPrivacyModeImplMag, 'screen': 'true', 'input': '$input',
+      });
+      await tester.pump();
+    }
+
+    await report('unknown');
+    expect(window.checkedModes(tester), ['Magnifier']);
+    expect(find.textContaining('Privacy protection unconfirmed'), findsOneWidget);
+    expect(model.privacyInputGuarded, isFalse);
+    await report('active', input: false);
+    await window.event({
+      'name': 'msgbox', 'type': 'custom-error', 'title': 'Privacy mode',
+      'text': 'Failed', 'link': '',
+    });
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.textContaining('Protected:'), findsNothing);
+    final warning = find.textContaining('Keyboard and mouse may still work');
+    await tester.tapAt(tester.getCenter(warning));
+    expect(taps, 1);
+    await report('image_failed');
+    expect(find.textContaining('Custom image unavailable'), findsOneWidget);
+    expect(find.textContaining('Remote screens covered'), findsOneWidget);
+    await report('active');
+    expect(model.privacyInputGuarded, isTrue);
+    expect(find.text('Protected: remote screens covered'), findsOneWidget);
   });
 
   testWidgets('declining without permission ends this session immediately',

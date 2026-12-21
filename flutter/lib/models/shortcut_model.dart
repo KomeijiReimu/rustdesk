@@ -609,8 +609,7 @@ void registerSessionShortcutActions(
             !bind.sessionIsMultiUiSession(sessionId: sessionId))) {
       return true;
     }
-    msgBox(sessionId, 'custom-nook-nocancel-hasclose', 'info',
-        'Please switch to Display 1 first', '', ffi.dialogManager);
+    showToast(translate('Please switch to Display 1 first'));
     return false;
   }
 
@@ -625,7 +624,11 @@ void registerSessionShortcutActions(
         null) {
       // Older peers use the legacy option instead of a named implementation.
       if (!checkPrivacyModeAllowed(kPrivacyModeImplMag)) return;
-      bind.sessionToggleOption(sessionId: sessionId, value: 'privacy-mode');
+      bind.sessionTogglePrivacyMode(
+        sessionId: sessionId,
+        implKey: '',
+        on: PrivacyModeState.find(ffi.id).isEmpty,
+      );
       return;
     }
     final implKey = findPrivacyImpl('privacy_mode_impl_mag_tip');
