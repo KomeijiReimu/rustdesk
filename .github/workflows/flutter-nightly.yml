@@ -6,10 +6,27 @@ on:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   run-flutter-nightly-build:
+    if: >-
+      github.event_name == 'schedule' && github.ref == 'refs/heads/master' &&
+      github.event.repository.default_branch == 'master' && github.ref_protected
+    permissions:
+      contents: write
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
     with:
       upload-artifact: true
       upload-tag: "nightly"
+
+  validate-flutter-nightly:
+    if: >-
+      !(github.event_name == 'schedule' && github.ref == 'refs/heads/master' &&
+        github.event.repository.default_branch == 'master' && github.ref_protected)
+    uses: ./.github/workflows/flutter-build.yml
+    with:
+      upload-artifact: false
+      publish-update-metadata: false

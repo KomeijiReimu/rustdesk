@@ -2,6 +2,11 @@ name: Full Flutter CI
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Build QA installers for 1.5.5-13 without publishing
+        type: boolean
+        default: false
   pull_request:
     paths-ignore:
     - "docs/**"
@@ -17,8 +22,17 @@ on:
       - "appimage/**"
       - "flatpak/**"
 
+permissions:
+  contents: read
+
 jobs:
   run-ci:
+    if: >-
+      !inputs.candidate ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'KomeijiReimu/rustdesk' &&
+       github.ref == 'refs/heads/work/session-fixes-15513')
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
+      publish-update-metadata: false
+      candidate: ${{ inputs.candidate || false }}

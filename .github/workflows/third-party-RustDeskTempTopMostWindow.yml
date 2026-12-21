@@ -33,8 +33,6 @@ env:
 jobs:
   build-RustDeskTempTopMostWindow:
     runs-on: ${{ inputs.target }}
-    strategy:
-        fail-fast: false
     env:
       build_output_dir: RustDeskTempTopMostWindow/WindowInjection/${{ inputs.platform }}/${{ inputs.configuration }}
     steps:
@@ -56,6 +54,10 @@ jobs:
 
       - name: Apply the privacy picture renderer
         run: ./res/privacy_screen/apply.ps1 ./RustDeskTempTopMostWindow
+
+      - name: Check per-display cover and picture selection
+        if: inputs.platform == 'x64'
+        run: ./res/privacy_screen/test.ps1
 
       - name: Build the project
         working-directory: RustDeskTempTopMostWindow

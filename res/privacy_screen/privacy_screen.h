@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shlobj.h>
+#include <cstring>
 #include <shlwapi.h>
 #include <wrl/client.h>
 
@@ -16,10 +16,12 @@ namespace privacy_screen
         std::unique_ptr<BYTE[]> pixels;
         UINT width = 0, height = 0;
         BYTE mode = 0;
-    } current;
+    } local_picture, controller_picture;
 
-    UINT_PTR upload_timer = 0;
-    ULONGLONG upload_deadline = 0;
+    constexpr auto painted_owner = "RustDesk.Privacy.PaintedOwner.2";
+    DWORD owner = 0;
+    HWND painted = nullptr;
+    bool picture_drawn = false;
 
     // Only the normalized, single-scan baseline JPEG format is expected. Bound
     // the frame before handing even the header to the Windows JPEG decoder.
@@ -71,7 +73,7 @@ namespace privacy_screen
         return false;
     }
 
-    bool update(const BYTE* data, DWORD size)
+    bool update(Picture& target, const BYTE* data, DWORD size)
     {
         Picture next;
         if (size <= 1 || size > max_payload || data[0] > 2 ||
@@ -98,76 +100,48 @@ namespace privacy_screen
         if (!next.pixels || FAILED(source->CopyPixels(nullptr, w * 4, bytes, next.pixels.get())))
             return false;
         next.mode = data[0];
-        current = std::move(next);
+        target = std::move(next);
         return true;
     }
 
-    void load_default()
+    bool repaint(HWND hwnd)
     {
-        current = Picture{};
-        PWSTR folder = nullptr;
-        const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &folder);
-        std::wstring path = SUCCEEDED(hr) ? folder : L"";
-        CoTaskMemFree(folder);
-        if (path.empty())
-            return;
-        path += L"\\RustDesk\\privacy-screen.bin";
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE)
-            return;
-
-        LARGE_INTEGER size;
-        if (GetFileSizeEx(file, &size) && size.QuadPart > 1 && size.QuadPart <= max_payload)
-        {
-            std::unique_ptr<BYTE[]> data(new (std::nothrow) BYTE[size.LowPart]);
-            DWORD read = 0;
-            if (data && ReadFile(file, data.get(), size.LowPart, &read, nullptr) && read == size.LowPart)
-                update(data.get(), read);
-        }
-        CloseHandle(file);
+        // RedrawWindow alone doesn't establish that WM_PAINT drew the client.
+        painted = nullptr;
+        return RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE)
+            && painted == hwnd;
     }
 
-    void redraw()
+    bool redraw()
     {
+        bool complete = !g_hwnds.empty();
         for (HWND hwnd : g_hwnds)
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-    }
-
-    void cancel_upload()
-    {
-        if (upload_timer)
         {
-            KillTimer(nullptr, upload_timer);
-            upload_timer = 0;
+            if (!IsWindowVisible(hwnd) || !repaint(hwnd) || !picture_drawn)
+                complete = false;
         }
+        return complete;
     }
 
-    void __stdcall check_upload(HWND, UINT, UINT_PTR id, DWORD)
+    void after_hide()
     {
-        // KillTimer doesn't remove queued callbacks, and timer IDs can be reused.
-        if (id != upload_timer || GetTickCount64() < upload_deadline)
-            return;
-        cancel_upload();
-        load_default();
-        redraw();
+        owner = 0;
+        local_picture = Picture{};
+        controller_picture = Picture{};
+        for (HWND hwnd : g_hwnds)
+            RemovePropA(hwnd, painted_owner);
     }
 
-    void begin_show(WPARAM expect_upload)
+    void begin_show(WPARAM requested_owner)
     {
         // The controller posts SHOW to every monitor for a single activation.
-        if (g_privacy_windows_visible)
+        if (owner == static_cast<DWORD>(requested_owner) && g_privacy_windows_visible)
             return;
-        if (expect_upload == 1)
-        {
-            // A thread timer survives monitor removal and window recreation.
-            upload_deadline = GetTickCount64() + 35000;
-            upload_timer = SetTimer(nullptr, 0, 1000, check_upload);
-            if (upload_timer)
-                return;
-            DebugLogLastError(_T("SetTimer privacy upload"));
-        }
-        load_default();
+        owner = static_cast<DWORD>(requested_owner);
+        local_picture = Picture{};
+        controller_picture = Picture{};
+        if (g_privacy_windows_visible)
+            redraw();
     }
 
     bool prepare(HWND hwnd)
@@ -182,7 +156,7 @@ namespace privacy_screen
 
     void present(HWND hwnd)
     {
-        if (!RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) ||
+        if (!repaint(hwnd) ||
             !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
         {
             DebugLogLastError(_T("Present privacy window"));
@@ -190,60 +164,88 @@ namespace privacy_screen
         }
     }
 
-    void after_hide()
-    {
-        cancel_upload();
-        current = Picture{};
-    }
-
     LRESULT receive(HWND hwnd, const COPYDATASTRUCT* message)
     {
-        if (!g_privacy_windows_visible || !IsWindowVisible(hwnd) || !message ||
-            message->dwData != 0x52535031 || !message->lpData)
+        if (!owner || !g_privacy_windows_visible || !IsWindowVisible(hwnd) || !message ||
+            !message->lpData || message->cbData < sizeof(DWORD) || message->cbData > max_payload + sizeof(DWORD) ||
+            (message->dwData != 0x52535032 && message->dwData != 0x52535033))
             return FALSE;
         const auto data = static_cast<const BYTE*>(message->lpData);
-        const bool reset = message->cbData == 1 && data[0] == 255;
-        const bool accepted = reset || update(data, message->cbData);
-        if (!accepted && !upload_timer)
+        DWORD requested_owner;
+        std::memcpy(&requested_owner, data, sizeof(requested_owner));
+        if (requested_owner != owner)
             return FALSE;
-        cancel_upload();
-        if (reset || !accepted)
-            load_default();
-        redraw();
-        return accepted;
+
+        const bool local = message->dwData == 0x52535033;
+        auto& target = local ? local_picture : controller_picture;
+        const DWORD size = message->cbData - static_cast<DWORD>(sizeof(requested_owner));
+        target = Picture{};
+        const bool decoded = !size || update(target, data + sizeof(requested_owner), size);
+        if (local && controller_picture.pixels)
+            return 4; // The controller image remains selected, even for a late CM reply.
+        const bool complete = redraw();
+        if (!decoded)
+            return 2;
+        if (!complete)
+        {
+            // Do not leave a partial update across monitors. Keep the opaque
+            // base and repaint the next available source on every monitor.
+            target = Picture{};
+            redraw();
+            return 3;
+        }
+        return 1;
+    }
+
+    bool draw_picture(HDC dc, const RECT& client, Gdiplus::Bitmap& image, BYTE mode)
+    {
+        using namespace Gdiplus;
+        const REAL w = static_cast<REAL>(client.right), h = static_cast<REAL>(client.bottom);
+        const REAL iw = static_cast<REAL>(image.GetWidth()), ih = static_cast<REAL>(image.GetHeight());
+        if (iw <= 0 || ih <= 0)
+            return false;
+        RectF dest(0, 0, w, h), src(0, 0, iw, ih);
+        if (mode == 0)
+        {
+            const REAL scale = (std::min)(iw / w, ih / h);
+            src = RectF((iw - w * scale) / 2, (ih - h * scale) / 2, w * scale, h * scale);
+        }
+        else if (mode == 1)
+        {
+            const REAL scale = (std::min)(w / iw, h / ih);
+            dest = RectF((w - iw * scale) / 2, (h - ih * scale) / 2, iw * scale, ih * scale);
+        }
+        Graphics graphics(dc);
+        return graphics.GetLastStatus() == Ok &&
+            graphics.DrawImage(&image, dest, src.X, src.Y, src.Width, src.Height, UnitPixel) == Ok;
     }
 
     bool paint(HWND hwnd, HDC dc)
     {
-        RECT client;
-        if (!current.pixels && !upload_timer)
+        if (!owner)
             return false;
-        if (!GetClientRect(hwnd, &client))
-            return true;
+        RECT client;
         const auto black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-        FillRect(dc, &client, black);
+        if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0 ||
+            !FillRect(dc, &client, black))
+        {
+            RemovePropA(hwnd, painted_owner);
+            return true;
+        }
+        const auto& current = controller_picture.pixels ? controller_picture : local_picture;
         if (current.pixels)
         {
-            using namespace Gdiplus;
-            Bitmap image(current.width, current.height, current.width * 4, PixelFormat32bppRGB, current.pixels.get());
-            Graphics graphics(dc);
-            const REAL w = static_cast<REAL>(client.right), h = static_cast<REAL>(client.bottom);
-            const REAL iw = static_cast<REAL>(current.width), ih = static_cast<REAL>(current.height);
-            RectF dest(0, 0, w, h), src(0, 0, iw, ih);
-            if (current.mode == 0 && w > 0 && h > 0)
-            {
-                const REAL scale = (std::min)(iw / w, ih / h);
-                src = RectF((iw - w * scale) / 2, (ih - h * scale) / 2, w * scale, h * scale);
-            }
-            else if (current.mode == 1)
-            {
-                const REAL scale = (std::min)(w / iw, h / ih);
-                dest = RectF((w - iw * scale) / 2, (h - ih * scale) / 2, iw * scale, ih * scale);
-            }
-            graphics.DrawImage(&image, dest, src.X, src.Y, src.Width, src.Height, UnitPixel);
+            Gdiplus::Bitmap image(current.width, current.height, current.width * 4,
+                PixelFormat32bppRGB, current.pixels.get());
+            picture_drawn = image.GetLastStatus() == Gdiplus::Ok && draw_picture(dc, client, image, current.mode);
+        }
+        else
+        {
+            auto bitmap = g_bitmapLoader.GetBitmap();
+            picture_drawn = bitmap && draw_picture(dc, client, *bitmap, 1);
         }
 
-        constexpr auto text = L"RustDesk  \u00b7  Remote session  \u00b7  Ctrl+P to exit privacy mode";
+        constexpr auto text = L"RustDesk  \u00b7  Remote session  \u00b7  Press Ctrl+Shift+P to exit privacy mode";
         const int dpi = GetDeviceCaps(dc, LOGPIXELSY);
         HFONT font = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
@@ -261,6 +263,10 @@ namespace privacy_screen
         SelectObject(dc, old);
         if (font)
             DeleteObject(font);
+        if (GdiFlush() && SetPropA(hwnd, painted_owner, reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(owner))))
+            painted = hwnd;
+        else
+            RemovePropA(hwnd, painted_owner);
         return true;
     }
 }

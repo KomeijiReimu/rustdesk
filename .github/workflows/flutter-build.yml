@@ -3,6 +3,9 @@ name: Build the flutter version of the RustDesk
 on:
   workflow_call:
     inputs:
+      candidate:
+        type: boolean
+        default: false
       upload-artifact:
         type: boolean
         default: true
@@ -67,6 +70,7 @@ env:
   VCPKG_CMAKE_VERSION: "4.3.0"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
   VERSION: "1.5.5"
+  CANDIDATE_VERSION: "1.5.5-13"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_RELEASE_TAG: ${{ inputs.upload-artifact && github.repository == 'KomeijiReimu/rustdesk' && github.ref_type == 'tag' && inputs.upload-tag == github.ref_name && github.ref_name || '' }}
@@ -78,7 +82,7 @@ env:
 # Builds that publish (upload-artifact: nightly and tags) neither restore nor save a cache: the
 # vcpkg binary, run-vcpkg, run-on-arch image and bridge caches are skipped there, and so is exporting
 # the cache token to the build steps. Other workflow runs can write those caches, so a published
-# binary must not be built from one. CI runs keep them. There is no rust-cache here: its ~2 GB
+# binary must not be built from one. Candidates skip them too. There is no rust-cache here: its ~2 GB
 # entries rarely hit within the repository's 10 GB cache limit and evicted everything else.
 jobs:
   validate-update-metadata-keys:
@@ -86,11 +90,24 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Reject unauthorized candidate builds before any build or publishing jobs
+        if: inputs.candidate
+        shell: bash
+        run: |
+          [[ "$GITHUB_REPOSITORY" == 'KomeijiReimu/rustdesk' &&
+             "$GITHUB_REF" == 'refs/heads/work/session-fixes-15513' &&
+             "$GITHUB_EVENT_NAME" == 'workflow_dispatch' &&
+             "$UPLOAD_ARTIFACT" == false && "$PUBLISH_UPDATE_METADATA" == false ]] || exit 1
+
       - name: Checkout source code
-        if: ${{ inputs.publish-update-metadata || github.ref_type == 'tag' }}
+        if: ${{ inputs.candidate || inputs.publish-update-metadata || github.ref_type == 'tag' }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
+
+      - name: Check fork candidate version
+        if: inputs.candidate
+        run: test "$(< FORK_VERSION)" = "$CANDIDATE_VERSION"
 
       - name: Check fork release version
         if: ${{ github.ref_type == 'tag' && github.repository == 'KomeijiReimu/rustdesk' }}
@@ -122,12 +139,9 @@ jobs:
         run: python res/update/generate_update_metadata.py check-key
 
   generate-sbom:
+    if: ${{ !inputs.candidate }}
     needs: [validate-update-metadata-keys]
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: write
-
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -160,12 +174,16 @@ jobs:
 
   generate-bridge:
     needs: [validate-update-metadata-keys]
+    permissions:
+      contents: read
     uses: ./.github/workflows/bridge.yml
     with:
-      use-cache: ${{ !inputs.upload-artifact }}
+      use-cache: ${{ !inputs.upload-artifact && !inputs.candidate }}
 
   build-RustDeskTempTopMostWindow:
     needs: [validate-update-metadata-keys]
+    permissions:
+      contents: read
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
     strategy:
       fail-fast: false
@@ -175,12 +193,17 @@ jobs:
               target: windows-2022,
               platform: x64,
             }
-          - {
+          - &dll-arm64 {
               target: windows-11-arm,
               platform: ARM64,
             }
+        candidate: ["${{ inputs.candidate }}"]
+        exclude:
+          - candidate: true
+            job: *dll-arm64
     with:
-      upload-artifact: ${{ inputs.upload-artifact }}
+      # This nested workflow only passes the DLL to the Windows build via Actions.
+      upload-artifact: ${{ inputs.upload-artifact || inputs.candidate }}
       target: ${{ matrix.job.target }}
       configuration: Release
       platform: ${{ matrix.job.platform }}
@@ -204,7 +227,7 @@ jobs:
               vcpkg-triplet: x64-windows-static,
               build-args: "--vram",
             }
-          - {
+          - &windows-arm64 {
               target: aarch64-pc-windows-msvc,
               os: windows-11-arm,
               arch: aarch64,
@@ -214,9 +237,13 @@ jobs:
               # no NV/Intel/AMD hardware exists on Windows-on-ARM, so vram stays disabled here.
               build-args: "",
             }
+        candidate: ["${{ inputs.candidate }}"]
+        exclude:
+          - candidate: true
+            job: *windows-arm64
     steps:
       - name: Export GitHub Actions cache environment variables
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
         with:
           script: |
@@ -347,11 +374,11 @@ jobs:
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          doNotCache: ${{ inputs.upload-artifact || inputs.candidate }}
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: ./.github/actions/vcpkg-cache-restore
         with:
           name: ${{ matrix.job.target }}
@@ -464,7 +491,7 @@ jobs:
 
       - name: Download RustDeskTempTopMostWindow artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: ${{ inputs.upload-artifact }}
+        if: ${{ inputs.upload-artifact || inputs.candidate }}
         with:
           name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
           path: "./rustdesk"
@@ -528,7 +555,7 @@ jobs:
 
       - name: Build self-extracted executable
         shell: bash
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: ${{ inputs.upload-artifact || inputs.candidate }}
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
@@ -538,7 +565,31 @@ jobs:
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
 
+      - name: Verify the candidate EXE installs the service and privacy renderer offline
+        if: inputs.candidate && matrix.job.arch == 'x86_64'
+        timeout-minutes: 5
+        run: |
+          $installer = "rustdesk-$env:CANDIDATE_VERSION-x86_64-install.exe"
+          Rename-Item -LiteralPath "./SignOutput/rustdesk-$env:VERSION-x86_64.exe" -NewName $installer
+          ./.github/scripts/check-candidate-installer.ps1 "./SignOutput/$installer"
+          Set-Content ./SignOutput/COMMIT.txt $env:GITHUB_SHA -Encoding ascii
+          $hash = (Get-FileHash "./SignOutput/$installer" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content ./SignOutput/SHA256SUMS "$hash  $installer" -Encoding ascii
+
+      - name: Upload verified Windows x64 candidate
+        if: inputs.candidate && matrix.job.arch == 'x86_64'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: candidate-${{ env.CANDIDATE_VERSION }}-windows-x64
+          path: |
+            SignOutput/rustdesk-${{ env.CANDIDATE_VERSION }}-x86_64-install.exe
+            SignOutput/COMMIT.txt
+            SignOutput/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Add MSBuild to PATH
+        if: ${{ !inputs.candidate }}
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
         with:
           # Select the MSBuild process architecture; -p:Platform sets the MSI target.
@@ -649,6 +700,7 @@ jobs:
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-for-windows-sciter:
+    if: ${{ !inputs.candidate }}
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
     needs: [validate-update-metadata-keys]
     runs-on: ${{ matrix.job.os }}
@@ -1027,7 +1079,7 @@ jobs:
       fail-fast: false
       matrix:
         job:
-          - {
+          - &macos-x64 {
               target: x86_64-apple-darwin,
               os: macos-26-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
               extra-build-args: "",
@@ -1044,9 +1096,13 @@ jobs:
               arch: aarch64,
               vcpkg-triplet: arm64-osx,
             }
+        candidate: ["${{ inputs.candidate }}"]
+        exclude:
+          - candidate: true
+            job: *macos-x64
     steps:
       - name: Export GitHub Actions cache environment variables
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
         with:
           script: |
@@ -1192,11 +1248,11 @@ jobs:
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          doNotCache: ${{ inputs.upload-artifact || inputs.candidate }}
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: ./.github/actions/vcpkg-cache-restore
         with:
           name: ${{ matrix.job.target }}
@@ -1345,9 +1401,6 @@ jobs:
     concurrency:
       group: signed-update-${{ inputs.upload-tag }}
       cancel-in-progress: false
-    permissions:
-      # Required to inspect and publish signed release assets for the target tag.
-      contents: write
     steps:
       - name: Refuse to replace published update metadata
         shell: bash
@@ -1576,20 +1629,26 @@ jobs:
               reltype: release,
               suffix: "",
             }
-          - {
+          - &android-armv7 {
               arch: armv7,
               target: armv7-linux-androideabi,
               os: ubuntu-24.04,
               reltype: release,
               suffix: "",
             }
-          - {
+          - &android-x64 {
               arch: x86_64,
               target: x86_64-linux-android,
               os: ubuntu-24.04,
               reltype: release,
               suffix: "",
             }
+        candidate: ["${{ inputs.candidate }}"]
+        exclude:
+          - candidate: true
+            job: *android-armv7
+          - candidate: true
+            job: *android-x64
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
@@ -1603,7 +1662,7 @@ jobs:
           swap-storage: false
 
       - name: Export GitHub Actions cache environment variables
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
         with:
           script: |
@@ -1692,11 +1751,11 @@ jobs:
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          doNotCache: ${{ inputs.upload-artifact || inputs.candidate }}
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: ./.github/actions/vcpkg-cache-restore
         with:
           name: ${{ matrix.job.target }}
@@ -1780,10 +1839,19 @@ jobs:
           esac
 
       - name: Upload Rustdesk library to Artifacts
+        if: ${{ !inputs.candidate }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: librustdesk.so.${{ matrix.job.target }}
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
+
+      - name: Set a distinct QA launcher label and application ID without changing the JNI namespace
+        if: inputs.candidate
+        working-directory: flutter/android/app
+        run: |
+          sed -i 's/applicationId "com.carriez.flutter_hbb"/applicationId "com.carriez.flutter_hbb.qa15513"/' build.gradle
+          sed -i 's/android:label="RustDesk"/android:label="RustDesk QA"/; s/android:label="RustDesk Input"/android:label="RustDesk QA Input"/' src/main/AndroidManifest.xml
+          sed -i 's/>RustDesk Remote Keyboard</>RustDesk QA Remote Keyboard</' src/main/res/values/strings.xml
 
       - name: Build rustdesk
         shell: bash
@@ -1796,6 +1864,9 @@ jobs:
           if [[ -n "$ANDROID_RELEASE_TAG" ]]; then
             code=$(bash .github/scripts/android-version-code.sh "$ANDROID_RELEASE_TAG" "${{ matrix.job.arch }}")
             build_number=("--build-number=$code")
+          elif [[ "${{ inputs.candidate }}" == true ]]; then
+            code=$(bash .github/scripts/android-version-code.sh "$CANDIDATE_VERSION" aarch64)
+            build_number=("--build-number=$code" "--build-name=$CANDIDATE_VERSION")
           fi
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platforms;android-36.1"
@@ -1841,6 +1912,38 @@ jobs:
             ;;
           esac
           popd
+
+      - name: Verify the release APK, QA package, version and disposable signature
+        if: inputs.candidate && matrix.job.arch == 'aarch64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk="rustdesk-$CANDIDATE_VERSION-arm64-v8a-qa.apk"
+          mkdir candidate
+          mv "rustdesk-$VERSION-aarch64.apk" "candidate/$apk"
+          code=$(bash .github/scripts/android-version-code.sh "$CANDIDATE_VERSION")
+          cd candidate
+          certs=$("$tools/apksigner" verify --verbose --print-certs "$apk")
+          grep -Fx 'Number of signers: 1' <<< "$certs"
+          grep -E '^Signer #1 certificate DN: .*CN=Android Debug(,|$)' <<< "$certs"
+          badging=$("$tools/aapt2" dump badging "$apk")
+          [[ $badging == "package: name='com.carriez.flutter_hbb.qa15513' versionCode='$code' versionName='$CANDIDATE_VERSION'"* ]]
+          [[ $badging != *application-debuggable* ]]
+          grep -E "^(application-label:|application: label=)'RustDesk QA'" <<< "$badging"
+          grep -E "^native-code: 'arm64-v8a'[[:space:]]*$" <<< "$badging"
+          unzip -tq "$apk" lib/arm64-v8a/librustdesk.so
+          printf '%s\n' "$GITHUB_SHA" > COMMIT.txt
+          sha256sum "$apk" > SHA256SUMS
+
+      - name: Upload verified Android arm64 QA candidate
+        if: inputs.candidate && matrix.job.arch == 'aarch64'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: candidate-${{ env.CANDIDATE_VERSION }}-android-arm64-qa
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Stage unsigned APK for signing
         if: env.ANDROID_RELEASE_TAG != ''
@@ -2048,8 +2151,6 @@ jobs:
   publish-rustdesk-android:
     needs: [sign-rustdesk-android]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -2085,7 +2186,7 @@ jobs:
               deb_arch: amd64,
               vcpkg-triplet: x64-linux,
             }
-          - {
+          - &linux-arm64 {
               arch: aarch64,
               target: aarch64-unknown-linux-gnu,
               distro: ubuntu18.04,
@@ -2093,9 +2194,13 @@ jobs:
               deb_arch: arm64,
               vcpkg-triplet: arm64-linux,
             }
+        candidate: ["${{ inputs.candidate }}"]
+        exclude:
+          - candidate: true
+            job: *linux-arm64
     steps:
       - name: Export GitHub Actions cache environment variables
-        if: ${{ !inputs.upload-artifact }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate }}
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
         with:
           script: |
@@ -2169,11 +2274,11 @@ jobs:
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: ${{ inputs.upload-artifact }}
+          doNotCache: ${{ inputs.upload-artifact || inputs.candidate }}
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
-        if: ${{ !inputs.upload-artifact && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
+        if: ${{ !inputs.upload-artifact && !inputs.candidate && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
         uses: ./.github/actions/vcpkg-cache-restore
         with:
           name: ${{ matrix.job.target }}
@@ -2237,7 +2342,7 @@ jobs:
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
-          githubToken: ${{ !inputs.upload-artifact && github.token || '' }}
+          githubToken: ${{ !inputs.upload-artifact && !inputs.candidate && github.token || '' }}
           setup: |
             ls -l "${PWD}"
             ls -l /opt/artifacts/vcpkg/installed
@@ -2320,6 +2425,12 @@ jobs:
             fi
             echo $JOBS
             cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
+            if [[ "${{ inputs.candidate }}" == true ]]; then
+              # Exercise the root session_drop tests with the same Flutter/IPC features as the binary.
+              cargo test --locked --release -p rustdesk --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake || exit 1
+              cargo test --locked --release -p scrap --features drm || exit 1
+              cargo test --locked --release -p clipboard --features unix-file-copy-paste || exit 1
+            fi
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 
@@ -2495,7 +2606,7 @@ jobs:
       # deb that was just built.
       - name: Upload deb
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: env.UPLOAD_ARTIFACT == 'true' || matrix.job.arch == 'x86_64'
+        if: ${{ !inputs.candidate && (inputs.upload-artifact || matrix.job.arch == 'x86_64') }}
         with:
           name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
           path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
@@ -2515,7 +2626,7 @@ jobs:
         if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
         uses: rustdesk-org/arch-makepkg-action@04200739ed1d0bf6f2188b6736b26a767c57a7f9 # no release tag; commit 2026-05-26
         with:
-          packages:
+          packages: ""
           scripts: |
             cd res && HBB=`pwd`/.. FLUTTER=1 makepkg -f
 
@@ -3258,8 +3369,6 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
     env:
       RELEASE_NAME: web-basic
     steps:
