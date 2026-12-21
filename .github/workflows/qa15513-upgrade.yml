@@ -1,0 +1,72 @@
+name: Windows candidate offline upgrades
+on:
+  push:
+    branches: [qa/check-15513]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - previous: '1.5.5-7'
+            digest: 1d47999b077efd686c4e634b136e8e9ad789e0794fa5366900fcda6dcb72dcf8
+          - previous: '1.5.5-11'
+            digest: 051e011a3b8078085bef165b17173c4955fc8a4a13864a49fe329853d4838f42
+          - previous: '1.5.5-12'
+            digest: 2ad6e3e5d0c23c2cdece1ac67c17aa1162300f61ee9173a501ca822339d25125
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Download the exact previous build, candidate installer and renderer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ matrix.previous }}
+          OLD_SHA: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir upgrade-qa && cd upgrade-qa
+          if [[ "$PREVIOUS" == 1.5.5-11 ]]; then
+            # The 1.5.5-11 release was withdrawn. Install its original, unpacked CI tree.
+            gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17289154425/zip > previous.zip
+            echo "$OLD_SHA  previous.zip" | sha256sum -c -
+          else
+            curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 "https://github.com/KomeijiReimu/rustdesk/releases/download/$PREVIOUS/rustdesk-1.5.5-x86_64.exe" -o previous.exe
+            echo "$OLD_SHA  previous.exe" | sha256sum -c -
+          fi
+          test "$(gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17441387830 --jq '.workflow_run.id')" = 50800282097
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17441387830/zip > candidate.zip
+          echo 'eebecd45da1b89d436341764c5640e395956cb8bd2c371d25f4c82204f5e5a81  candidate.zip' | sha256sum -c -
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17437880597/zip > renderer.zip
+          echo '8225345bbbf240c222b575878b007c67ba03b405d991167524efa73c1ec86cc4  renderer.zip' | sha256sum -c -
+      - name: Verify payloads and exercise the installed service offline
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Resolve-Path ./upgrade-qa).Path
+          $previous = "$dir\previous.exe"
+          if (Test-Path "$dir\previous.zip") {
+            Expand-Archive "$dir\previous.zip" -DestinationPath "$dir\previous"
+            $previous = "$dir\previous\rustdesk.exe"
+          }
+          Expand-Archive "$dir\candidate.zip" -DestinationPath "$dir\candidate"
+          Expand-Archive "$dir\renderer.zip" -DestinationPath "$dir\renderer"
+          $installer = "$dir\candidate\rustdesk-1.5.5-13-x86_64-install.exe"
+          if ((Get-Content "$dir\candidate\COMMIT.txt" -Raw).Trim() -cne 'e892fff080dc7999845ccbf5840172ab4f2915fa') { throw 'Candidate SHA mismatch' }
+          $sha = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content "$dir\candidate\SHA256SUMS" -Raw).TrimEnd() -cne "$sha  rustdesk-1.5.5-13-x86_64-install.exe") { throw 'Candidate EXE mismatch' }
+          Write-Host "Candidate EXE SHA-256: $sha"
+          $signature = (Get-AuthenticodeSignature -FilePath $installer).Status
+          if ($signature -ne 'NotSigned') { throw "Unexpected QA signature status: $signature" }
+          Write-Host "QA Authenticode: $signature"
+          $renderer = (Get-FileHash "$dir\renderer\WindowInjection.dll").Hash
+          .\qa15513\upgrade.ps1 -PreviousInstaller $previous -CandidateInstaller $installer -RendererSha256 $renderer
+          Write-Host 'Verified uninstall cleanup'
