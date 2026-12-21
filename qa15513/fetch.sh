@@ -50,6 +50,14 @@ asset() {
     size=$(awk -v n="$name" '$3==n {print $2}' qa15513/manifest.txt)
     download "1.5.5-13/$name" "$hash" "$size"
 }
+extract_zip() {
+    if [[ $RUNNER_OS == Windows ]]; then
+        ZIP_SOURCE="$1" ZIP_DEST="$2" pwsh -NoProfile -NonInteractive -Command \
+            '$ErrorActionPreference="Stop"; [IO.Compression.ZipFile]::ExtractToDirectory($env:ZIP_SOURCE, $env:ZIP_DEST)'
+    else
+        unzip -q "$1" -d "$2"
+    fi
+}
 archive() {
     local name=$1 dest=$2 id sha
     id=$(awk -v n="$name" '$3==n {print $1}' qa15513/artifacts.txt)
@@ -57,14 +65,14 @@ archive() {
     [[ $id =~ ^[0-9]+$ ]]
     gh api "repos/KomeijiReimu/rustdesk/actions/artifacts/$id/zip" > "$dest.zip"
     verify_file "$sha" "$dest.zip"
-    unzip -q "$dest.zip" -d "$dest"
+    extract_zip "$dest.zip" "$dest"
 }
 old_exe() {
     case $1 in
         7) download 1.5.5-7/rustdesk-1.5.5-x86_64.exe 1d47999b077efd686c4e634b136e8e9ad789e0794fa5366900fcda6dcb72dcf8 26457088;;
         11) gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17289154425/zip > previous.zip
             verify_file 051e011a3b8078085bef165b17173c4955fc8a4a13864a49fe329853d4838f42 previous.zip
-            unzip -q previous.zip -d 1.5.5-11;;
+            extract_zip previous.zip 1.5.5-11;;
         12) download 1.5.5-12/rustdesk-1.5.5-x86_64.exe 2ad6e3e5d0c23c2cdece1ac67c17aa1162300f61ee9173a501ca822339d25125 26763264;;
         *) exit 1;;
     esac
@@ -99,7 +107,8 @@ case $1 in
     asset rustdesk-1.5.5-x86-sciter.exe
     archive rustdesk-unsigned-windows-x86_64 rustdesk
     archive topmostwindow-artifacts-x64 renderer
-    cmp renderer/WindowInjection.dll rustdesk/WindowInjection.dll
+    renderer_sha=$(sha256sum renderer/WindowInjection.dll)
+    verify_file "${renderer_sha%% *}" rustdesk/WindowInjection.dll
     ;;
   upgrade|candidate-exe)
     old_exe "$2"
@@ -110,7 +119,7 @@ case $1 in
     else
         archive candidate-1.5.5-13-windows-x64 candidate
         test "$(tr -d '\r\n' < candidate/COMMIT.txt)" = "$(cat qa15513/revision.txt)"
-        (cd candidate && sha256sum rustdesk-1.5.5-13-x86_64-install.exe | tee actual && tr -d '\r' < SHA256SUMS | cmp actual -)
+        (cd candidate && actual=$(sha256sum rustdesk-1.5.5-13-x86_64-install.exe) && test "$actual" = "$(tr -d '\r' < SHA256SUMS)" && echo "$actual")
         mv candidate/rustdesk-1.5.5-13-x86_64-install.exe new-install.exe
     fi
     ;;
