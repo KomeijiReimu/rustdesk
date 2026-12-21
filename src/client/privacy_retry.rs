@@ -127,7 +127,11 @@ impl State {
             return false;
         }
         if status.request_id == 0 {
-            // A manual switch supersedes inherited checks, but not local revocation.
+            // Older hosts sent untagged stops. A reason-bearing exit belongs
+            // to a particular request and cannot supersede a manual switch.
+            if !status.reason.is_empty() && (!self.allow_inherited || self.request.is_some()) {
+                return false;
+            }
             if !self.allow_inherited && !matches!(status.state.as_str(), "stopping" | "off") {
                 return false;
             }
@@ -267,7 +271,8 @@ impl<T: InvokeUiSession> Remote<T> {
             self.privacy_retry.waiting = toggle.on && inherited.is_empty();
         }
         if !inherited.is_empty() {
-            self.publish_privacy(local_status("unknown", inherited, true), !managed);
+            let state = if managed { "unknown" } else { "legacy" };
+            self.publish_privacy(local_status(state, inherited, true), !managed);
         } else if let Some(toggle) = login.filter(|t| t.on) {
             if !managed && self.defer_privacy_restore {
                 self.publish_privacy(local_status("deferred", toggle.impl_key, false), false);
@@ -343,8 +348,14 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.is_connected || !self.handler.is_default() || !self.privacy_retry.accept(&status) {
             return;
         }
-        if remote_stop {
+        // Terminal repair loss, like PrvOffUnknown, is not a decision to
+        // disable restore. Older reasonless stops keep their existing behavior.
+        if remote_stop && !(status.state == "off" && status.reason == "lost") {
             self.suppress_privacy_restore();
+        }
+        if !remote_stop || status.state != "off" || status.on
+            || !matches!(status.reason.as_str(), "local" | "revoked" | "lost") {
+            status.reason.clear();
         }
         match status.state.as_str() {
             "active" if !status.on || !status.screen || !status.input => {
@@ -435,7 +446,7 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         }
         let (name, on) = match state {
-            PrvOnSucceeded => ("unknown", true),
+            PrvOnSucceeded => ("legacy", true),
             PrvNotSupported => ("unsupported", false),
             PrvOnFailedDenied => ("denied", false),
             PrvOnFailedPlugin | PrvOnFailed => ("failed", false),
@@ -490,6 +501,19 @@ mod tests {
             let new = privacy_message(request.clone(), false);
             assert_eq!(new.misc().toggle_privacy_mode(), &request);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_exit_is_terminal_only_for_its_own_request() {
+        let mut state = State { managed: true, ..Default::default() };
+        state.sent(&TogglePrivacyMode { request_id: 2, on: true, ..Default::default() });
+        let mut exit = PrivacyStatus { state: "off".into(), reason: "local".into(), ..Default::default() };
+        assert!(!state.accept(&exit));
+        exit.request_id = 1;
+        assert!(!state.accept(&exit));
+        exit.request_id = 2;
+        assert!(state.accept(&exit));
+        assert!(!state.accept(&PrivacyStatus { request_id: 2, state: "active".into(), ..Default::default() }));
     }
 
     #[tokio::test(start_paused = true)]

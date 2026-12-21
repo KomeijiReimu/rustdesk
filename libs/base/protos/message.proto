@@ -1133,6 +1133,7 @@ message PrivacyStatus {
   bool screen = 4;
   bool input = 5;
   bool on = 6;
+  string reason = 7; // Confirmed off only: local, revoked, lost; empty otherwise.
 }
 message FileDragPoint {
   sint32 x = 1;

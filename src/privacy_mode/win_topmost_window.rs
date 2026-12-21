@@ -1,4 +1,4 @@
-use super::{PrivacyMode, INVALID_PRIVACY_MODE_CONN_ID};
+use super::{win_input::Stop, PrivacyMode, INVALID_PRIVACY_MODE_CONN_ID};
 use crate::{
     platform::windows::{
         desktop_changed, get_current_process_session_id, get_session_id_of_process, get_user_token,
@@ -111,10 +111,14 @@ pub(crate) fn entry_interrupted(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<OpenError>(), Some(OpenError::Interrupted))
 }
 
-fn entry_failure(error: anyhow::Error, stopped_by_rollback: bool) -> anyhow::Error {
+fn entry_failure(error: anyhow::Error, stop: Stop) -> anyhow::Error {
     // Before first paint there is no owner to receive the normal local-exit
     // notification. An independent hook exit takes precedence over a retry.
-    if stopped_by_rollback { error } else { OpenError::Interrupted.into() }
+    match stop {
+        Stop::Requested => error,
+        Stop::Local => OpenError::Interrupted.into(),
+        Stop::Lost => anyhow::anyhow!("Privacy input hook stopped during setup"),
+    }
 }
 
 fn token_error(code: i32, prelogin: Option<bool>) -> anyhow::Error {
@@ -280,7 +284,7 @@ impl PrivacyMode for PrivacyModeImpl {
         }
 
         hide_result?;
-        unhook_result
+        unhook_result.map(|stop| stop.finish(conn_id, &self.impl_key))
     }
 
     #[inline]
@@ -496,7 +500,7 @@ impl PrivacyModeImpl {
             .and_then(|_| wait_find_privacy_hwnds(pid, PRIVACY_WINDOW_WAIT_MILLIS, Some(conn_id)))
             .and_then(|visible| {
                 if !super::win_input::is_active() {
-                    bail!(OpenError::Interrupted);
+                    bail!("Privacy input hook inactive");
                 }
                 visible
                     .first()
@@ -949,10 +953,13 @@ mod tests {
 
     #[test]
     fn local_exit_before_first_paint_overrides_a_concurrent_desktop_retry() {
-        let stopped = entry_failure(OpenError::DesktopNotReady.into(), false);
+        let stopped = entry_failure(OpenError::DesktopNotReady.into(), Stop::Local);
         assert!(entry_interrupted(&stopped));
         assert!(!retryable_open_error(&stopped));
-        let locked = entry_failure(OpenError::DesktopNotReady.into(), true);
+        let failure = entry_failure(OpenError::DesktopNotReady.into(), Stop::Lost);
+        assert!(!entry_interrupted(&failure));
+        assert!(!retryable_open_error(&failure));
+        let locked = entry_failure(OpenError::DesktopNotReady.into(), Stop::Requested);
         assert!(!entry_interrupted(&locked));
         assert!(waiting_for_desktop(&locked));
     }

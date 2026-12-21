@@ -731,6 +731,7 @@ impl InvokeUiSession for FlutterHandler {
             "privacy_status",
             &[
                 ("state", status.state.as_str()),
+                ("reason", status.reason.as_str()),
                 ("impl_key", status.impl_key.as_str()),
                 ("screen", flag(status.screen)),
                 ("input", flag(status.input)),

@@ -4,7 +4,7 @@ mod input;
 mod screen;
 
 use super::{PrivacyMode, PrivacyModeState, PRIVACY_MODE, PRIVACY_MODE_IMPL_LINUX};
-use crate::{ipc::Data, server::AUTHED_CONNS};
+use crate::server::AUTHED_CONNS;
 pub(crate) use guest::configured as guest_desktop;
 use hbb_common::{
     anyhow::{anyhow, ensure},
@@ -209,10 +209,17 @@ fn check_guest_controller(owner: i32) -> ResultType<()> {
 
 // Setup can wait on the desktop. Only the still-live async caller may publish
 // the result; a timeout or cancellation drops both independent X connections.
-pub(super) async fn activate(owner: i32, cancelled: Arc<AtomicBool>) -> ResultType<bool> {
+pub(super) async fn activate(owner: i32, cancelled: Arc<AtomicBool>, signal: super::ExitSignal) -> ResultType<bool> {
     ensure!(owner > 0, "Missing privacy owner");
-    if super::check_on_conn_id(owner).transpose()?.unwrap_or(false) {
-        return Ok(true);
+    {
+        let mode = PRIVACY_MODE.lock().unwrap();
+        if signal.lock().unwrap().is_some() { return Ok(false); }
+        if let Some(mode) = mode.as_ref() {
+            if mode.check_on_conn_id(owner)? {
+                *super::EXIT_SIGNAL.lock().unwrap() = Some((owner, signal));
+                return Ok(true);
+            }
+        }
     }
     if guest_desktop() {
         check_guest_controller(owner)?;
@@ -252,6 +259,7 @@ pub(super) async fn activate(owner: i32, cancelled: Arc<AtomicBool>) -> ResultTy
     let mut mode = PRIVACY_MODE.lock().unwrap();
     let mode = mode.as_mut().ok_or_else(|| anyhow!("No privacy backend"))?;
     if mode.check_on_conn_id(owner)? {
+        *super::EXIT_SIGNAL.lock().unwrap() = Some((owner, signal));
         return Ok(true);
     }
     if display.guest.is_some() {
@@ -275,6 +283,7 @@ pub(super) async fn activate(owner: i32, cancelled: Arc<AtomicBool>) -> ResultTy
         mode.clear();
         return Err(error.into());
     }
+    *super::EXIT_SIGNAL.lock().unwrap() = Some((owner, signal));
     tokio::task::spawn_blocking(move || load_local_picture(picture, size));
     Ok(true)
 }
@@ -288,10 +297,10 @@ fn watch(weak: Weak<Display>) {
         };
         let state = match display.check(&mut last_portal_check) {
             Ok(false) => continue,
-            Ok(true) => PrivacyModeState::OffByPeer,
+            Ok(true) => super::Exit::Local,
             Err(error) => {
                 log::trace!("Privacy protection ended: {error}");
-                PrivacyModeState::OffUnknown
+                super::Exit::Retry
             }
         };
         // Serialize with handoff. A previous watchdog must not stop a new lease,
@@ -307,26 +316,8 @@ fn watch(weak: Weak<Display>) {
         let owner = lease.owner;
         active.take();
         drop(active);
-        super::unpublish(owner);
         drop(display);
-        if let Some(conn) = AUTHED_CONNS
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|c| c.conn_id == owner)
-        {
-            if conn
-                .sender
-                .send(Data::PrivacyModeState((
-                    owner,
-                    state,
-                    PRIVACY_MODE_IMPL_LINUX.into(),
-                )))
-                .is_err()
-            {
-                log::trace!("Privacy owner disconnected");
-            }
-        }
+        super::platform_exit(owner, PRIVACY_MODE_IMPL_LINUX, state);
         return;
     }
 }

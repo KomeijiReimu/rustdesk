@@ -1,7 +1,7 @@
 use super::{PrivacyMode, PrivacyModeState, INVALID_PRIVACY_MODE_CONN_ID, NO_PHYSICAL_DISPLAYS};
 use crate::{platform::windows::reg_display_settings, virtual_display_manager};
 use hbb_common::{
-    allow_err, bail, config::Config, log, tokio::sync::mpsc::UnboundedSender, ResultType,
+    allow_err, bail, config::Config, log, ResultType,
 };
 use std::{
     io::Error,
@@ -68,25 +68,6 @@ pub(super) fn check_current_displays() -> ResultType<()> {
     }))
 }
 
-fn notify_privacy_mode_exit<'a>(
-    connections: impl IntoIterator<Item = (i32, &'a UnboundedSender<crate::ipc::Data>)>,
-    owner_id: i32,
-    state: PrivacyModeState,
-) -> ResultType<()> {
-    let Some((_, sender)) = connections
-        .into_iter()
-        .find(|(conn_id, _)| *conn_id == owner_id)
-    else {
-        bail!("Privacy mode owner connection {} is unavailable.", owner_id);
-    };
-    sender.send(crate::ipc::Data::PrivacyModeState((
-        owner_id,
-        state,
-        PRIVACY_MODE_IMPL.to_owned(),
-    )))?;
-    Ok(())
-}
-
 pub fn check_privacy_mode() {
     // Retry next tick while another thread activates or restores privacy mode.
     let mut privacy_mode = match super::PRIVACY_MODE.try_lock() {
@@ -115,25 +96,17 @@ pub fn check_privacy_mode() {
 
     let cleanup = privacy_mode.turn_off_privacy(conn_id, None);
     if privacy_mode.pre_conn_id() == INVALID_PRIVACY_MODE_CONN_ID {
-        super::unpublish(conn_id);
+        // An independent hook exit already consumed the owner's signal.
+        let exit = if matches!(cleanup, Ok(true)) { super::Exit::Retry } else { super::Exit::Lost };
+        super::platform_exit(conn_id, PRIVACY_MODE_IMPL, exit);
     }
-    // The connection manager may be absent; notify the owner through its server channel.
-    let notification = {
-        let connections = crate::server::AUTHED_CONNS.lock().unwrap();
-        notify_privacy_mode_exit(
-            connections.iter().map(|conn| (conn.conn_id, &conn.sender)),
-            conn_id,
-            if matches!(cleanup, Ok(true)) { PrivacyModeState::OffUnknown } else { PrivacyModeState::OffByPeer },
-        )
-    };
     hbb_common::throttled_log!(
         STATE_CHECK_LOG_INTERVAL,
         error,
-        "Privacy mode is no longer active: {}; conn_id: {}; cleanup: {:?}; notification: {:?}",
+        "Privacy mode is no longer active: {}; conn_id: {}; cleanup: {:?}",
         error,
         conn_id,
-        cleanup,
-        notification
+        cleanup
     );
 }
 
@@ -662,7 +635,7 @@ impl PrivacyMode for PrivacyModeImpl {
             self.conn_id = INVALID_PRIVACY_MODE_CONN_ID.to_owned();
         }
 
-        unhook_result
+        unhook_result.map(|stop| stop.finish(conn_id, &self.impl_key))
     }
 
     #[inline]
@@ -804,6 +777,7 @@ mod tests {
 
     #[test]
     fn privacy_mode_exit_uses_owner_channel_without_cm() {
+        use super::super::notify_privacy_mode_exit;
         const OWNER_CONN_ID: i32 = 1;
         const OTHER_CONN_ID: i32 = 2;
         let (owner_sender, mut owner_receiver) = unbounded_channel();
@@ -813,18 +787,17 @@ mod tests {
             (OTHER_CONN_ID, &other_sender),
         ];
 
-        assert!(notify_privacy_mode_exit([], OWNER_CONN_ID, PrivacyModeState::OffUnknown).is_err());
-        notify_privacy_mode_exit(connections, OWNER_CONN_ID, PrivacyModeState::OffUnknown).unwrap();
+        let notify = |id| notify_privacy_mode_exit(connections, id, PRIVACY_MODE_IMPL);
+        assert!(notify(0).is_err());
+        assert!(notify(3).is_err());
+        notify(OWNER_CONN_ID).unwrap();
         assert!(matches!(
             owner_receiver.try_recv().unwrap(),
-            crate::ipc::Data::PrivacyModeState((OWNER_CONN_ID, PrivacyModeState::OffUnknown, impl_key))
+            crate::ipc::Data::PrivacyModeState((OWNER_CONN_ID, PrivacyModeState::PlatformExit, impl_key))
                 if impl_key == PRIVACY_MODE_IMPL
         ));
         assert_eq!(other_receiver.try_recv().err(), Some(TryRecvError::Empty));
-        notify_privacy_mode_exit(connections, OWNER_CONN_ID, PrivacyModeState::OffByPeer).unwrap();
-        assert!(matches!(owner_receiver.try_recv().unwrap(),
-            crate::ipc::Data::PrivacyModeState((OWNER_CONN_ID, PrivacyModeState::OffByPeer, _))));
         drop(owner_receiver);
-        assert!(notify_privacy_mode_exit(connections, OWNER_CONN_ID, PrivacyModeState::OffUnknown).is_err());
+        assert!(notify(OWNER_CONN_ID).is_err());
     }
 }

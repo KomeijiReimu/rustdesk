@@ -51,11 +51,97 @@ pub const PRIVACY_MODE_IMPL_LINUX: &str = "privacy_mode_impl_linux";
 // Admission and capture must see only committed ownership, never wait for it.
 static DISPLAY_OWNER: Mutex<Option<(i32, String)>> = Mutex::new(None);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    Local,
+    Lost,
+    Retry,
+}
+
+// Bound under PRIVACY_MODE, including the interval before capture commits.
+// A replacement request gets a new slot even for the same owner and backend.
+pub(crate) type ExitSignal = Arc<Mutex<Option<(Exit, String)>>>;
+static EXIT_SIGNAL: Mutex<Option<(i32, ExitSignal)>> = Mutex::new(None);
+
+// Switch preparation can fail before touching the old cover. Rebind its
+// notifications atomically with respect to platform_exit, without waiting on
+// the platform lock. An already unpublished generation stays retired.
+pub(crate) fn follow_active_exit(owner: i32, next: ExitSignal) {
+    let display = DISPLAY_OWNER.lock().unwrap();
+    let mut binding = EXIT_SIGNAL.lock().unwrap();
+    rebind_exit(display.as_ref().map(|s| s.0), &mut binding, owner, next);
+}
+
+fn rebind_exit(active: Option<i32>, binding: &mut Option<(i32, ExitSignal)>, owner: i32, next: ExitSignal) {
+    if owner == 0 || active != Some(owner) { return; }
+    if let Some((_, slot)) = binding.as_mut().filter(|s| s.0 == owner) {
+        *slot = next;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_switch_keeps_the_current_cover_reachable_but_not_a_retired_one() {
+    let old = ExitSignal::default();
+    let next = ExitSignal::default();
+    let mut binding = Some((7, old.clone()));
+    rebind_exit(Some(7), &mut binding, 7, next.clone());
+    // Setup fails without installing a replacement; the original cover exits.
+    let (_, slot) = binding.take().unwrap();
+    *slot.lock().unwrap() = Some((Exit::Local, "mag".into()));
+    assert_eq!(next.lock().unwrap().take(), Some((Exit::Local, "mag".into())));
+    assert!(old.lock().unwrap().is_none());
+    rebind_exit(None, &mut binding, 7, ExitSignal::default());
+    assert!(binding.is_none());
+}
+
 fn unpublish(id: i32) {
     let mut state = DISPLAY_OWNER.lock().unwrap();
     if id == INVALID_PRIVACY_MODE_CONN_ID || state.as_ref().is_some_and(|s| s.0 == id) {
         *state = None;
     }
+    let mut signal = EXIT_SIGNAL.lock().unwrap();
+    if id == 0 || signal.as_ref().is_some_and(|s| s.0 == id) {
+        *signal = None;
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+fn platform_exit(owner: i32, key: &str, exit: Exit) {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    if owner == 0 { return; }
+    // Publish the cause before a racing coverage probe can observe no owner.
+    let mut display = DISPLAY_OWNER.lock().unwrap();
+    if display.as_ref().is_some_and(|s| s.0 != owner || s.1 != key) { return; }
+    *display = None;
+    let mut signal = EXIT_SIGNAL.lock().unwrap();
+    if !signal.as_ref().is_some_and(|s| s.0 == owner) { return; }
+    let Some((_, slot)) = signal.take() else { return; };
+    *slot.lock().unwrap() = Some((exit, key.to_owned()));
+    drop(signal);
+    drop(display);
+
+    // Wake only the owner. The wake itself carries no authority to stop a
+    // subsequent cover, even if the same connection reopens before delivery.
+    let connections = AUTHED_CONNS.lock().unwrap();
+    let remotes = connections.iter().filter(|c| c.conn_type == AuthConnType::Remote);
+    if let Err(err) = notify_privacy_mode_exit(remotes.map(|c| (c.conn_id, &c.sender)), owner, key) {
+        hbb_common::log::trace!("Privacy owner unavailable: {err}");
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
+fn notify_privacy_mode_exit<'a>(
+    connections: impl IntoIterator<Item = (i32, &'a hbb_common::tokio::sync::mpsc::UnboundedSender<crate::ipc::Data>)>,
+    owner_id: i32,
+    key: &str,
+) -> ResultType<()> {
+    let Some((_, sender)) = connections.into_iter().find(|(id, _)| *id == owner_id && owner_id != 0) else {
+        bail!("Privacy mode owner connection {} is unavailable.", owner_id);
+    };
+    sender.send(crate::ipc::Data::PrivacyModeState((owner_id, PrivacyModeState::PlatformExit, key.to_owned())))?;
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -64,6 +150,8 @@ pub enum PrivacyModeState {
     OffSucceeded,
     OffByPeer,
     OffUnknown,
+    #[serde(skip)]
+    PlatformExit,
 }
 
 pub trait PrivacyMode: Sync + Send {
@@ -308,16 +396,17 @@ pub fn prepare_virtual_display(
     Ok(Some(rx))
 }
 
-pub async fn turn_on_privacy(
+pub(crate) async fn turn_on_privacy(
     impl_key: &str,
     conn_id: i32,
     cancelled: Arc<AtomicBool>,
+    signal: ExitSignal,
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     {
-        return Some(linux::activate(conn_id, cancelled).await);
+        return Some(linux::activate(conn_id, cancelled, signal).await);
     }
     #[cfg(not(all(target_os = "linux", feature = "flutter")))]
     {
@@ -325,6 +414,7 @@ pub async fn turn_on_privacy(
             impl_key.to_string(),
             conn_id,
             cancelled,
+            signal,
             #[cfg(windows)]
             prepared_display,
             #[cfg(windows)]
@@ -339,6 +429,7 @@ async fn turn_on_privacy_async(
     impl_key: String,
     conn_id: i32,
     cancelled: Arc<AtomicBool>,
+    signal: ExitSignal,
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
@@ -348,6 +439,7 @@ async fn turn_on_privacy_async(
             &impl_key,
             conn_id,
             &cancelled,
+            signal,
             #[cfg(windows)]
             prepared_display,
             #[cfg(windows)]
@@ -367,6 +459,7 @@ fn turn_on_privacy_sync(
     impl_key: &str,
     conn_id: i32,
     cancelled: &AtomicBool,
+    signal: ExitSignal,
     #[cfg(windows)] prepared_display: Option<u32>,
     #[cfg(windows)] image_pending: bool,
 ) -> Option<ResultType<bool>> {
@@ -397,6 +490,7 @@ fn turn_on_privacy_sync(
             Ok(true) => {
                 if cur_impl_key == impl_key {
                     // Same peer, same implementation.
+                    *EXIT_SIGNAL.lock().unwrap() = Some((conn_id, signal));
                     return Some(Ok(true));
                 } else {
                     // Same peer, switch to new implementation.
@@ -424,7 +518,9 @@ fn turn_on_privacy_sync(
         }
     }
 
-    if cancelled.load(Ordering::Acquire) {
+    // Clearing the old backend can itself observe an emergency exit. Never
+    // apply its pending cause to a newly opened cover.
+    if signal.lock().unwrap().is_some() || cancelled.load(Ordering::Acquire) {
         drop(privacy_mode_lock);
         #[cfg(windows)]
         if let Some(index) = prepared_display { release_prepared_display(index); }
@@ -438,12 +534,14 @@ fn turn_on_privacy_sync(
         }
     }
 
-    // turn on privacy mode
     #[cfg(windows)]
-    if image_pending {
-        return Some(privacy_mode.turn_on_privacy_with_image(conn_id, true));
+    let result = privacy_mode.turn_on_privacy_with_image(conn_id, image_pending);
+    #[cfg(not(windows))]
+    let result = privacy_mode.turn_on_privacy(conn_id);
+    if matches!(result, Ok(true)) {
+        *EXIT_SIGNAL.lock().unwrap() = Some((conn_id, signal));
     }
-    Some(privacy_mode.turn_on_privacy(conn_id))
+    Some(result)
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -555,7 +653,7 @@ pub(crate) fn disconnect_other_remotes(
 }
 
 #[cfg(not(target_os = "ios"))]
-pub(crate) fn transfer_private_display(owner: i32, key: &str, successor: i32) -> bool {
+pub(crate) fn transfer_private_display(owner: i32, key: &str, successor: i32, signal: ExitSignal) -> bool {
     let Ok(mut privacy) = PRIVACY_MODE.try_lock() else { return false };
     let Some(mode) = privacy.as_mut() else { return false };
     if owner == 0 || successor == 0 || mode.pre_conn_id() != owner || mode.get_impl_key() != key {
@@ -563,6 +661,7 @@ pub(crate) fn transfer_private_display(owner: i32, key: &str, successor: i32) ->
     }
     if active_display() != (owner, key.to_owned()) { return false; }
     mode.transfer_owner(successor);
+    *EXIT_SIGNAL.lock().unwrap() = Some((successor, signal));
     *DISPLAY_OWNER.lock().unwrap() = Some((successor, key.to_owned()));
     true
 }

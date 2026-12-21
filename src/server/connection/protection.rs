@@ -53,6 +53,8 @@ pub(super) struct State {
     due: Option<Instant>,
     running: Option<Running>,
     last: Option<PrivacyStatus>,
+    exit: mode::ExitSignal,
+    off_reason: &'static str,
     legacy_open_pending: bool,
     #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
     picture: Option<Running>,
@@ -61,6 +63,22 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn exit_signal(&self) -> mode::ExitSignal {
+        self.exit.clone()
+    }
+
+    fn take_exit(&self) -> Option<(mode::Exit, String)> {
+        let mut exit = self.exit.lock().unwrap();
+        // An opening worker checks this slot before replacing the old cover.
+        // Don't leave a gap between consuming the exit and cancelling the job.
+        if exit.is_some() {
+            if let Some(job) = &self.running {
+                job.cancelled.store(true, Ordering::Release);
+            }
+        }
+        exit.take()
+    }
+
     // Older clients persist the on/off reply as their preference. Inherited
     // protection was already advertised in PeerInfo, not requested by a toggle.
     fn legacy_reply(&mut self, state: &str, requested_on: bool) -> Option<Legacy> {
@@ -82,6 +100,7 @@ impl State {
             "failed" | "unsupported" if requested_on && self.last.as_ref().is_some_and(|s| !s.on) => {
                 Legacy::PrvOffUnknown
             }
+            "off" if self.off_reason == "lost" => Legacy::PrvOffUnknown,
             "off" if requested_on => Legacy::PrvOffByPeer,
             "off" => Legacy::PrvOffSucceeded,
             // Rejection of another request does not cancel already queued work.
@@ -130,6 +149,8 @@ impl State {
     }
 
     fn cancel(&mut self) {
+        self.exit = Default::default();
+        self.off_reason = "";
         #[cfg(any(windows, all(target_os = "linux", feature = "flutter")))]
         self.cancel_upload();
         if let Some(job) = &self.running {
@@ -247,7 +268,7 @@ pub(super) async fn restore_idle_displays() {
 }
 
 async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, display: usize,
-    cancelled: Arc<AtomicBool>) -> Outcome {
+    cancelled: Arc<AtomicBool>, exit: mode::ExitSignal) -> Outcome {
     if work == Work::Check {
         return task::spawn_blocking(move || verify(id, request.impl_key)).await.unwrap_or(Outcome::Failed);
     }
@@ -322,7 +343,7 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
         }
         return Outcome::Deferred;
     }
-    let result = mode::turn_on_privacy(&key, id, cancelled.clone(),
+    let result = mode::turn_on_privacy(&key, id, cancelled.clone(), exit.clone(),
         #[cfg(windows)] prepared,
         #[cfg(windows)] request.image_pending,
     ).await;
@@ -347,7 +368,10 @@ async fn run(id: i32, work: Work, request: TogglePrivacyMode, manual: bool, disp
             }
             Some(Err(err)) => {
                 #[cfg(windows)]
-                if mode::win_topmost_window::entry_interrupted(&err) { return Outcome::Gone; }
+                if mode::win_topmost_window::entry_interrupted(&err) {
+                    *exit.lock().unwrap() = Some((mode::Exit::Local, key));
+                    return Outcome::Gone;
+                }
                 hbb_common::throttled_log!(Duration::from_secs(10), warn, "Privacy activation failed: {err}");
                 #[cfg(windows)]
                 {
@@ -404,16 +428,19 @@ impl Connection<'_> {
     }
 
     pub(super) fn revoke_protection(&mut self) {
+        if self.protection.next == Work::Close { return; }
         if self.protection.next != Work::Idle || mode::get_privacy_mode_conn_id() == Some(self.inner.id) {
             self.request_protection(TogglePrivacyMode {
                 request_id: self.protection.intent.request_id,
                 ..Default::default()
             }, false);
+            self.protection.off_reason = "revoked";
         } else if self.is_authed_remote_conn() && !self.closed {
             // A Windows desktop picker may still be open. Restoring the
             // permission must not implicitly restore the revoked login intent.
             if let Some(request) = self.protection.consume_login(self.lr.restore_privacy.as_ref()) {
-                self.send_protection_status(&request, "denied", false, false);
+                self.protection.off_reason = "revoked";
+                self.send_protection_status(&request, "off", false, false);
             }
         }
     }
@@ -435,6 +462,9 @@ impl Connection<'_> {
             return;
         }
         self.cancel_protection_work();
+        if t.on {
+            mode::follow_active_exit(self.inner.id, self.protection.exit_signal());
+        }
         self.protection.intent = t;
         self.protection.manual = !automatic;
         self.protection.next = if self.protection.intent.on { Work::Open } else { Work::Close };
@@ -454,9 +484,13 @@ impl Connection<'_> {
             request_id: request.request_id, state: state.into(),
             impl_key: if on { implementation } else { request.impl_key.clone() },
             screen: on && screen, input: on && input, on,
+            reason: if state == "off" && !on { self.protection.off_reason.into() } else { String::new() },
             ..Default::default()
         };
         if self.protection.last.as_ref() == Some(&status) { return; }
+        hbb_common::throttled_log!(Duration::from_millis(200), debug,
+            "Remote #{}: privacy state={} on={} screen={} input={} reason={}",
+            self.inner.id, state, on, status.screen, status.input, status.reason);
         self.protection.last = Some(status.clone());
         let message = if self.lr.restore_privacy.is_some() {
             let mut msg = Message::new();
@@ -496,7 +530,8 @@ impl Connection<'_> {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(run(id, work, self.protection.intent.clone(),
-            self.protection.manual && work == Work::Open, self.display_idx, cancelled.clone()));
+            self.protection.manual && work == Work::Open, self.display_idx, cancelled.clone(),
+            self.protection.exit_signal()));
         self.protection.running = Some(Running { started: Instant::now(), cancelled, task, closing: false });
     }
 
@@ -508,7 +543,16 @@ impl Connection<'_> {
             self.protection.due = Some(Instant::now() + Duration::from_secs(*seconds));
         } else {
             self.protection.next = Work::Idle;
-            self.report_protection("failed", false, false);
+            self.protection_failed("failed");
+        }
+    }
+
+    fn protection_failed(&mut self, failure: &str) {
+        if self.protection.off_reason == "lost" && mode::get_privacy_mode_conn_id() != Some(self.inner.id) {
+            self.report_protection("off", false, false);
+            self.protection.intent.on = false;
+        } else {
+            self.report_protection(failure, false, false);
         }
     }
 
@@ -523,6 +567,12 @@ impl Connection<'_> {
             self.drive_protection();
             return;
         }
+        // The platform may have unpublished while this job was finishing.
+        // Consume its cause here if the owner-channel wake is still queued.
+        if let Some((exit, key)) = self.protection.take_exit() {
+            self.finish_platform_exit(exit, key);
+            return;
+        }
         let work = self.protection.next;
         self.protection.next = Work::Idle;
         self.protection.due = None;
@@ -533,6 +583,7 @@ impl Connection<'_> {
                     return;
                 }
                 self.protection.intent.impl_key = key;
+                self.protection.off_reason = "";
                 self.protection.manual = false;
                 #[cfg(windows)]
                 if screen && (work != Work::Check || self.local_picture.is_none())
@@ -570,6 +621,7 @@ impl Connection<'_> {
             }
             Outcome::Reopen => {
                 self.clear_protection_pictures();
+                self.protection.off_reason = "lost";
                 self.protection.next = Work::Open;
                 self.report_protection("retrying", false, false);
                 self.drive_protection();
@@ -583,8 +635,8 @@ impl Connection<'_> {
                 self.report_protection("retrying", false, false);
                 self.retry_protection(Work::Open);
             }
-            Outcome::Unsupported => self.report_protection("unsupported", false, false),
-            Outcome::Failed | Outcome::Closed(false) => self.report_protection("failed", false, false),
+            Outcome::Unsupported => self.protection_failed("unsupported"),
+            Outcome::Failed | Outcome::Closed(false) => self.protection_failed("failed"),
             Outcome::Gone if work == Work::Check && self.protection.last.as_ref().is_some_and(|s| s.on) => {
                 // Unpublication can race the platform's reason notification.
                 // Keep this request valid for one tick, without claiming coverage.
@@ -594,6 +646,9 @@ impl Connection<'_> {
             }
             Outcome::Closed(true) | Outcome::Gone => {
                 self.clear_protection_pictures();
+                if matches!(work, Work::Check | Work::Repair) {
+                    self.protection.off_reason = "lost";
+                }
                 self.report_protection("off", false, false);
                 self.protection.intent.on = false;
             }
@@ -604,10 +659,24 @@ impl Connection<'_> {
 
     pub(super) fn protection_ended(&mut self, state: mode::PrivacyModeState, key: String) {
         if mode::get_privacy_mode_conn_id() == Some(self.inner.id) || !self.protection.intent.on { return; }
-        let retry = matches!(state, mode::PrivacyModeState::OffUnknown)
+        if let Some((exit, key)) = self.protection.take_exit() {
+            self.finish_platform_exit(exit, key);
+        } else if !matches!(state, mode::PrivacyModeState::PlatformExit) {
+            self.end_protection(key, matches!(state, mode::PrivacyModeState::OffUnknown), "");
+        }
+    }
+
+    fn finish_platform_exit(&mut self, exit: mode::Exit, key: String) {
+        let reason = if exit == mode::Exit::Local { "local" } else { "lost" };
+        self.end_protection(key, exit == mode::Exit::Retry, reason);
+    }
+
+    fn end_protection(&mut self, key: String, retry: bool, reason: &'static str) {
+        let retry = retry
             && self.privacy_mode && self.peer_keyboard_enabled();
         let retries = self.protection.retries;
         self.cancel_protection_work();
+        self.protection.off_reason = reason;
         self.protection.intent.impl_key = key;
         self.protection.manual = false;
         if retry {
@@ -668,6 +737,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn platform_exit_cannot_follow_a_replacement_request() {
+        let mut state = State::default();
+        let previous = state.exit_signal();
+        state.cancel();
+        *previous.lock().unwrap() = Some((mode::Exit::Local, "mag".into()));
+        assert_eq!(state.take_exit(), None);
+        *state.exit_signal().lock().unwrap() = Some((mode::Exit::Local, "mag".into()));
+        assert_eq!(state.take_exit(), Some((mode::Exit::Local, "mag".into())));
+        assert_eq!(state.take_exit(), None);
+    }
+
+    #[tokio::test]
+    async fn exit_during_switch_cancels_preparation_before_consuming_the_signal() {
+        let mut state = State::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.running = Some(Running {
+            started: Instant::now(), cancelled: cancelled.clone(), closing: false,
+            task: tokio::spawn(async { Outcome::Failed }),
+        });
+        let signal = state.exit_signal();
+        *signal.lock().unwrap() = Some((mode::Exit::Local, "mag".into()));
+        assert_eq!(state.take_exit(), Some((mode::Exit::Local, "mag".into())));
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn legacy_repair_reports_only_terminal_loss_of_the_cover() {
         let mut state = State::default();
         state.inherit("existing", None);
@@ -679,6 +774,12 @@ mod tests {
         assert_eq!(state.legacy_reply("starting", true), None);
         assert_eq!(state.legacy_reply("active", true), Some(Legacy::PrvOnSucceeded));
         assert_eq!(state.legacy_reply("unsupported", true), Some(Legacy::PrvOffUnknown));
+        state.off_reason = "lost";
+        assert_eq!(state.legacy_reply("off", true), Some(Legacy::PrvOffUnknown));
+        state.off_reason = "local";
+        assert_eq!(state.legacy_reply("off", true), Some(Legacy::PrvOffByPeer));
+        state.off_reason = "revoked";
+        assert_eq!(state.legacy_reply("off", false), Some(Legacy::PrvOffSucceeded));
     }
 
     #[test]

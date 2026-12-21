@@ -26,7 +26,25 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct HookThread {
     id: DWORD,
-    stopped: Receiver<ResultType<bool>>,
+    stopped: Receiver<ResultType<Stop>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    Requested,
+    Local,
+    Lost,
+}
+
+impl Stop {
+    pub(super) fn finish(self, owner: i32, key: &str) -> bool {
+        match self {
+            Self::Requested => return true,
+            Self::Local => super::platform_exit(owner, key, super::Exit::Local),
+            Self::Lost => super::platform_exit(owner, key, super::Exit::Lost),
+        }
+        false
+    }
 }
 
 lazy_static::lazy_static! {
@@ -35,6 +53,8 @@ lazy_static::lazy_static! {
 
 thread_local! {
     static LOCAL_CTRL: Cell<u8> = const { Cell::new(0) };
+    static PHYSICAL_CTRL: Cell<u8> = const { Cell::new(0) };
+    static LOCAL_EXIT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn do_hook() -> ResultType<(HHOOK, HHOOK)> {
@@ -128,7 +148,7 @@ pub fn hook() -> ResultType<()> {
             allow_err!(remove_hooks(hooks));
             return;
         }
-        let requested = loop {
+        let stop = loop {
             let result = GetMessageA(&mut msg, NULL as _, 0, 0);
             if result <= 0 || !is_active() {
                 if result < 0 {
@@ -136,19 +156,20 @@ pub fn hook() -> ResultType<()> {
                         "Privacy hook message pump failed: {}",
                         Error::last_os_error()
                     );
+                    break Stop::Lost;
                 }
-                break false;
+                break if LOCAL_EXIT.with(Cell::get) { Stop::Local } else { Stop::Lost };
             }
             if msg.message == WM_USER_EXIT_HOOK {
-                break true;
+                break Stop::Requested;
             }
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         };
         // Signal first: the caller can already hold PRIVACY_MODE while rolling back.
         ACTIVE.store(false, Ordering::Release);
-        allow_err!(done.send(remove_hooks(hooks).map(|_| requested)));
-        if !requested {
+        allow_err!(done.send(remove_hooks(hooks).map(|_| stop)));
+        if stop != Stop::Requested {
             let mut privacy = super::PRIVACY_MODE.lock().unwrap();
             if HOOK_THREAD.lock().unwrap().as_ref().map(|h| h.id) == Some(id) {
                 if let Some(mode) = privacy
@@ -156,10 +177,7 @@ pub fn hook() -> ResultType<()> {
                     .filter(|mode| mode.pre_conn_id() != super::INVALID_PRIVACY_MODE_CONN_ID)
                 {
                     let owner = mode.pre_conn_id();
-                    allow_err!(mode.turn_off_privacy(
-                        owner,
-                        Some(super::PrivacyModeState::OffByPeer),
-                    ));
+                    allow_err!(mode.turn_off_privacy(owner, None));
                     if mode.pre_conn_id() == 0 {
                         super::unpublish(owner);
                     }
@@ -202,10 +220,10 @@ fn thread_desktop_receives_input(id: DWORD) -> bool {
 }
 
 // Only a requested, acknowledged stop permits retrying an interrupted open.
-pub fn unhook() -> ResultType<bool> {
+pub(super) fn unhook() -> ResultType<Stop> {
     let mut current = HOOK_THREAD.lock().unwrap();
     let Some(worker) = current.as_ref() else {
-        return Ok(false);
+        return Ok(Stop::Lost);
     };
     let result = match worker.stopped.try_recv() {
         Ok(result) => result,
@@ -264,8 +282,13 @@ pub extern "system" fn privacy_mode_hook_keyboard(
 
     unsafe {
         if (*ks).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE {
+            // Keep the emergency escape usable for accessibility input, but
+            // only attribute it to a physical chord when all three keys were physical.
+            let physical = (*ks).flags & LLKHF_INJECTED == 0
+                && PHYSICAL_CTRL.with(|ctrl| local_escape(ctrl, w_param2, (*ks).vkCode));
             if LOCAL_CTRL.with(|ctrl| local_escape(ctrl, w_param2, (*ks).vkCode)) {
                 // Never wait on the privacy lock in a low-level hook callback.
+                LOCAL_EXIT.with(|exit| exit.set(physical));
                 ACTIVE.store(false, Ordering::Release);
                 PostQuitMessage(0);
             }
