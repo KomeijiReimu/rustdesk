@@ -1,0 +1,71 @@
+name: Isolated iOS archive
+on:
+  push:
+    branches: [qa/check-15513-ios]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  archive:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: macos-26-intel
+    timeout-minutes: 100
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      VCPKG_CMAKE_VERSION: '4.3.0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+          ref: 2a8c0babf43b60d303ff1c79eac86ba583766529
+      - name: Restore the exact generated Dart, C and Rust bridge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 2a8c0babf43b60d303ff1c79eac86ba583766529
+          gh api repos/KomeijiReimu/rustdesk/actions/artifacts/17449503300/zip > "$RUNNER_TEMP/bridge.zip"
+          echo "0d40ce24cf82139d9ab28ec5bade107817a7344253c7e1a6086211666c592bbc  $RUNNER_TEMP/bridge.zip" | shasum -a 256 -c -
+          unzip -qo "$RUNNER_TEMP/bridge.zip"
+          grep -F 'MacPrivacyModeCoverage' flutter/lib/generated_bridge.dart
+      - run: brew install nasm yasm
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+          cache: false
+      - run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+      - run: '"$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"'
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.75'
+          targets: aarch64-apple-ios
+          components: rustfmt
+      - run: cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+      - working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+      - name: Run the exact unsigned archive step from the pinned workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent
+          source=Path('.github/workflows/flutter-build.yml').read_text()
+          job=source.split('\n  build-rustdesk-ios:\n')[1].split('\n  build-for-macOS:\n')[0]
+          command=dedent(job.split('      - name: Build rustdesk\n        shell: bash\n        run: |\n')[1].split('\n\n      # - name: Upload Artifacts')[0])
+          assert command.startswith('pushd flutter\n') and command.endswith('flutter build ipa --release --no-codesign')
+          assert 'MacPrivacyModeCoverage' in command and '$'+'{{' not in command
+          Path('archive.sh').write_text(command)
+          PY
+          bash -eo pipefail archive.sh
+          apps=(flutter/build/ios/archive/*.xcarchive/Products/Applications/*.app)
+          test -f "${apps[0]}/Info.plist"
+          test -x "${apps[0]}/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${apps[0]}/Info.plist")"
