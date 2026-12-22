@@ -1,0 +1,142 @@
+{
+  "rustdesk-1.5.5-0-x86_64.pkg.tar.zst": [
+    921473289,
+    28596917,
+    "sha256:311e608fca2c14bb4d2529387ef4b09c9cef97c03581067007ccdd8fe48c6bed"
+  ],
+  "rustdesk-1.5.5-0.aarch64-suse.rpm": [
+    921513439,
+    35407698,
+    "sha256:bb7b35bf40e8f3bf1d24e3e15074db69396f13c809cf72c4fcc55a13598c933e"
+  ],
+  "rustdesk-1.5.5-0.aarch64.rpm": [
+    921513448,
+    35407643,
+    "sha256:faca30b6536d878b384c265b23a92a8e59de9fc3eaecf9f25aa58b296e1acfe3"
+  ],
+  "rustdesk-1.5.5-0.x86_64-suse.rpm": [
+    921467618,
+    36310013,
+    "sha256:1b137386b5ba53f2f039a2226591ac0823fb42f41201f6db71a9949a9f860567"
+  ],
+  "rustdesk-1.5.5-0.x86_64.rpm": [
+    921467617,
+    36309964,
+    "sha256:b977416c8255d52dc1ae0c704ea68be6643b974bc963e9d541fe09e0171d5db3"
+  ],
+  "rustdesk-1.5.5-aarch64.AppImage": [
+    921522642,
+    87501320,
+    "sha256:57210f40b88ceea5e529ff284e248974411eab40d96feea7a2efd804fdf1b124"
+  ],
+  "rustdesk-1.5.5-aarch64.apk": [
+    921949430,
+    30200061,
+    "sha256:6fa16ae8af94d8f5f91fe6f949bc0399a9c8ccd6dc188203ce0dea6b532c8d18"
+  ],
+  "rustdesk-1.5.5-aarch64.deb": [
+    921513443,
+    24757688,
+    "sha256:1c9a2ade33e2abdc4f3fabcbda475bffb5595acc397be3fd8cda5e0bb0125042"
+  ],
+  "rustdesk-1.5.5-aarch64.dmg": [
+    921948942,
+    32181738,
+    "sha256:cf31b1f3d6b9d533c47b37356dad5d830da2221376593251b4ed9449aa55ba36"
+  ],
+  "rustdesk-1.5.5-aarch64.exe": [
+    921603936,
+    24913408,
+    "sha256:2f4f2d4f875724a4390d5d859bce503c22e50eab477a23491db7e9173ea8d3c8"
+  ],
+  "rustdesk-1.5.5-aarch64.flatpak": [
+    921740847,
+    24623432,
+    "sha256:4ff22b20e3e96927c0d20f0972f4f8cec0f2960dede285a29eeec8906ee880bb"
+  ],
+  "rustdesk-1.5.5-aarch64.msi": [
+    921603907,
+    25646872,
+    "sha256:749a2345371850d59334c805716eb72fb65b5311183bec97522bc0511b58122f"
+  ],
+  "rustdesk-1.5.5-armv7-sciter.deb": [
+    921725355,
+    15982792,
+    "sha256:ffaf87c0c0c8152d074c6840356284216807914e1886ec199ee757b2d70a73bc"
+  ],
+  "rustdesk-1.5.5-armv7.apk": [
+    921949436,
+    28504325,
+    "sha256:b9b14dc617850f6fd57fedb040918a1d12f8d1f1377effc0e79f202a31b6a0b2"
+  ],
+  "rustdesk-1.5.5-riscv64.deb": [
+    921452031,
+    27342232,
+    "sha256:55f05f9aff0b686e4f26e21c25446e169d2655d49cdb913fc801bbf43f35ae4d"
+  ],
+  "rustdesk-1.5.5-universal.apk": [
+    921949434,
+    81646401,
+    "sha256:653c5415251c73578dccc936a77c2540ced160cbdb6569c44ceffbdffe01d8b4"
+  ],
+  "rustdesk-1.5.5-unsigned.tar.gz": [
+    921952365,
+    212794209,
+    "sha256:3bf8e1a5e9b5fe7a3ed66cf3b0638eb279d11c02e9012e067401128b8385155f"
+  ],
+  "rustdesk-1.5.5-x86-sciter.exe": [
+    921530764,
+    14181888,
+    "sha256:bc42a74f74d3710d87b7e36a2186d0e9100002560c573896d757024ce692bd67"
+  ],
+  "rustdesk-1.5.5-x86_64-sciter.deb": [
+    921542381,
+    18861160,
+    "sha256:ff5336a3c46e8c98e53df7fcc1aefe050cd07392cf2df921d0f9bc11b3e6d133"
+  ],
+  "rustdesk-1.5.5-x86_64-sciter.flatpak": [
+    921744209,
+    18710272,
+    "sha256:8c69ab07a4b948373d81c85594a7b86a3f34da06961523586da60cb13ac20425"
+  ],
+  "rustdesk-1.5.5-x86_64.AppImage": [
+    921522689,
+    90446328,
+    "sha256:1f513faab73e5dd3be59d3a66401e5128976bb96b06011c1098785376565685d"
+  ],
+  "rustdesk-1.5.5-x86_64.apk": [
+    921949428,
+    29737201,
+    "sha256:e3ac9b4008782591c0a5f7b9f19d333eaa65bee2e1a6871e2d47751f0c2d5d8e"
+  ],
+  "rustdesk-1.5.5-x86_64.deb": [
+    921467614,
+    26575012,
+    "sha256:d9b8a84b1751111eb6eb5a97eb19291ebb00c8e1ebb07e440f0a2ddf82dd7ff5"
+  ],
+  "rustdesk-1.5.5-x86_64.dmg": [
+    921732032,
+    38752341,
+    "sha256:67418fe1c80357ec949cf78ef5ef25a9dfdb49d2af0d05d8655aaa51d8cde34a"
+  ],
+  "rustdesk-1.5.5-x86_64.exe": [
+    921526330,
+    26960896,
+    "sha256:329ca60d2b5507c55715afe452f58541bb324c032333c4924a1316d6fff9340b"
+  ],
+  "rustdesk-1.5.5-x86_64.flatpak": [
+    921741798,
+    26371560,
+    "sha256:ef56111006938f85a7a5674317b6151a95883a4a62aa35463ba55597bdd1fb69"
+  ],
+  "rustdesk-1.5.5-x86_64.msi": [
+    921526336,
+    27584173,
+    "sha256:a51b03ee0001571371d98663cf21226630d2a4b6383b437b938e3567568a75a0"
+  ],
+  "rustdesk.sbom.json": [
+    921337590,
+    1856102,
+    "sha256:39617a0c021e60026db96a8378652cda7c2c88d7429de2e36b1da7ca0a1d059e"
+  ]
+}
