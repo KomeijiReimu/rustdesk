@@ -1,0 +1,67 @@
+name: 1.5.5-14 public package checks
+on:
+  push:
+    branches: [qa/continuity-release-15514]
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { task: public, os: ubuntu-24.04 }
+          - { task: signatures, os: windows-2022 }
+          - { task: mac, os: macos-26-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      TASK: ${{ matrix.task }}
+      OLD_BUILD: ${{ matrix.old }}
+      QA_ANDROID_API: ${{ matrix.api }}
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          sparse-checkout: qa15514/release
+      - name: Match public downloads against pinned release and tag artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I qa15514/release/fetch.py
+      - name: Verify APK signatures, application ID, version codes and ABIs
+        if: runner.os == 'Linux'
+        run: bash qa15514/release/apk.sh
+      - name: Install EXE, upgrade in place and verify uninstall offline
+        if: matrix.task == 'windows'
+        shell: powershell
+        run: .\qa15514\release\windows.ps1
+      - name: Record Windows publisher signatures
+        if: matrix.task == 'signatures'
+        shell: powershell
+        run: |
+          $files = @(Get-ChildItem -Path packages -File)
+          if ($files.Count -ne 5) { throw 'Expected five Windows packages' }
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            Write-Host "AUTHENTICODE $($file.Name) $($sig.Status) $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -notin 'Valid','NotSigned') { throw 'Invalid signature' }
+          }
+      - name: Mount DMGs read-only, inspect signatures and both architectures
+        if: matrix.task == 'mac'
+        run: bash qa15514/release/macos-release.sh packages/*.dmg
+      - name: Prepare image and KVM for a disposable emulator
+        if: matrix.task == 'data' || matrix.task == 'android'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "system-images;android-$QA_ANDROID_API;$IMAGE;x86_64"
+      - name: Verify upgrade in a private network and PID namespace
+        if: matrix.task == 'data' || matrix.task == 'android'
+        timeout-minutes: 12
+        run: bash "qa15514/release/$TASK.sh"
