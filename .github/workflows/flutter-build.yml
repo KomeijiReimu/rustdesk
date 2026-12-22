@@ -70,7 +70,7 @@ env:
   VCPKG_CMAKE_VERSION: "4.3.0"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
   VERSION: "1.5.5"
-  CANDIDATE_VERSION: "1.5.5-13"
+  CANDIDATE_VERSION: "1.5.5-14"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_RELEASE_TAG: ${{ inputs.upload-artifact && github.repository == 'KomeijiReimu/rustdesk' && github.ref_type == 'tag' && inputs.upload-tag == github.ref_name && github.ref_name || '' }}
@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           [[ "$GITHUB_REPOSITORY" == 'KomeijiReimu/rustdesk' &&
-             "$GITHUB_REF" == 'refs/heads/work/session-fixes-15513' &&
+             "$GITHUB_REF" == 'refs/heads/work/continuity-15514' &&
              "$GITHUB_EVENT_NAME" == 'workflow_dispatch' &&
              "$UPLOAD_ARTIFACT" == false && "$PUBLISH_UPDATE_METADATA" == false ]] || exit 1
 
@@ -1849,7 +1849,7 @@ jobs:
         if: inputs.candidate
         working-directory: flutter/android/app
         run: |
-          sed -i 's/applicationId "com.carriez.flutter_hbb"/applicationId "com.carriez.flutter_hbb.qa15513"/' build.gradle
+          sed -i 's/applicationId "com.carriez.flutter_hbb"/applicationId "com.carriez.flutter_hbb.qa15514"/' build.gradle
           sed -i 's/android:label="RustDesk"/android:label="RustDesk QA"/; s/android:label="RustDesk Input"/android:label="RustDesk QA Input"/' src/main/AndroidManifest.xml
           sed -i 's/>RustDesk Remote Keyboard</>RustDesk QA Remote Keyboard</' src/main/res/values/strings.xml
 
@@ -1928,7 +1928,7 @@ jobs:
           grep -Fx 'Number of signers: 1' <<< "$certs"
           grep -E '^Signer #1 certificate DN: .*CN=Android Debug(,|$)' <<< "$certs"
           badging=$("$tools/aapt2" dump badging "$apk")
-          [[ $badging == "package: name='com.carriez.flutter_hbb.qa15513' versionCode='$code' versionName='$CANDIDATE_VERSION'"* ]]
+          [[ $badging == "package: name='com.carriez.flutter_hbb.qa15514' versionCode='$code' versionName='$CANDIDATE_VERSION'"* ]]
           [[ $badging != *application-debuggable* ]]
           grep -E "^(application-label:|application: label=)'RustDesk QA'" <<< "$badging"
           grep -E "^native-code: 'arm64-v8a'[[:space:]]*$" <<< "$badging"

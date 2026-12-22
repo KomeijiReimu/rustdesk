@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Build QA installers for 1.5.5-13 without publishing
+        description: Build QA installers for 1.5.5-14 without publishing
         type: boolean
         default: false
   pull_request:
@@ -30,7 +30,7 @@ jobs:
     if: >-
       !inputs.candidate ||
       (github.event_name == 'workflow_dispatch' && github.repository == 'KomeijiReimu/rustdesk' &&
-       github.ref == 'refs/heads/work/session-fixes-15513')
+       github.ref == 'refs/heads/work/continuity-15514')
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
