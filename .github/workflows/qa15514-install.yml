@@ -1,0 +1,50 @@
+name: 1.5.5-14 offline installation checks
+on:
+  push:
+    branches: [qa/continuity-install-15514]
+permissions:
+  contents: read
+  actions: read
+env:
+  CANDIDATE_RUN_ID: '51010064154'
+  CANDIDATE_SHA: '82e2ef1069904424a27a106ec122024cf7af8026'
+
+jobs:
+  install:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, api: 0 }
+          - { os: ubuntu-24.04, api: 34 }
+          - { os: ubuntu-24.04, api: 35 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      QA_ANDROID_API: ${{ matrix.api }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          sparse-checkout: qa15514/install
+      - name: Verify source, artifact digests and package manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I qa15514/install/fetch.py
+      - name: Upgrade 1.5.5-13 offline and verify uninstall
+        if: matrix.api == 0
+        shell: powershell
+        run: .\qa15514\install\upgrade.ps1
+      - name: Prepare KVM and the disposable Android image
+        if: matrix.api != 0
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -c /dev/kvm
+          sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "system-images;android-$QA_ANDROID_API;google_apis;x86_64"
+      - name: Install arm64 QA APK offline and verify launch, HOME and resume
+        if: matrix.api != 0
+        timeout-minutes: 10
+        run: bash qa15514/install/android-smoke.sh
