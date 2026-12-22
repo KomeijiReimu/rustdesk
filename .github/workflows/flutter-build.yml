@@ -1079,7 +1079,7 @@ jobs:
       fail-fast: false
       matrix:
         job:
-          - &macos-x64 {
+          - {
               target: x86_64-apple-darwin,
               os: macos-26-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
               extra-build-args: "",
@@ -1087,7 +1087,7 @@ jobs:
               arch: x86_64,
               vcpkg-triplet: x64-osx,
             }
-          - {
+          - &macos-arm64 {
               target: aarch64-apple-darwin,
               os: macos-26,
               # extra-build-args: "--disable-flutter-texture-render", # disable this for mac, because we see a lot of users reporting flickering both on arm and x64, and we can not confirm if texture rendering has better performance if htere is no vram, https://github.com/rustdesk/rustdesk/issues/6296
@@ -1098,8 +1098,10 @@ jobs:
             }
         candidate: ["${{ inputs.candidate }}"]
         exclude:
+          # Use Intel for the installer QA run when hosted ARM runners are
+          # oversubscribed. The normal and tag matrices still build both.
           - candidate: true
-            job: *macos-x64
+            job: *macos-arm64
     steps:
       - name: Export GitHub Actions cache environment variables
         if: ${{ !inputs.upload-artifact && !inputs.candidate }}
@@ -1312,7 +1314,7 @@ jobs:
           cargo test --locked --release --lib update_metadata::tests --features "flutter,hwcodec,unix-file-copy-paste${{ matrix.job.extra-cargo-features }}"
 
       - name: Run the Rust tests
-        if: ${{ !inputs.upload-artifact && matrix.job.arch == 'aarch64' }}
+        if: ${{ !inputs.upload-artifact && (inputs.candidate || matrix.job.arch == 'aarch64') }}
         run: |
           # The build's own features, so the tests see the code that ships. MACOSX_DEPLOYMENT_TARGET
           # comes from the build step's export.
