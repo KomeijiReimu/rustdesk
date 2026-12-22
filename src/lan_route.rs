@@ -1,8 +1,11 @@
-//! Upgrade a verified connection once, after authorization and before the first PeerInfo.
+//! Compare paths before the first PeerInfo. A negotiated live route additionally
+//! keeps the authenticated relay for the lifetime of the desktop session.
 //! Only the host decides. Until READY the controller may abandon its new socket;
 //! after READY it must receive a decision or reconnect, never guess the route.
 mod network;
 mod policy;
+mod reprobe;
+pub(crate) mod live;
 pub(crate) mod quality;
 
 pub(crate) use network::{label, route, transport_rtt_ms};
@@ -211,18 +214,19 @@ impl Controller {
         self.nonce.clone()
     }
 
-    pub async fn answer(self, peer: &mut Stream, offer: LanRoute) -> ResultType<bool> {
+    pub async fn answer(self, peer: &mut Stream, offer: LanRoute, retain: bool) -> ResultType<Upgrade> {
         let deadline = Instant::now() + PROBE;
         if !eligible(peer)
             || !self.scope.allowed()
             || offer.stage.enum_value() != Ok(Stage::OFFER)
             || !offer.compare
+            || (offer.retain_relay && !retain)
             || offer.endpoint.is_empty()
             || policy::verify(&self.root, &self.nonce, &offer.host_challenge, &offer.grant).is_err()
         {
             Kind::LanWebrtc.skipped();
             send(peer, stage(Stage::ABORT)).await?;
-            return Ok(false);
+            return Ok(Upgrade::Existing);
         }
         Kind::LanWebrtc.pending();
         let Ok(Ok((mut lan, endpoint))) =
@@ -230,11 +234,11 @@ impl Controller {
         else {
             // Gathering can stop before any peer check, e.g. no eligible interface.
             send(peer, stage(Stage::ABORT)).await?;
-            return Ok(false);
+            return Ok(Upgrade::Existing);
         };
         if !self.scope.allowed() || !policy::permitted() {
             send(peer, stage(Stage::ABORT)).await?;
-            return Ok(false);
+            return Ok(Upgrade::Existing);
         }
         send(
             peer,
@@ -255,7 +259,7 @@ impl Controller {
         Kind::LanWebrtc.outcome(proven);
         if !proven || !policy::permitted() || !self.scope.allowed() {
             send(peer, stage(Stage::ABORT)).await?;
-            return Ok(false);
+            return Ok(Upgrade::Existing);
         }
         send(peer, stage(Stage::READY)).await?;
         peer.set_max_packet_length(SAMPLE_FRAME);
@@ -264,7 +268,10 @@ impl Controller {
         peer.set_max_packet_length(usize::MAX);
         lan.channel.set_max_packet_length(usize::MAX);
         if !commit {
-            return Ok(false);
+            return Ok(Upgrade::Existing);
+        }
+        if offer.retain_relay {
+            return Ok(Upgrade::Retained(lan.channel));
         }
         ensure!(
             self.scope.allowed() && policy::permitted(),
@@ -275,7 +282,7 @@ impl Controller {
         if needs_ack {
             send(peer, stage(Stage::COMMIT)).await?;
         }
-        Ok(true)
+        Ok(Upgrade::Committed)
     }
 }
 
@@ -416,10 +423,10 @@ async fn read_stage(
     }
 }
 
-#[cfg(not(target_os = "ios"))]
 pub(crate) enum Upgrade {
     Existing,
     Committed,
+    Retained(Stream),
 }
 
 // A declined probe can keep an existing WebRTC connection. Only COMMIT
@@ -429,6 +436,7 @@ pub(crate) async fn upgrade(
     peer: &mut Stream,
     scope: &Scope,
     login: &LoginRequest,
+    retain_relay: bool,
     last_delay: &mut Option<Instant>,
     deferred: &mut Option<Message>,
     send_timeout: u64,
@@ -471,6 +479,7 @@ pub(crate) async fn upgrade(
             host_challenge: nonce.to_vec().into(),
             grant: grant.into(),
             compare: true,
+            retain_relay,
             ..stage(Stage::OFFER)
         },
     )
@@ -491,6 +500,10 @@ pub(crate) async fn upgrade(
             && scope.allowed()
         {
             send(peer, stage(Stage::COMMIT)).await?;
+            if retain_relay {
+                *last_delay = None;
+                return Ok(Upgrade::Retained(lan.channel));
+            }
             if network::tcp_socket(peer).is_none() {
                 // Dropping the old WebRTC or KCP transport can discard its queued COMMIT.
                 // Keep it alive until the peer acknowledges on the proven channel.

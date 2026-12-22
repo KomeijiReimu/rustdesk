@@ -2,6 +2,7 @@ use super::{Action, Phase, State};
 use crate::{
     client::{io_loop::Remote, Data},
     flutter::FlutterHandler,
+    lan_route::live::{Command, Link},
     ui_session_interface::{InvokeUiSession, Session},
 };
 use hbb_common::{
@@ -87,20 +88,26 @@ impl Controller {
         } else {
             0
         };
-        self.ui.push_event(
-            "recovery",
-            &[
-                ("phase", phase.to_owned()),
-                ("round", state.round.to_string()),
-                ("attempt", state.attempt.to_string()),
-                ("delay", delay.to_string()),
-                ("relay", u8::from(state.relay).to_string()),
-                ("can_relay", u8::from(self.can_relay).to_string()),
-                ("forced_relay", u8::from(state.forced_relay).to_string()),
-                ("reason", state.reason.to_owned()),
-            ],
-            &[],
-        );
+        let mut event = vec![
+            ("phase", phase.to_owned()),
+            ("round", state.round.to_string()),
+            ("attempt", state.attempt.to_string()),
+            ("delay", delay.to_string()),
+            ("relay", u8::from(state.relay).to_string()),
+            ("can_relay", u8::from(self.can_relay).to_string()),
+            ("forced_relay", u8::from(state.forced_relay).to_string()),
+            ("reason", state.reason.to_owned()),
+        ];
+        if state.phase == Phase::Ready {
+            let supported = state.accepts_live(state.round) && state.live.link.is_some();
+            let mode = if state.pinned_relay { "relay" } else { "auto" };
+            event.extend([
+                ("live_route", u8::from(supported).to_string()),
+                ("route_mode", mode.to_owned()),
+                ("link_state", state.live.state.to_owned()),
+            ]);
+        }
+        self.ui.push_event("recovery", &event, &[]);
     }
 
     // These transitions are synchronous: the event must precede the corresponding
@@ -169,6 +176,63 @@ impl Controller {
         self.state.lock().unwrap().phase == Phase::Ready
     }
 
+    pub(crate) fn pinned_relay(&self) -> bool {
+        self.state.lock().unwrap().pinned_relay
+    }
+
+    pub(crate) fn attach_live(&self, link: Link) {
+        let mut state = self.state.lock().unwrap();
+        if !self.can_relay
+            || state.forced_relay
+            || state.round == 0
+            || state.live.link.is_some()
+            || !matches!(
+                state.phase,
+                Phase::Connecting | Phase::Auth | Phase::Image | Phase::Ready
+            )
+        {
+            return;
+        }
+        state.live.link = Some(link);
+        if state.phase == Phase::Ready {
+            state.refresh_link(Instant::now());
+            self.publish(&state, false);
+        }
+    }
+
+    pub(crate) fn link_tick(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase == Phase::Ready && state.refresh_link(Instant::now()) {
+            self.publish(&state, false);
+        }
+    }
+
+    pub(crate) fn video_recovering(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase == Phase::Ready {
+            let now = Instant::now();
+            state.live.video_until = Some(now + super::VIDEO_NOTICE);
+            if state.refresh_link(now) {
+                self.publish(&state, false);
+            }
+        }
+    }
+
+    fn live_action(&self, round: u32, command: Command) {
+        let state = self.state.lock().unwrap();
+        if state.accepts_live(round) {
+            Self::send_live(&state, command);
+        }
+    }
+
+    fn send_live(state: &State, command: Command) {
+        if let Some(link) = &state.live.link {
+            if !link.request(command) {
+                hbb_common::log::trace!("Live route command queue unavailable");
+            }
+        }
+    }
+
     pub(crate) fn allow_os_login(&self, wake_only: bool) -> bool {
         let phase = self.state.lock().unwrap().phase;
         phase == Phase::Ready || (wake_only && phase == Phase::Image)
@@ -212,6 +276,14 @@ impl Controller {
         let mut state = self.state.lock().unwrap();
         if state.network_restored(Instant::now()) && state.phase == Phase::Waiting {
             let _ = self.tx.send((Action::Sync, state.round));
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn network_changed(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.live.link.is_some() && state.network_changed(Instant::now()) {
+            Self::send_live(&state, Command::Network);
         }
     }
 
@@ -295,14 +367,20 @@ impl Controller {
                     continue;
                 }
                 match action {
-                    Action::Close => return Next::Close,
+                    Action::Close => {
+                        if let Some(link) = &state.live.link { drop(link.interrupt("")); }
+                        state.end_live();
+                        return Next::Close;
+                    }
                     Action::Changed => continue,
                     Action::Sync => self.publish(&state, false),
                     Action::Frame => {
                         state.transition(Phase::Ready, now);
+                        state.refresh_link(now);
                         self.publish(&state, true);
                     }
                     Action::Cancel => {
+                        if let Some(link) = &state.live.link { drop(link.interrupt("")); }
                         if state.phase != Phase::Paused {
                             state.transition(Phase::Paused, now);
                             self.publish(&state, true);
@@ -310,6 +388,7 @@ impl Controller {
                         return Next::Stop;
                     }
                     Action::Auto | Action::Retry | Action::Relay => {
+                        if let Some(link) = &state.live.link { drop(link.interrupt("")); }
                         return Next::Start(Some(action))
                     }
                 }
@@ -460,6 +539,7 @@ impl Controller {
                     }
                 }
             };
+            self.state.lock().unwrap().end_live();
             session.sender.write().unwrap().take();
             remote.end_recovery_round(round, finished).await;
             next = if let Some(command) = control {
@@ -480,6 +560,8 @@ impl<T: InvokeUiSession> Session<T> {
             return;
         };
         let action = match action {
+            "live_auto" => return control.live_action(round, Command::Auto),
+            "live_relay" => return control.live_action(round, Command::Relay),
             "auto" => Action::Auto,
             "retry" => Action::Retry,
             "relay" if control.can_relay => Action::Relay,

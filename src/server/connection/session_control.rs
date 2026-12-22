@@ -1,10 +1,10 @@
 use super::{ipc::Data, privacy_mode, AuthConnType, AuthedConn, Connection, SessionKey, AUTHED_CONNS};
 use base::message_proto::{
-    option_message::BoolOption, session_control::Action, Message, Misc, SessionControl, SessionMember,
+    option_message::BoolOption, session_control::Action, LoginResponse, Message, Misc, SessionControl, SessionMember,
 };
 use hbb_common::{
-    bytes::BytesMut, Stream,
-    tokio::{sync::{broadcast, mpsc, Semaphore}, time::{timeout, timeout_at, Duration, Instant}},
+    bytes::BytesMut, protobuf::Message as _, Stream,
+    tokio::{sync::{broadcast, mpsc, watch, Semaphore}, time::{sleep_until, timeout, Duration, Instant}},
 };
 use std::collections::{HashSet, VecDeque};
 
@@ -146,38 +146,102 @@ impl Offer {
     }
 }
 
-fn retiring_owner(conns: &[AuthedConn], owner: i32, id: i32, key: &SessionKey) -> Option<mpsc::UnboundedSender<Data>> {
-    // A session key is only a scheduling hint. It never proves identity or
-    // authorizes a transfer, and a live owner must still be asked.
-    conns.iter().find(|c| c.conn_id == owner && owner != 0 && owner < id && c.retiring
-        && c.conn_type == AuthConnType::Remote && key.session_id != 0 && &c.session_key == key)
-        .map(|c| c.sender.clone())
+pub(super) struct Recovery {
+    hint: [u8; 32],
+    last_rx: watch::Sender<Instant>,
+}
+
+fn retiring_owner(conns: &[AuthedConn], owner: i32, id: i32, key: &SessionKey, hint: &[u8]) -> Option<Retirement> {
+    let previous = conns.iter().find(|c| c.conn_id == owner && owner != 0 && owner < id
+        && c.conn_type == AuthConnType::Remote && key.session_id != 0 && &c.session_key == key)?;
+    let started = Instant::now();
+    let (activity, limit) = if previous.retiring {
+        // Already leaving: preserve the original host lock + cleanup allowance.
+        (None, Duration::from_secs(4))
+    } else {
+        // Neither the key nor the hint authorizes anything. Only defer the
+        // prompt for the sole owner; never ask it to close or transfer control.
+        let recovery = previous.recovery.as_ref()?;
+        if recovery.hint.as_slice() != hint || conns.iter().filter(|c| c.conn_type == AuthConnType::Remote).count() != 1 {
+            return None;
+        }
+        let rx = recovery.last_rx.subscribe();
+        // A network change can precede the first missed 1 s heartbeat. Allow
+        // up to two ticks for a real reply, then one bounded silent slice.
+        let grace = Duration::from_secs(2).saturating_sub(rx.borrow().elapsed());
+        (Some(rx), Duration::from_secs(6) + grace)
+    };
+    Some(Retirement { owner, started, limit, activity, sender: previous.sender.clone() })
 }
 
 pub(super) struct Retirement {
     owner: i32,
     started: Instant,
+    limit: Duration,
+    activity: Option<watch::Receiver<Instant>>,
     sender: mpsc::UnboundedSender<Data>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum OwnerState { Left, Responded, TimedOut }
+
 pub(super) enum Incoming {
     Packet(Option<std::io::Result<BytesMut>>),
-    Retired(bool),
+    Retired(OwnerState),
 }
 
 pub(super) async fn incoming(stream: &mut Stream, retiring: Option<&Retirement>) -> Incoming {
     let Some(wait) = retiring else { return Incoming::Packet(stream.next().await) };
-    // A queued CloseReason or EOF wins over simultaneous retirement. Polling
-    // again after a keepalive must not restart the deadline (3 s host lock + 1 s).
+    // Cloning the original subscription retains unseen owner packets across
+    // select cancellation. A retry's own keepalives never extend its deadline.
+    let mut activity = wait.activity.clone();
+    let deadline = wait.started + wait.limit;
     hbb_common::tokio::select! {
         biased;
-        packet = stream.next() => Incoming::Packet(packet),
-        result = timeout_at(wait.started + Duration::from_secs(4), wait.sender.closed()) =>
-            Incoming::Retired(result.is_ok()),
+        Some(packet) = async {
+            let packet = stream.next().await;
+            // EOF and CloseReason always win. A continuously readable retry
+            // must not starve the owner/deadline branches after its slice.
+            if let Some(Ok(bytes)) = &packet {
+                if wait.activity.is_some() && Instant::now() >= deadline
+                    && !Message::parse_from_bytes(bytes).is_ok_and(|m| m.misc().has_close_reason()) {
+                    return None;
+                }
+            }
+            Some(packet)
+        } => Incoming::Packet(packet),
+        _ = wait.sender.closed() => Incoming::Retired(OwnerState::Left),
+        Ok(()) = async {
+            match &mut activity {
+                Some(rx) => rx.changed().await,
+                None => std::future::pending().await,
+            }
+        } => Incoming::Retired(OwnerState::Responded),
+        _ = sleep_until(deadline) => Incoming::Retired(OwnerState::TimedOut),
     }
 }
 
 impl Connection<'_> {
+    pub(super) fn issue_recovery_hint(&self, res: &mut LoginResponse) {
+        if self.lr.session_id == 0 { return; }
+        let hint = hbb_common::rand::random::<[u8; 32]>();
+        let mut conns = AUTHED_CONNS.lock().unwrap();
+        if let Some(conn) = conns.iter_mut().find(|c| c.conn_id == self.inner.id
+            && !c.retiring && c.sender.same_channel(&self.tx_from_authed)) {
+            conn.recovery = Some(Recovery { hint, last_rx: watch::channel(Instant::now()).0 });
+            res.recovery_hint = hint.to_vec().into();
+        }
+    }
+
+    // Cache only this transport's activity sender, not the hint or the shared
+    // SESSIONS timestamp (another login with the same key can update that).
+    pub(super) fn recovery_rx(&self) -> Option<watch::Sender<Instant>> {
+        let conns = AUTHED_CONNS.lock().unwrap();
+        let conn = conns.iter().find(|c| c.conn_id == self.inner.id
+            && c.sender.same_channel(&self.tx_from_authed))?;
+        Some(conn.recovery.as_ref()?.last_rx.clone())
+    }
+
     pub(super) fn mark_retiring(&self) {
         if !self.is_authed_remote_conn() { return; }
         let mut conns = AUTHED_CONNS.lock().unwrap();
@@ -187,22 +251,22 @@ impl Connection<'_> {
         }
     }
 
-    pub(super) fn retiring_privacy_owner(&self) -> Option<Retirement> {
+    pub(super) fn retiring_privacy_owner(&mut self) -> Option<Retirement> {
+        let hint = std::mem::take(&mut self.lr.recovery_hint);
         if !self.supports_control() || self.control.is_some() { return None; }
         let owner = privacy_mode::get_privacy_mode_conn_id()?;
         let key = self.session_key();
-        let sender = retiring_owner(&AUTHED_CONNS.lock().unwrap(), owner, self.inner.id, &key)?;
-        Some(Retirement { owner, started: Instant::now(), sender })
+        retiring_owner(&AUTHED_CONNS.lock().unwrap(), owner, self.inner.id, &key, &hint)
     }
 
-    pub(super) async fn resume_after_retirement(&mut self, drained: bool, close: &mut CloseSignals) -> bool {
+    pub(super) async fn resume_after_retirement(&mut self, state: OwnerState, close: &mut CloseSignals) -> bool {
         // Let the regular handlers apply all queued permissions and distinguish
         // an explicit disconnect from a CM window disappearing on Linux logout.
         if !self.rx_from_cm.pending.is_empty() || !self.rx_from_cm.rx.is_empty() { return true; }
         let Some(wait) = self.retiring_owner.take() else { return false; };
         let id = self.inner.id;
         hbb_common::throttled_log!(Duration::from_secs(1), info,
-            "Remote #{id}: previous owner #{} drained={drained} elapsed={:?}", wait.owner, wait.started.elapsed());
+            "Remote #{id}: previous owner #{} state={state:?} elapsed={:?}", wait.owner, wait.started.elapsed());
         match close.web_disconnect_requested(id) {
             Ok(false) => {}
             Ok(true) => { self.close_by_web_console(close).await; return false; }
@@ -213,7 +277,7 @@ impl Connection<'_> {
             self.on_close("Timeout", true).await;
             return false;
         }
-        if !drained {
+        if state == OwnerState::TimedOut {
             self.send_login_error_before_close(crate::client::LOGIN_MSG_RETIRING).await;
             return false;
         }
@@ -453,7 +517,9 @@ mod tests {
     async fn reconnect_keeps_listening_for_cancel_until_the_owner_has_left() {
         let (mut server, mut peer, _) = super::super::test::stalled_incoming().await;
         let (sender, old) = mpsc::unbounded_channel();
-        let mut wait = Retirement { owner: 10, sender, started: Instant::now() };
+        let mut wait = Retirement {
+            owner: 10, sender, started: Instant::now(), limit: Duration::from_secs(4), activity: None,
+        };
         server.set_max_packet_length(super::super::MAX_UNAUTHORIZED_MESSAGE);
         let mut close = Message::new();
         close.mut_misc().set_close_reason(String::new());
@@ -462,10 +528,10 @@ mod tests {
             else { panic!("cancel did not reach the connection loop"); };
         assert_eq!(Message::parse_from_bytes(&bytes).unwrap(), close);
         wait.started = Instant::now() - Duration::from_secs(5);
-        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(false)));
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(OwnerState::TimedOut)));
         wait.started = Instant::now();
         drop(old);
-        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(true)));
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(OwnerState::Left)));
 
         let (mut server, peer, _) = super::super::test::stalled_incoming().await;
         let (sender, _old) = mpsc::unbounded_channel();
@@ -480,18 +546,60 @@ mod tests {
         let key = SessionKey { peer_id: "peer".into(), name: "name".into(), session_id: 7 };
         let mut conns = [AuthedConn {
             conn_id: 10, conn_type: AuthConnType::Remote, session_key: key.clone(),
-            sender, retiring: false, printer: false,
+            sender, retiring: false, recovery: None, printer: false,
         }];
-        assert!(retiring_owner(&conns, 10, 11, &key).is_none());
+        assert!(retiring_owner(&conns, 10, 11, &key, &[]).is_none());
         conns[0].retiring = true;
-        assert!(retiring_owner(&conns, 12, 13, &key).is_none());
-        assert!(retiring_owner(&conns, 10, 9, &key).is_none());
+        assert!(retiring_owner(&conns, 12, 13, &key, &[]).is_none());
+        assert!(retiring_owner(&conns, 10, 9, &key, &[]).is_none());
         let other = SessionKey { session_id: 8, ..key.clone() };
-        assert!(retiring_owner(&conns, 10, 11, &other).is_none());
-        let old = retiring_owner(&conns, 10, 11, &key).unwrap();
+        assert!(retiring_owner(&conns, 10, 11, &other, &[]).is_none());
+        let old = retiring_owner(&conns, 10, 11, &key, &[]).unwrap().sender;
         assert!(!old.is_closed());
         drop(receiver);
         old.closed().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_only_defers_the_exact_exclusive_owner_until_activity_exit_or_timeout() {
+        let (mut server, mut peer, _) = super::super::test::stalled_incoming().await;
+        let (sender, mut old) = mpsc::unbounded_channel();
+        let key = SessionKey { peer_id: "peer".into(), name: "name".into(), session_id: 7 };
+        let hint = [4; 32];
+        let (last_rx, _) = watch::channel(Instant::now());
+        let conns = [AuthedConn {
+            conn_id: 10, conn_type: AuthConnType::Remote, session_key: key.clone(),
+            sender, retiring: false, printer: false,
+            recovery: Some(Recovery { hint, last_rx: last_rx.clone() }),
+        }, AuthedConn {
+            conn_id: 9, conn_type: AuthConnType::Remote, session_key: key.clone(),
+            sender: mpsc::unbounded_channel().0, retiring: false, printer: false, recovery: None,
+        }];
+        assert!(retiring_owner(&conns, 10, 11, &key, &hint).is_none());
+        let sole = &conns[..1];
+        let other = SessionKey { peer_id: "other".into(), ..key.clone() };
+        assert!(retiring_owner(sole, 10, 11, &other, &hint).is_none());
+        for bad in [&[][..], &hint[..31], &[5; 32][..]] {
+            assert!(retiring_owner(sole, 10, 11, &key, bad).is_none());
+        }
+
+        // A healthy owner answers during grace. Even if the retry's own
+        // keepalive won a select, the reply must still trigger confirmation.
+        let wait = retiring_owner(sole, 10, 11, &key, &hint).unwrap();
+        last_rx.send_replace(Instant::now());
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(OwnerState::Responded)));
+        last_rx.send_replace(Instant::now() - Duration::from_secs(5));
+        let mut wait = retiring_owner(sole, 10, 11, &key, &hint).unwrap();
+        wait.started -= Duration::from_secs(9);
+        let mut ping = Message::new();
+        ping.set_test_delay(Default::default());
+        peer.send(&ping).await.unwrap();
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(OwnerState::TimedOut)));
+        assert!(matches!(old.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let (mut server, _peer, _) = super::super::test::stalled_incoming().await;
+        wait.started = Instant::now();
+        drop(old);
+        assert!(matches!(incoming(&mut server, Some(&wait)).await, Incoming::Retired(OwnerState::Left)));
     }
 
     #[test]
@@ -543,7 +651,7 @@ mod tests {
         let (first, _rx1) = mpsc::unbounded_channel();
         let (second, _rx2) = mpsc::unbounded_channel();
         let conn = |conn_id, sender, peer_id: &str, name: &str| AuthedConn {
-            conn_id, sender, conn_type: AuthConnType::Remote, retiring: false, printer: false,
+            conn_id, sender, conn_type: AuthConnType::Remote, retiring: false, recovery: None, printer: false,
             session_key: super::super::SessionKey {
                 peer_id: peer_id.into(), name: name.into(), session_id: 123456,
             },

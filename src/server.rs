@@ -91,6 +91,8 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
+    pub(crate) relay_tcp: bool,
+    pub(crate) relay_scope: Option<crate::lan_route::Scope>,
     pub require_verified_direct: bool,
     pub wan_kcp: Option<Arc<crate::kcp_stream::KcpStream>>,
     pub lan_rendezvous: Option<crate::lan_route::Scope>,
@@ -427,6 +429,8 @@ async fn create_relay_connection_(
         ..Default::default()
     });
     stream.send(&msg_out).await?;
+    let mut meta = meta;
+    meta.relay_tcp = secure && matches!(stream, Stream::Tcp(_));
     create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
     Ok(())
 }

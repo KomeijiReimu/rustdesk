@@ -815,6 +815,13 @@ impl RendezvousMediator {
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
+        // A temporary relay-only *dial* can be the result of a failed direct
+        // connection. Keep its origin for the authenticated live handshake,
+        // separately from eligibility for any pre-login LAN/WAN upgrade.
+        let mut meta = meta;
+        if secure && !crate::is_public(&self.host) && !use_ws() && !Config::is_proxy() {
+            meta.relay_scope = Some(crate::lan_route::Scope::new(&self.host));
+        }
         crate::create_relay_connection(
             server,
             relay_server,

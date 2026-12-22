@@ -416,6 +416,11 @@ pub struct Connection<'a> {
     stream: &'a mut Stream,
     wan_kcp: &'a mut Option<Arc<crate::kcp_stream::KcpStream>>,
     lan_rendezvous: Option<crate::lan_route::Scope>,
+    relay_tcp: bool,
+    relay_scope: Option<crate::lan_route::Scope>,
+    live: Option<crate::lan_route::live::Link>,
+    live_prelude: std::collections::VecDeque<Message>,
+    video_recovery: bool,
     lan_deferred: Option<Message>,
     lan_video: Option<lan_video::Window>,
     control: Option<session_control::Offer>,
@@ -692,6 +697,11 @@ impl Connection<'_> {
             stream,
             wan_kcp,
             lan_rendezvous,
+            relay_tcp: unmanaged && meta.relay_tcp && !is_kcp,
+            relay_scope: meta.relay_scope,
+            live: None,
+            live_prelude: Default::default(),
+            video_recovery: false,
             lan_deferred: None,
             lan_video: None,
             control: None,
@@ -845,6 +855,7 @@ impl Connection<'_> {
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
+        let recovery_rx = std::cell::OnceCell::new();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let mut handed_off = false;
         let mut close = session_control::CloseSignals {
@@ -891,10 +902,16 @@ impl Connection<'_> {
         }
 
         loop {
-            if let Some(message) = conn.lan_deferred.take() {
+            if conn.live.as_ref().and_then(|l| l.peer_end()).is_some() {
+                conn.on_close("Peer close", true).await;
+                raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
+                break;
+            }
+            if let Some(message) = conn.lan_deferred.take().or_else(|| conn.live_prelude.pop_front()) {
                 if !conn.on_message(message, &mut close).await {
                     break;
                 }
+                continue;
             }
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -1183,6 +1200,7 @@ impl Connection<'_> {
                     }
                 },
                 event = session_control::incoming(conn.stream, conn.retiring_owner.as_ref()) => {
+                    if conn.live.as_ref().and_then(|l| l.peer_end()).is_some() { continue; }
                     let res = match event {
                         session_control::Incoming::Packet(packet) => packet,
                         session_control::Incoming::Retired(drained) => {
@@ -1200,6 +1218,11 @@ impl Connection<'_> {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    if conn.is_authed_remote_conn() && msg_in.union.is_some() && !msg_in.misc().has_close_reason() {
+                                        if let Some(rx) = recovery_rx.get_or_init(|| conn.recovery_rx()) {
+                                            rx.send_replace(last_recv_time);
+                                        }
+                                    }
                                     if !conn.on_message(msg_in, &mut close).await {
                                         break;
                                     }
@@ -1244,14 +1267,20 @@ impl Connection<'_> {
                 }
                 _ = lan_video::probe(&mut conn.lan_video) => {
                     if let Err(err) = lan_video::send_probe(conn.stream).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                 }
                 Some((instant, value)) = rx_video.recv(), if conn.lan_video.as_ref().map_or(true, lan_video::Window::writable) => {
                     if conn.inner.lan_backlog.as_ref().is_some_and(|q| !q.take()) {
-                        conn.on_close("LAN video queue overflow", false).await;
+                        conn.on_close("LAN video queue overflow", true).await;
                         break;
+                    }
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        if conn.lan_video.as_mut().is_some_and(|w| !w.accept(instant, vf)) {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, None);
+                            continue;
+                        }
                     }
                     let queued = instant.elapsed();
                     if !conn.video_ack_required && conn.lan_video.is_none() {
@@ -1261,7 +1290,7 @@ impl Connection<'_> {
                     }
                     let writing = Instant::now();
                     if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                     if let Some(message::Union::VideoFrame(vf)) = &value.union {
@@ -1328,7 +1357,7 @@ impl Connection<'_> {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
                                 if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
+                                    conn.on_close(&err.to_string(), true).await;
                                     break;
                                 }
                                 continue;
@@ -1339,7 +1368,7 @@ impl Connection<'_> {
 
                     let msg: &Message = &msg;
                     if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                 },
@@ -1419,11 +1448,22 @@ impl Connection<'_> {
                     if conn.control.is_some() && !conn.send_control_status(false).await {
                         break;
                     }
-                    // A peer can still answer TestDelay while never returning video credits.
-                    // Capture resumes on its own after 3s, so do not wait indefinitely here.
-                    if conn.lan_video.as_ref().is_some_and(|w| w.stalled(Duration::from_millis(SEND_TIMEOUT_VIDEO))) {
-                        conn.on_close("Video receipt timeout", false).await;
-                        break;
+                    if let Some(window) = conn.lan_video.as_mut() {
+                        match window.tick(conn.video_recovery, last_recv_time.elapsed()) {
+                            lan_video::Action::Wait => {}
+                            lan_video::Action::Reset(epoch) => {
+                                let mut msg = Message::new();
+                                msg.set_video_reset(epoch);
+                                if let Err(err) = conn.stream.send(&msg).await {
+                                    conn.on_close(&err.to_string(), true).await;
+                                    break;
+                                }
+                            }
+                            lan_video::Action::Timeout => {
+                                conn.on_close("Video receipt timeout", true).await;
+                                break;
+                            }
+                        }
                     }
                     #[cfg(windows)]
                     if conn.file_drag.active().is_some() && !conn.can_file_drag() {
@@ -1459,7 +1499,8 @@ impl Connection<'_> {
                                 encode_us: peak.encode_us,
                                 queue_us: peak.queue_us,
                                 write_us: peak.write_us,
-                                transport_rtt_ms: crate::lan_route::transport_rtt_ms(conn.stream).unwrap_or_default(),
+                                transport_rtt_ms: conn.live.as_ref().and_then(|l| l.status().tcp_rtt_ms)
+                                    .or_else(|| crate::lan_route::transport_rtt_ms(conn.stream)).unwrap_or_default(),
                                 ..Default::default()
                             });
                         }
@@ -2710,12 +2751,22 @@ impl Connection<'_> {
             return false;
         }
         let mut session_server = None;
+        let mut live = None;
+        let mut retained = None;
         if res.has_peer_info() && self.is_authed_remote_conn() && !self.from_switch {
+            if self.relay_tcp && self.lr.live_route && self.supports_control()
+                && matches!(self.stream, Stream::Tcp(_)) && self.wan_kcp.is_none()
+            {
+                if let Some(scope) = self.relay_scope.take() {
+                    live = crate::lan_route::live::Policy::new(scope, &crate::get_key(true).await, true);
+                }
+            }
             if let Some(server) = self.lan_rendezvous.take() {
                 match Box::pin(crate::lan_route::upgrade(
                     self.stream,
                     &server,
                     &self.lr,
+                    live.is_some(),
                     &mut self.last_test_delay,
                     &mut self.lan_deferred,
                     SEND_TIMEOUT_VIDEO,
@@ -2737,13 +2788,17 @@ impl Connection<'_> {
                         if self.stream.is_webrtc() {
                             self.wan_kcp.take();
                         }
+                        if matches!(route, crate::lan_route::Upgrade::Committed) { live = None; }
                         if matches!(route, crate::lan_route::Upgrade::Committed)
                             && self.lr.lan_video_receipts && !self.video_ack_required
                         {
                             self.lan_video = Some(Default::default());
                             self.inner.lan_backlog = Some(Default::default());
                             res.lan_video_receipts = true;
+                            self.video_recovery = self.lr.video_recovery;
+                            res.video_recovery = self.video_recovery;
                         }
+                        if let crate::lan_route::Upgrade::Retained(stream) = route { retained = Some(stream); }
                     }
                     Err(error) => {
                         self.on_close(&error.to_string(), true).await;
@@ -2804,6 +2859,15 @@ impl Connection<'_> {
             attempt = crate::session_route::Attempt::new(self.stream, &server, &key, &hello.identity, true);
             res.session_route = attempt.as_ref().map(|a| a.hello()).into();
         }
+        res.live_route = live.is_some();
+        if live.is_some() && self.lr.lan_video_receipts && self.lr.video_recovery && !self.video_ack_required {
+            self.lan_video = Some(Default::default());
+            self.inner.lan_backlog = Some(Default::default());
+            res.lan_video_receipts = true;
+            self.video_recovery = true;
+            res.video_recovery = true;
+        }
+        if control { self.issue_recovery_hint(&mut res); }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         if let (Some(attempt), Some(hello)) = (attempt, self.lr.session_route.as_ref()) {
@@ -2812,6 +2876,7 @@ impl Connection<'_> {
             }
             match Box::pin(attempt.negotiate(self.stream, hello, SEND_TIMEOUT_VIDEO, &mut self.lan_deferred, &mut self.last_test_delay)).await {
                 Ok(Some(path)) => {
+                    live = None;
                     *self.wan_kcp = path.guard.map(Arc::new);
                     self.last_test_delay = None;
                 }
@@ -2837,8 +2902,24 @@ impl Connection<'_> {
             if self.stream.send(&msg_out).await.is_err() {
                 return false;
             }
-        } else {
-            self.send(msg_out).await;
+        } else if self.stream.send(&msg_out).await.is_err() {
+            return false;
+        }
+        if let Some(policy) = live {
+            // Only enter the new framing after PeerInfo and all desktop checks.
+            // The existing WAN negotiation, if it won, owns its own stream.
+            match Box::pin(crate::lan_route::live::host(self.stream, policy, retained,
+                &mut self.live_prelude, self.lr.live_pinned)).await {
+                Ok(link) => self.live = Some(link),
+                Err(e) => {
+                    if e.is::<crate::lan_route::PeerClosed>() {
+                        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+                    }
+                    self.on_close(&e.to_string(), true).await;
+                    return false;
+                }
+            }
+            if self.admit_remote(|_| ()).is_none() { return false; }
         }
         self.update_scoped_login_options().await;
         if control && !self.send_control_status(true).await {
@@ -4753,6 +4834,9 @@ impl Connection<'_> {
                     }
                     _ => {}
                 },
+                Some(message::Union::VideoResumed(epoch)) if self.video_recovery => {
+                    self.resume_video(epoch);
+                }
                 Some(message::Union::Misc(misc)) => match misc.union {
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;
@@ -6180,11 +6264,15 @@ impl Connection<'_> {
         } else {
             misc.set_close_reason(reason.to_string());
         }
-        let mut msg_out = Message::new();
-        msg_out.set_misc(misc);
-        match self.stream.send(&msg_out).await {
-            Ok(()) => self.sent_final_message = true,
-            Err(err) => log::debug!("Failed to send CloseReason: {err}"),
+        if let Some(link) = &self.live {
+            let _ = link.interrupt(misc.close_reason()).await;
+        } else {
+            let mut msg_out = Message::new();
+            msg_out.set_misc(misc);
+            match self.stream.send(&msg_out).await {
+                Ok(()) => self.sent_final_message = true,
+                Err(err) => log::debug!("Failed to send CloseReason: {err}"),
+            }
         }
         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
     }
@@ -7871,6 +7959,7 @@ pub struct AuthedConn {
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub(crate) retiring: bool,
+    recovery: Option<session_control::Recovery>,
     pub printer: bool,
 }
 
@@ -7930,6 +8019,7 @@ mod raii {
                 session_key,
                 sender,
                 retiring: false,
+                recovery: None,
                 printer,
             });
             #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
@@ -9011,6 +9101,7 @@ mod test {
             session_key,
             sender: mpsc::unbounded_channel().0,
             retiring: false,
+            recovery: None,
             printer: false,
         };
         let mine = key(7, "peer");

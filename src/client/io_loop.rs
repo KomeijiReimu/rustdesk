@@ -8,6 +8,7 @@ use crate::{
         QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
+    lan_route::{live, Upgrade},
     ui_session_interface::{InvokeUiSession, Session},
 };
 
@@ -82,6 +83,8 @@ mod session_drop;
 mod privacy_screen;
 #[path = "privacy_retry.rs"]
 mod privacy_retry;
+#[path = "video_recovery.rs"]
+mod video_recovery;
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
@@ -117,10 +120,16 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     lan_attempt: Option<crate::lan_route::Controller>,
+    live_policy: Option<live::Policy>,
+    retained_lan: Option<Stream>,
+    live: Option<live::Link>,
+    live_direct: bool,
+    video_recovery: bool,
+    network_fps_cap: Option<usize>,
     session_attempt: Option<crate::session_route::Attempt>,
     acquired_kcp: Option<crate::kcp_stream::KcpStream>,
     lan_video_receipts: bool,
-    lan_video_pending: u8,
+    lan_credits: video_recovery::Credits,
     defer_privacy_restore: bool,
     diagnostics: crate::session_diagnostics::Controller,
     #[cfg(feature = "flutter")]
@@ -195,10 +204,16 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             lan_attempt: None,
+            live_policy: None,
+            retained_lan: None,
+            live: None,
+            live_direct: false,
+            video_recovery: false,
+            network_fps_cap: None,
             session_attempt: None,
             acquired_kcp: None,
             lan_video_receipts: false,
-            lan_video_pending: 0,
+            lan_credits: Default::default(),
             defer_privacy_restore: false,
             diagnostics: Default::default(),
             #[cfg(feature = "flutter")]
@@ -333,7 +348,26 @@ impl<T: InvokeUiSession> Remote<T> {
                             (!direct || crate::lan_route::route(&peer, direct) == "Private/TCP")
                                 && LocalConfig::get_option(keys::OPTION_ENABLE_WEBRTC) != "N"
                         };
+                    #[cfg(feature = "flutter")]
+                    let pinned = self.handler.recovery.as_ref().is_some_and(|r| r.pinned_relay());
+                    #[cfg(not(feature = "flutter"))]
+                    let pinned = false;
                     let mut lc = self.handler.lc.write().unwrap();
+                    // A remembered peer policy is not the same as a temporary
+                    // relay used by the reconnect driver after a transport loss.
+                    lc.can_send_recovery_hint = is_secured && pk.is_some() && round > 1;
+                    #[cfg(feature = "flutter")]
+                    if self.handler.recovery.is_some() && !direct && is_secured && pk.is_some()
+                        && kcp.is_none() && matches!(peer, Stream::Tcp(_))
+                        && !lc.peer_relay && (!lc.force_relay || lc.temporary_relay)
+                        && lc.other_server.is_none() && lc.switch_uuid.is_none()
+                    {
+                        self.live_policy = live::Policy::new(
+                            crate::lan_route::Scope::new(&rendezvous_server), key, false,
+                        );
+                    }
+                    lc.live_route = self.live_policy.is_some();
+                    lc.live_pinned = pinned;
                     if new_route && !lc.force_relay && !lc.policy_relay && lc.other_server.is_none()
                         && lc.switch_uuid.is_none() && kcp.is_none()
                         && crate::lan_route::route(&peer, direct) != "Private/TCP"
@@ -415,6 +449,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     tokio::select! {
                         res = peer.next() => {
+                            if let Some(reason) = self.live.as_ref().and_then(|l| l.peer_end()) {
+                                self.sent_close_reason = true;
+                                self.handler.msgbox("error", "Connection Error", &reason, "");
+                                break;
+                            }
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -491,6 +530,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            self.live_status(&peer);
                             #[cfg(feature = "flutter")]
                             self.privacy_screen.expire_fetch();
                             #[cfg(feature = "flutter")]
@@ -561,7 +601,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             #[cfg(feature = "flutter")]
                             let mut timing = Some(Default::default());
                             if !self.video_threads.is_empty() {
-                                let rtt = crate::lan_route::transport_rtt_ms(&peer);
+                                let rtt = self.live.as_ref().and_then(|link| link.status().tcp_rtt_ms)
+                                    .or_else(|| crate::lan_route::transport_rtt_ms(&peer));
                                 let samples = self.video_threads.iter_mut().map(|(&display, v)| {
                                     v.diagnostics.sample(display, v.video_queue.read().unwrap().len())
                                 });
@@ -941,6 +982,11 @@ impl<T: InvokeUiSession> Remote<T> {
         if self.sent_close_reason {
             return;
         }
+        if let Some(link) = &self.live {
+            self.sent_close_reason = true;
+            let _ = link.interrupt(reason).await;
+            return;
+        }
         let mut misc = Misc::new();
         misc.set_close_reason(reason.to_owned());
         let mut msg = Message::new();
@@ -1027,21 +1073,9 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
-            Data::LanVideoConsumed => {
-                if self.lan_video_pending == 0 {
-                    return true;
-                }
-                self.lan_video_pending -= 1;
-                let mut receipt = Misc::new();
-                receipt.set_video_received(true);
-                let mut msg = Message::new();
-                msg.set_misc(receipt);
-                if let Err(err) = peer.send(&msg).await {
-                    self.sent_close_reason = true;
-                    if !self.recover_transport(Some("network")) {
-                        self.handler.on_establish_connection_error(err.to_string());
-                    }
-                    return false;
+            Data::LanVideoConsumed(epoch) => {
+                if let Some(reply) = self.lan_credits.consumed(epoch) {
+                    return self.send_video_reply(peer, reply).await;
                 }
             }
             Data::Close | Data::CloseForReconnect => {
@@ -1891,7 +1925,29 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    // Currently, this function only considers decoding speed and queue length, not network delay.
+    fn video_recovering(&self) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.handler.recovery { recovery.video_recovering(); }
+    }
+
+    fn live_status(&mut self, peer: &Stream) {
+        #[cfg(feature = "flutter")]
+        if let Some(recovery) = &self.handler.recovery { recovery.link_tick(); }
+        let Some(link) = &self.live else { return; };
+        let status = link.status();
+        if status.direct == self.live_direct { return; }
+        self.live_direct = status.direct;
+        let name = if status.direct { "LAN/WebRTC" } else { "Relay/TCP" };
+        self.handler.update_direct(Some(status.direct));
+        self.handler.set_connection_type(true, status.direct, name);
+        routes::selected(&self.handler, peer, status.direct, name);
+        self.diagnostics.set_route(name);
+        #[cfg(all(target_os = "android", feature = "flutter"))]
+        if let Some(recovery) = &self.handler.recovery { recovery.route_upgraded(name); }
+    }
+
+    // Limit pressure only on an observed network stall, never on a static
+    // desktop. Recover in steps, without writing the user's saved preference.
     // The controlled end can consider auto fps as the maximum decoding fps.
     #[inline]
     async fn fps_control(
@@ -1939,6 +1995,13 @@ impl<T: InvokeUiSession> Remote<T> {
         if limited_fps > custom_fps {
             limited_fps = custom_fps;
         }
+        let old_cap = self.network_fps_cap;
+        if self.live.as_ref().is_some_and(|l| l.status().state == "unstable") {
+            self.network_fps_cap = Some(limited_fps.min(8));
+        } else if let Some(cap) = old_cap {
+            self.network_fps_cap = (cap + 4 < limited_fps).then_some(cap + 4);
+        }
+        limited_fps = limited_fps.min(self.network_fps_cap.unwrap_or(limited_fps));
         let last_auto_fps = self.last_auto_fps;
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
@@ -1968,7 +2031,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
+        if last_auto_fps.is_none() || should_decrease || should_increase || old_cap != self.network_fps_cap {
             // limited_fps to ensure decoding is faster than encoding
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {
@@ -2053,13 +2116,25 @@ impl<T: InvokeUiSession> Remote<T> {
                 // The host already issued the credential, even if the optional route later fails.
                 *login = self.trusted_device.respond(std::mem::take(login), &self.handler).await;
                 if !self.is_connected {
-                    self.lan_video_receipts &= login.lan_video_receipts && login.has_peer_info();
                     if login.has_peer_info() {
+                        if self.handler.is_default() && peer.is_secured() {
+                            self.handler.lc.write().unwrap().recovery_hint = if login.recovery_hint.len() == 32 {
+                                std::mem::take(&mut login.recovery_hint)
+                            } else { Default::default() };
+                        }
+                        if !login.live_route {
+                            self.live_policy = None;
+                            self.retained_lan = None;
+                        }
+                        self.lan_video_receipts = login.lan_video_receipts &&
+                            (self.lan_video_receipts || self.live_policy.is_some());
+                        self.video_recovery = self.lan_video_receipts && login.video_recovery;
                         if let (Some(attempt), Some(hello)) = (self.session_attempt.take(), login.session_route.as_ref()) {
                             let mut deferred = None;
                             let mut delay = None;
                             match Box::pin(attempt.negotiate(peer, hello, config::CONNECT_TIMEOUT, &mut deferred, &mut delay)).await {
                                 Ok(Some(path)) => {
+                                    self.live_policy = None;
                                     self.acquired_kcp = path.guard;
                                     self.handler.update_direct(Some(true));
                                     self.handler.set_connection_type(true, true, path.name);
@@ -2086,10 +2161,34 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             match msg_in.union {
+                Some(message::Union::LiveRouteStart(server)) if self.is_connected && self.live.is_none() => {
+                    let Some(policy) = self.live_policy.take() else { return true; };
+                    let pinned = self.handler.lc.read().unwrap().live_pinned;
+                    match Box::pin(live::controller(peer, policy, self.retained_lan.take(), &server, pinned)).await {
+                        Ok(link) => {
+                            #[cfg(feature = "flutter")]
+                            if let Some(recovery) = &self.handler.recovery { recovery.attach_live(link.clone()); }
+                            self.live = Some(link);
+                            self.live_status(peer);
+                        }
+                        Err(err) => {
+                            self.sent_close_reason = true;
+                            if !self.recover_transport(Self::route_failure(&err, peer)) {
+                                self.handler.on_establish_connection_error(err.to_string());
+                            }
+                            return false;
+                        }
+                    }
+                }
                 Some(message::Union::LanRoute(offer)) if !self.is_connected => {
                     if let Some(attempt) = self.lan_attempt.take() {
-                        match attempt.answer(peer, offer).await {
-                            Ok(true) => {
+                        match attempt.answer(peer, offer, self.live_policy.is_some()).await {
+                            Ok(Upgrade::Retained(lan)) => {
+                                self.session_attempt = None;
+                                self.retained_lan = Some(lan);
+                            }
+                            Ok(Upgrade::Committed) => {
+                                self.live_policy = None;
                                 self.session_attempt = None;
                                 self.lan_video_receipts = true;
                                 self.handler.update_direct(Some(true));
@@ -2101,7 +2200,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     recovery.route_upgraded("LAN/WebRTC");
                                 }
                             }
-                            Ok(false) => routes::publish(&self.handler),
+                            Ok(Upgrade::Existing) => routes::publish(&self.handler),
                             Err(e) => {
                                 // A failed LAN write may already have advanced the KCP stream's nonce.
                                 self.sent_close_reason = true;
@@ -2142,8 +2241,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(feature = "flutter")]
                 Some(message::Union::PrivacyScreenImage(reply)) => self.privacy_screen_received(peer, reply).await,
                 Some(message::Union::PrivacyStatus(status)) => self.receive_privacy_status(status),
+                Some(message::Union::VideoReset(epoch)) => {
+                    if self.video_recovery && self.lan_video_receipts && self.is_connected {
+                        return self.handle_video_reset(peer, epoch).await;
+                    }
+                }
                 Some(message::Union::VideoFrame(vf)) => {
-                    if self.lan_video_receipts && (!self.is_connected || self.lan_video_pending >= 2) {
+                    if self.lan_video_receipts && (!self.is_connected || !self.lan_credits.writable()) {
                         self.handler.on_establish_connection_error("Invalid LAN video window".into());
                         return false;
                     }
@@ -2182,11 +2286,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     if self.lan_video_receipts {
-                        if thread.video_sender.send(MediaData::LanReceipt(self.sender.clone())).is_err() {
+                        let epoch = self.lan_credits.queued();
+                        if thread.video_sender.send(MediaData::LanReceipt(self.sender.clone(), epoch)).is_err() {
                             self.handler.on_establish_connection_error("Video decoder stopped".into());
                             return false;
                         }
-                        self.lan_video_pending += 1;
                     }
                 }
                 Some(message::Union::Hash(hash)) => {

@@ -47,7 +47,10 @@ pub(crate) fn label(stream: &Stream, direct: bool, transport: &'static str) -> &
 
 // The kernel's smoothed TCP RTT to the next hop (hbbr on a relay), not TestDelay.
 pub(crate) fn transport_rtt_ms(stream: &Stream) -> Option<u32> {
-    let socket = tcp_socket(stream)?;
+    socket_rtt_ms(tcp_socket(stream)?)
+}
+
+pub(super) fn socket_rtt_ms(socket: &TcpStream) -> Option<u32> {
     if socket.peer_addr().ok()?.ip().is_loopback() {
         return None;
     }

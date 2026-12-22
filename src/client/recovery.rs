@@ -1,4 +1,5 @@
 //! One recovery budget per interruption, not one per transport connection.
+use crate::lan_route::live::{Link, Status};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "flutter")]
@@ -12,6 +13,7 @@ pub(super) const RENDEZVOUS_DIAL_MS: u64 = 8_000;
 const TRANSPORT_LIMIT: Duration = Duration::from_millis(hbb_common::config::CONNECT_TIMEOUT);
 const REFRESH: Duration = Duration::from_secs(3);
 const NO_IMAGE: Duration = Duration::from_secs(10);
+const VIDEO_NOTICE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -59,6 +61,15 @@ struct AndroidRecovery {
     expedited_round: Option<u32>,
 }
 
+#[derive(Default)]
+struct LiveRound {
+    link: Option<Link>,
+    state: &'static str,
+    video_until: Option<Instant>,
+    #[cfg(any(target_os = "android", test))]
+    last_network: Option<Instant>,
+}
+
 struct State {
     android: Option<AndroidRecovery>,
     round: u32,
@@ -70,6 +81,9 @@ struct State {
     deadline: Option<Instant>,
     reason: &'static str,
     relay: bool,
+    // A retry may need relay without the user having pinned it.
+    pinned_relay: bool,
+    live: LiveRound,
     forced_relay: bool,
     allow_lan: bool,
     refreshed: bool,
@@ -89,11 +103,58 @@ impl State {
             deadline: None,
             reason: "",
             relay,
+            pinned_relay: relay,
+            live: LiveRound::default(),
             forced_relay: false,
             allow_lan: true,
             refreshed: false,
             restarting: false,
         }
+    }
+
+    fn accepts_live(&self, round: u32) -> bool {
+        round != 0 && round == self.round && self.phase == Phase::Ready && !self.forced_relay
+    }
+
+    fn observe_link(&mut self, status: Option<Status>, now: Instant) -> bool {
+        let previous = (self.pinned_relay, self.live.state);
+        if let Some(status) = status {
+            if self.pinned_relay != status.pinned {
+                self.pinned_relay = status.pinned;
+                self.relay = status.pinned;
+            }
+        }
+        let route = status.map_or("", |s| s.state);
+        self.live.state = match route {
+            "" | "unstable" if self.live.video_until.is_some_and(|end| now < end) => "video",
+            _ => route,
+        };
+        previous != (self.pinned_relay, self.live.state)
+    }
+
+    fn refresh_link(&mut self, now: Instant) -> bool {
+        self.observe_link(self.live.link.as_ref().map(Link::status), now)
+    }
+
+    fn end_live(&mut self) {
+        // Catch a confirmed selection even if the stream ended between status ticks.
+        self.refresh_link(Instant::now());
+        self.live = LiveRound::default();
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn network_changed(&mut self, now: Instant) -> bool {
+        if !self.accepts_live(self.round)
+            || self.android.is_none()
+            || self
+                .live
+                .last_network
+                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.live.last_network = Some(now);
+        true
     }
 
     fn accepts(&self, action: Action, round: u32) -> bool {
@@ -203,11 +264,10 @@ impl State {
             }
         }
         if let Some(action) = manual {
-            self.relay = match action {
-                Action::Auto => false,
-                Action::Relay => true,
-                _ => self.relay,
-            };
+            if matches!(action, Action::Auto | Action::Relay) {
+                self.relay = action == Action::Relay;
+                self.pinned_relay = self.relay;
+            }
             self.reason = "";
             self.delay = 0;
             self.attempt = u32::from(!restarting);
@@ -315,6 +375,87 @@ pub(super) fn transport_reason(error: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_manual_relay_selection_pins_recovery() {
+        let now = Instant::now();
+        let mut s = State::new(true);
+        s.begin(1, None, false, now);
+        assert!(s.pinned_relay);
+        s.begin(2, Some(Action::Auto), false, now);
+        s.transition(Phase::Ready, now);
+        s.interrupted("network", true, now);
+        s.begin(3, None, false, now);
+        s.transition(Phase::Ready, now);
+        let mut status = Status::default();
+        s.observe_link(Some(status), now);
+        assert!(s.relay && !s.pinned_relay);
+        status.pinned = true;
+        assert!(s.observe_link(Some(status), now));
+        s.end_live();
+        s.interrupted("network", false, now);
+        s.begin(4, None, false, now);
+        assert!(s.relay && s.pinned_relay);
+        s.transition(Phase::Ready, now);
+        status.pinned = false;
+        assert!(s.observe_link(Some(status), now));
+        assert!(!s.relay && !s.pinned_relay);
+    }
+
+    #[test]
+    fn live_actions_require_current_ready_round_and_network_hints_are_debounced() {
+        let now = Instant::now();
+        let mut s = State {
+            android: Some(AndroidRecovery::default()),
+            ..State::new(false)
+        };
+        s.begin(2, Some(Action::Relay), false, now);
+        s.transition(Phase::Image, now);
+        assert!(!s.accepts_live(2));
+        assert!(!s.network_changed(now));
+        assert_eq!(s.wake_at(), Some(now + REFRESH));
+        s.transition(Phase::Ready, now);
+        assert!(!s.accepts_live(0));
+        assert!(!s.accepts_live(1));
+        assert!(s.accepts_live(2));
+        s.forced_relay = true;
+        assert!(!s.accepts_live(2));
+        assert!(!s.network_changed(now));
+        s.forced_relay = false;
+        assert!(s.network_changed(now));
+        assert!(!s.network_changed(now + Duration::from_secs(1)));
+        assert!(s.network_changed(now + Duration::from_secs(2)));
+        assert!(s.pinned_relay);
+        assert_eq!(s.wake_at(), Some(now + BUDGET));
+        s.interrupted("network", false, now + REFRESH);
+        assert!(!s.network_changed(now + REFRESH));
+        assert_eq!(s.deadline, Some(now + REFRESH + ANDROID_RECOVERY));
+    }
+
+    #[test]
+    fn video_notice_expires_without_masking_a_live_switch_or_leaking_to_next_round() {
+        let now = Instant::now();
+        let mut s = State::new(false);
+        s.begin(1, None, false, now);
+        s.transition(Phase::Ready, now);
+        s.live.video_until = Some(now + VIDEO_NOTICE);
+        assert!(s.refresh_link(now));
+        assert_eq!(s.live.state, "video");
+        let switching = Status {
+            state: "switching",
+            ..Default::default()
+        };
+        assert!(s.observe_link(Some(switching), now));
+        assert_eq!(s.live.state, "switching");
+        assert!(s.refresh_link(now + VIDEO_NOTICE));
+        assert_eq!(s.live.state, "");
+        s.live.video_until = Some(now + VIDEO_NOTICE * 2);
+        s.end_live();
+        s.begin(2, None, false, now + VIDEO_NOTICE);
+        s.transition(Phase::Ready, now + VIDEO_NOTICE);
+        assert!(!s.refresh_link(now + VIDEO_NOTICE));
+        assert_eq!(s.live.state, "");
+    }
 
     #[test]
     fn android_relay_survives_long_outage_without_restarting_the_budget() {

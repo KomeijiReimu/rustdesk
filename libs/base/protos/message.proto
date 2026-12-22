@@ -100,6 +100,12 @@ message LoginRequest {
   bool session_drop_explicit = 29;
   // Optional intent only. Never a condition for authentication or desktop access.
   TogglePrivacyMode restore_privacy = 30;
+  // A native desktop on an authenticated TCP relay can retain that exact
+  // connection as a standby. Neither bit authorizes a new connection.
+  bool live_route = 31;
+  bool video_recovery = 32;
+  bytes recovery_hint = 33;
+  bool live_pinned = 34;
 }
 
 // Upgrade an already authenticated desktop only. Neither endpoint is an ID registration.
@@ -145,6 +151,7 @@ message LanRoute {
   bytes grant = 4;
   bool compare = 5;
   bytes sample = 6;
+  bool retain_relay = 7;
 }
 
 message Terminal {
@@ -216,6 +223,9 @@ message LoginResponse {
   bytes trusted_device_v2_token = 5;
   bool lan_video_receipts = 6;
   SessionRouteHello session_route = 7;
+  bool live_route = 8;
+  bool video_recovery = 9;
+  bytes recovery_hint = 10;
 }
 
 message TouchScaleUpdate {
@@ -1224,5 +1234,9 @@ message Message {
     // A confirmed local drop failed before the host could prepare its manifest.
     uint64 session_drop_source_error = 41;
     PrivacyStatus privacy_status = 42;
+    // Ordered barriers. Only the two endpoints of this connection participate.
+    bytes live_route_start = 43;
+    uint64 video_reset = 44;
+    uint64 video_resumed = 45;
   }
 }

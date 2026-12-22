@@ -2980,6 +2980,11 @@ pub struct LoginConfigHandler {
     pub(crate) temporary_relay: bool,
     pub direct: Option<bool>,
     lan_challenge: Bytes,
+    live_route: bool,
+    live_pinned: bool,
+    // Kept only on the current in-memory connection controller. Never a login credential.
+    recovery_hint: Bytes,
+    can_send_recovery_hint: bool,
     session_route: Option<SessionRouteHello>,
     pub received: bool,
     switch_uuid: Option<String>,
@@ -4031,9 +4036,15 @@ impl LoginConfigHandler {
             session_id: self.session_id,
             lan_challenge: self.lan_challenge.clone(),
             lan_quality: !self.lan_challenge.is_empty(),
+            live_route: self.live_route && self.conn_type == ConnType::DEFAULT_CONN,
+            live_pinned: self.live_route && self.live_pinned,
+            video_recovery: self.conn_type == ConnType::DEFAULT_CONN,
+            recovery_hint: if self.can_send_recovery_hint && self.conn_type == ConnType::DEFAULT_CONN {
+                self.recovery_hint.clone()
+            } else { Bytes::new() },
             session_route: self.session_route.clone().into(),
             session_control_supported: cfg!(feature = "flutter") && self.conn_type == ConnType::DEFAULT_CONN,
-            lan_video_receipts: !self.lan_challenge.is_empty(),
+            lan_video_receipts: self.live_route || !self.lan_challenge.is_empty(),
             session_drop_supported: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
                 && self.conn_type == ConnType::DEFAULT_CONN,
             desktop_drop_target: cfg!(all(feature = "flutter", any(windows, target_os = "linux")))
@@ -4154,7 +4165,7 @@ impl LoginConfigHandler {
 pub enum MediaData {
     VideoQueue,
     VideoFrame(Box<VideoFrame>),
-    LanReceipt(tokio::sync::mpsc::UnboundedSender<Data>),
+    LanReceipt(tokio::sync::mpsc::UnboundedSender<Data>, u64),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4316,8 +4327,8 @@ pub fn start_video_thread<F, T>(
                     }
                     // The marker follows the frame on this decoder's FIFO, even when
                     // a refresh discarded it. Never return credit to a later round.
-                    MediaData::LanReceipt(sender) => {
-                        if sender.send(Data::LanVideoConsumed).is_err() {
+                    MediaData::LanReceipt(sender, epoch) => {
+                        if sender.send(Data::LanVideoConsumed(epoch)).is_err() {
                             break;
                         }
                     }
@@ -5236,7 +5247,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
 pub enum Data {
     Close,
     CloseForReconnect,
-    LanVideoConsumed,
+    LanVideoConsumed(u64),
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
     WindowsFileDrag(io_loop::file_drag::Event),
     #[cfg(all(feature = "flutter", any(windows, target_os = "linux")))]
