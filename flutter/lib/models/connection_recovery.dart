@@ -12,6 +12,9 @@ class ConnectionRecovery extends ChangeNotifier {
   bool relay = false;
   bool canRelay = true;
   bool forcedRelay = false;
+  bool liveRoute = false;
+  String routeMode = 'auto';
+  String linkState = '';
   int delay = 0;
   int elapsed = 0;
   Timer? _ticker;
@@ -32,6 +35,11 @@ class ConnectionRecovery extends ChangeNotifier {
     relay = event['relay'] == '1';
     canRelay = event['can_relay'] != '0';
     forcedRelay = event['forced_relay'] == '1';
+    final ready = round > 0 && phase == 'ready';
+    liveRoute = ready && canRelay && !forcedRelay && event['live_route'] == '1';
+    // A preference is not evidence of the transport in use.
+    routeMode = ready && event['route_mode'] == 'relay' ? 'relay' : 'auto';
+    linkState = ready ? event['link_state'] ?? '' : '';
     reason = event['reason'];
     delay = int.parse(event['delay']);
     if (active && phase != 'failed' && phase != 'paused') {
@@ -55,6 +63,9 @@ class ConnectionRecovery extends ChangeNotifier {
     relay = false;
     canRelay = true;
     forcedRelay = false;
+    liveRoute = false;
+    routeMode = 'auto';
+    linkState = '';
   }
 
   @override

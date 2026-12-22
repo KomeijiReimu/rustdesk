@@ -1029,5 +1029,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Delay", "延遲"),
         ("Chroma", "色度取樣"),
         ("Transport", "傳輸協定"),
+        ("Network connection is unstable.", "網路連線不穩定。"),
+        ("Waiting for the remote screen to update…", "正在等待遠端畫面更新…"),
+        ("Switching routes…", "正在切換連線路徑…"),
+        ("Connection restored.", "連線已恢復。"),
+        ("Kept the current route.", "已保留目前的連線路徑。"),
+        ("Relay unavailable. Keeping the current route.", "無法使用中繼，繼續使用目前的連線路徑。"),
+        ("Route preference for this session", "本次工作階段的連線方式偏好"),
+        ("Use server relay", "使用中繼伺服器"),
+        ("Apply without reconnecting", "套用（無需重新連線）"),
     ].iter().cloned().collect();
 }

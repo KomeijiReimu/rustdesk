@@ -247,6 +247,9 @@ void main() {
     await tap('Apply');
     expect(tester.getSize(panel).width, 256);
     expect(bind.getLocalFlutterOption(k: key), isEmpty);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text('17 ms'), findsNothing);
+    expect(tester.getSize(panel).width, 200);
   });
 
   test('a second display uses the snapshot until a live route arrives',

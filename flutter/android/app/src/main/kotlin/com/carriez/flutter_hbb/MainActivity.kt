@@ -79,6 +79,7 @@ class MainActivity : FlutterActivity() {
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
     private var hardwareInput: HardwareInput? = null
+    private var wasPaused = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -105,6 +106,10 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         hardwareInput?.onResume()
+        if (wasPaused) {
+            wasPaused = false
+            FFI.onNetworkChanged()
+        }
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
@@ -115,6 +120,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        wasPaused = true
         hardwareInput?.onPause()
         super.onPause()
     }

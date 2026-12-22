@@ -493,6 +493,7 @@ class FfiModel with ChangeNotifier {
         onSessionDrop?.call(evt);
       } else if (name == 'route_hint') {
         if (recovery.phase == 'ready' && !recovery.forcedRelay &&
+            !recovery.liveRoute && recovery.linkState.isEmpty &&
             parent.target?.dialogManager.hasOpenDialogs.value == false) {
           showToast(translate('Network latency is high. You can reconnect from Connection method.'));
         }
@@ -4205,7 +4206,9 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   var _data = QualityMonitorData();
+  static const _freshFor = Duration(seconds: 3);
   Timer? _delayExpiry;
+  final _rttExpiry = <String, Timer>{};
   final _timings = <String, int>{};
   static const _stages = {
     'encode_us': 'Encode',
@@ -4280,13 +4283,17 @@ class QualityMonitorModel with ChangeNotifier {
 
   void _clearMeasurements() {
     _delayExpiry?.cancel();
+    for (final timer in _rttExpiry.values) {
+      timer.cancel();
+    }
+    _rttExpiry.clear();
     _data.delay = null;
     _timings.clear();
   }
 
   @override
   void dispose() {
-    _delayExpiry?.cancel();
+    _clearMeasurements();
     super.dispose();
   }
 
@@ -4358,9 +4365,18 @@ class QualityMonitorModel with ChangeNotifier {
       // Delay probes arrive independently of the periodic video samples.
       for (final field in ['tcp_rtt_ms', 'host_tcp_rtt_ms', ..._stages.keys]) {
         if (!evt.containsKey(field)) continue;
+        _rttExpiry.remove(field)?.cancel();
         final value = int.tryParse(evt[field] ?? '', radix: 10);
         if (value != null && value > 0) {
           _timings[field] = value;
+          // One relay leg can stop reporting while the other is still fresh.
+          if (!_stages.containsKey(field)) {
+            _rttExpiry[field] = Timer(_freshFor, () {
+              _rttExpiry.remove(field);
+              _timings.remove(field);
+              notifyListeners();
+            });
+          }
         } else {
           _timings.remove(field);
         }
@@ -4394,7 +4410,7 @@ class QualityMonitorModel with ChangeNotifier {
         _data.delay = delay != null && delay > 0 ? '$delay' : null;
         _delayExpiry?.cancel();
         if (_data.delay != null) {
-          _delayExpiry = Timer(const Duration(seconds: 3), () {
+          _delayExpiry = Timer(_freshFor, () {
             _data.delay = null;
             notifyListeners();
           });

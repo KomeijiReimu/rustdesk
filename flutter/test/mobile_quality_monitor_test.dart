@@ -228,6 +228,8 @@ void main() {
     expect(tester.getSize(badge).height, greaterThan(normal.height));
     expect(find.textContaining('315.25 kB/s'), findsOneWidget);
     expect(tester.getRect(badge).right, lessThanOrEqualTo(800));
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.textContaining('315.25 kB/s'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -275,6 +277,15 @@ void main() {
     expect(find.textContaining('Decode 4.5 ms'), findsOneWidget);
     expect(tester.getRect(badge).left, greaterThanOrEqualTo(0));
     expect(tester.getRect(badge).right, lessThanOrEqualTo(240));
+
+    await tester.pump(const Duration(seconds: 2));
+    session.qualityMonitorModel.updateQualityStatus({'tcp_rtt_ms': '11'});
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('Host ↔ relay RTT'), findsNothing);
+    expect(find.textContaining('Local ↔ relay RTT 11 ms'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.textContaining('Local ↔ relay RTT'), findsNothing);
+    expect(find.textContaining('42kB/s'), findsOneWidget);
   });
 
   testWidgets(

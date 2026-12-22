@@ -1029,5 +1029,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Delay", ""),
         ("Chroma", ""),
         ("Transport", ""),
+        ("Network connection is unstable.", ""),
+        ("Waiting for the remote screen to update…", ""),
+        ("Switching routes…", ""),
+        ("Connection restored.", ""),
+        ("Kept the current route.", ""),
+        ("Relay unavailable. Keeping the current route.", ""),
+        ("Route preference for this session", ""),
+        ("Use server relay", ""),
+        ("Apply without reconnecting", ""),
    ].iter().cloned().collect();
 }

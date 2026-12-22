@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   final actions = <String>[];
+  final rounds = <int>[];
   final translations = <String, String>{};
   bool lockOnDisconnect = false;
   bool automaticPrivacy = false;
@@ -30,7 +31,10 @@ class _Binding extends Fake implements RustdeskImpl {
     required String action,
     required int round,
     dynamic hint,
-  }) async => actions.add(action);
+  }) async {
+    actions.add(action);
+    rounds.add(round);
+  }
 
   @override
   String translate(
@@ -80,23 +84,31 @@ void main() {
     binding.lockOnDisconnect = false;
     binding.automaticPrivacy = false;
     binding.actions.clear();
+    binding.rounds.clear();
     binding.translations.clear();
   });
 
   void phase(String value,
-      {int attempt = 2,
+      {int round = 3,
+      int attempt = 2,
       String reason = 'timeout',
       bool relay = false,
       bool canRelay = true,
-      bool forcedRelay = false}) {
+      bool forcedRelay = false,
+      bool live = false,
+      String mode = 'auto',
+      String link = ''}) {
     gFFI.ffiModel.recovery.update({
-      'round': '3',
+      'round': '$round',
       'attempt': '$attempt',
       'phase': value,
       'delay': '5',
       'relay': relay ? '1' : '0',
       'can_relay': canRelay ? '1' : '0',
       'forced_relay': forcedRelay ? '1' : '0',
+      if (live) 'live_route': '1',
+      if (live) 'route_mode': mode,
+      if (link.isNotEmpty) 'link_state': link,
       'reason': reason,
     });
   }
@@ -326,6 +338,95 @@ void main() {
         ['retry', 'relay', 'auto', 'cancel', 'retry', 'close']);
   });
 
+  testWidgets('live changes use the opening round and never imply a reconnect',
+      (tester) async {
+    gFFI.ffiModel.waitForFirstImage.value = false;
+    await mount(tester, const SizedBox.expand());
+    gFFI.ffiModel.setConnectionType('peer', true, false, 'Relay/TCP');
+    phase('ready', live: true);
+    Future<void> open() async {
+      showConnectionMethodDialog(gFFI);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    String? preference() => tester
+        .widget<RadioListTile<String>>(find.byType(RadioListTile<String>).first)
+        .groupValue;
+    const apply = 'Apply without reconnecting';
+    await open();
+    expect(find.text('Current connection: Relay · TCP'), findsOneWidget);
+    expect(preference(), 'auto');
+    expect(find.text(lockWarning), findsNothing);
+    await tap('Use server relay');
+    expect(binding.actions, isEmpty);
+    await tap(apply);
+    phase('ready', live: true, mode: 'relay');
+    await open();
+    expect(preference(), 'relay');
+    await tap('Choose automatically');
+    expect(find.text('Current connection: Relay · TCP'), findsOneWidget);
+    await tap(apply);
+    expect(binding.actions, ['live_relay', 'live_auto']);
+    expect(binding.rounds, [3, 3]);
+
+    await open();
+    phase('ready', live: true, round: 4);
+    await tap(apply);
+    expect(binding.actions, ['live_relay', 'live_auto']);
+    gFFI.dialogManager.dismissAll();
+    await open();
+    await tap('Reconnect…');
+    expect(find.text(lockWarning), findsOneWidget);
+    expect(binding.actions, ['live_relay', 'live_auto']);
+    await tap('Reconnect');
+    expect(binding.actions, ['live_relay', 'live_auto', 'auto']);
+    expect(binding.rounds.last, 4);
+  });
+
+  testWidgets('link notices pass taps through, replace each other and expire',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    var taps = 0;
+    gFFI.ffiModel.waitForFirstImage.value = false;
+    await mount(tester, GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => taps++,
+      child: const SizedBox.expand(),
+    ));
+    phase('ready', link: 'unstable');
+    await tester.pump();
+    final notice = find.text('Network connection is unstable.');
+    await tester.tapAt(tester.getCenter(notice));
+    expect(taps, 1);
+    await tester.pump(const Duration(seconds: 2));
+    phase('ready', link: 'unstable');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(notice, findsNothing);
+    phase('ready', live: true, link: 'video');
+    await tester.pump();
+    expect(find.text('Waiting for the remote screen to update…'), findsOneWidget);
+    phase('ready', live: true, link: 'switching');
+    await tester.pump();
+    expect(find.text('Switching routes…'), findsOneWidget);
+    expect(find.text('Waiting for the remote screen to update…'), findsNothing);
+    phase('ready', live: true, link: 'restored');
+    await tester.pump();
+    expect(find.text('Connection restored.'), findsOneWidget);
+    phase('image', attempt: 0, live: true, link: 'unstable');
+    await tester.pump();
+    expect(notice, findsNothing);
+    expect(find.text('Connection restored.'), findsNothing);
+    expect(binding.actions, isEmpty);
+  });
+
   testWidgets('landscape route choices and screen warning scroll above confirmation',
       (tester) async {
     tester.view.physicalSize = const Size(568, 280);
@@ -365,14 +466,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Use server relay once'), findsNothing);
     expect(find.textContaining('Recent delay:'), findsNothing);
-    expect(find.text(lockWarning), findsNothing);
+    expect(find.text(lockWarning), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
     expect(find.text('Connection method'), findsNothing);
     expect(binding.actions, ['relay']);
   });
 
-  testWidgets('reconnect only warns about current privacy and applicable locking',
+  testWidgets('host locking is independent of the controller lock request',
       (tester) async {
     final model = gFFI.ffiModel;
     final event = model.startEventListener(gFFI.sessionId, 'peer');
@@ -382,12 +483,14 @@ void main() {
     showConnectionMethodDialog(gFFI);
     await tester.pumpAndSettle();
     expect(find.textContaining('privacy mode'), findsNothing);
-    expect(find.text(lockWarning), findsNothing);
+    expect(find.text(lockWarning), findsOneWidget);
 
+    model.pi.platformAdditions['lock_after_session_end'] = false;
     await event({'name': 'privacy_status', 'state': 'legacy', 'on': 'true'});
     await tester.pump();
     expect(find.text(privacyWarning), findsOneWidget);
     expect(find.textContaining('lock the remote screen'), findsNothing);
+    model.pi.platformAdditions.remove('lock_after_session_end');
     binding.lockOnDisconnect = true;
     await event({
       'name': 'privacy_status', 'state': 'active', 'on': 'true',
@@ -453,20 +556,22 @@ void main() {
       (tester) async {
     await mount(tester, const SizedBox.expand());
     gFFI.ffiModel.pi.features.privacyMode = true;
-    phase('ready', forcedRelay: true);
+    phase('ready', forcedRelay: true, live: true);
     showConnectionMethodDialog(gFFI);
     await tester.pumpAndSettle();
     expect(find.text('Always connect via relay'), findsOneWidget);
     expect(find.text('Use server relay once'), findsNothing);
+    expect(find.text('Apply without reconnecting'), findsNothing);
     expect(find.textContaining('privacy mode'), findsNothing);
-    expect(find.textContaining('lock the remote screen'), findsNothing);
-    await tester.tap(find.text('Cancel'));
+    expect(find.text(lockWarning), findsOneWidget);
+    await tester.tap(find.text('Reconnect'));
     await tester.pump();
+    expect(binding.actions, ['retry']);
     phase('paused', relay: true, forcedRelay: true);
     await tester.pump();
     expect(find.text('Always connect via relay'), findsOneWidget);
     expect(find.text('Choose automatically'), findsNothing);
     expect(find.text('Reconnect'), findsOneWidget);
-    expect(binding.actions, isEmpty);
+    expect(binding.actions, ['retry']);
   });
 }

@@ -3350,6 +3350,16 @@ pub mod server_side {
         }
     }
 
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_onNetworkChanged(_env: JNIEnv, _class: JClass) {
+        #[cfg(feature = "flutter")]
+        for session in crate::flutter::sessions::get_sessions() {
+            if let Some(recovery) = &session.recovery {
+                recovery.network_changed();
+            }
+        }
+    }
+
     /// Close outgoing sessions when the UI goes away but the process may not,
     /// so a session cannot outlive the UI that is able to close it.
     #[no_mangle]

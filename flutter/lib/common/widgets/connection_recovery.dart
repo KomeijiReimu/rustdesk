@@ -96,9 +96,99 @@ class ConnectionRecoveryLayer extends OverlayKeyState {
                     )
                   : null,
             ),
+          if (_linkLabel(recovery.linkState) case final label?)
+            _LinkNotice(ffi, label,
+                key: ValueKey((recovery.round, recovery.linkState))),
           Overlay(key: key),
         ]);
       },
+    );
+  }
+}
+
+String? _linkLabel(String state) => switch (state) {
+      'unstable' => 'Network connection is unstable.',
+      'video' => 'Waiting for the remote screen to update…',
+      'switching' => 'Switching routes…',
+      'restored' => 'Connection restored.',
+      'kept' => 'Kept the current route.',
+      'no_relay' => 'Relay unavailable. Keeping the current route.',
+      _ => null,
+    };
+
+class _LinkNotice extends StatefulWidget {
+  const _LinkNotice(this.ffi, this.label, {required super.key});
+
+  final FFI ffi;
+  final String label;
+
+  @override
+  State<_LinkNotice> createState() => _LinkNoticeState();
+}
+
+class _LinkNoticeState extends State<_LinkNotice> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Repeated snapshots of the same state must not keep the notice visible.
+    _timer = Timer(const Duration(seconds: 3), () {
+      setState(() => _timer = null);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_timer == null) return const SizedBox.shrink();
+    final (icon, color) = switch (widget.ffi.ffiModel.recovery.linkState) {
+      'restored' => (Icons.check_circle_outline, Colors.greenAccent),
+      'switching' => (Icons.swap_horiz, Colors.lightBlueAccent),
+      'kept' => (Icons.info_outline, Colors.white),
+      _ => (Icons.warning_amber_rounded, Colors.amber),
+    };
+    return ValueListenableBuilder<bool>(
+      valueListenable: widget.ffi.dialogManager.hasOpenDialogs,
+      builder: (_, open, child) => open ? const SizedBox.shrink() : child!,
+      child: IgnorePointer(
+        child: SafeArea(
+          minimum: const EdgeInsets.all(8),
+          child: Align(
+            alignment: const Alignment(0, -.7),
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 400),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: Colors.black87,
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: Semantics(
+                liveRegion: true,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(icon, size: 17, color: color),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(translate(widget.label),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            height: 1.35,
+                            decoration: TextDecoration.none)),
+                  ),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -279,8 +369,82 @@ class _RecoveryPanelState extends State<_RecoveryPanel> {
 
 Future<void> showConnectionMethodDialog(FFI ffi) async {
   final model = ffi.ffiModel;
-  if (model.recovery.obscured || ffi.closed) return;
+  final recovery = model.recovery;
+  final round = recovery.round;
+  bool current() => !ffi.closed && !recovery.obscured && recovery.round == round;
+  if (!current()) return;
   var choice = 'auto';
+  final live = recovery.liveRoute;
+  if (live) {
+    String? draft;
+    String preference() => draft ?? recovery.routeMode;
+    bool canApply() =>
+        current() && recovery.liveRoute && recovery.linkState != 'switching';
+    final request = await ffi.dialogManager.show<String>((update, close, _) {
+      return CustomAlertDialog(
+        title: Text(translate('Connection method')),
+        content: ListenableBuilder(
+          listenable: recovery,
+          child: ConnectionRouteDetails(ffi: ffi),
+          builder: (context, details) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              details!,
+              if (recovery.forcedRelay)
+                Text(translate('Always connect via relay'))
+              else if (recovery.liveRoute) ...[
+                Text(translate('Route preference for this session'),
+                    style: Theme.of(context).textTheme.titleSmall),
+                for (final option in const [
+                  ('auto', 'Choose automatically'),
+                  ('relay', 'Use server relay'),
+                ])
+                  RadioListTile<String>(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(translate(option.$2)),
+                    value: option.$1,
+                    groupValue: preference(),
+                    onChanged: canApply()
+                        ? (value) => update(() => draft = value)
+                        : null,
+                  ),
+              ],
+              if (_linkLabel(recovery.linkState) case final label?)
+                Semantics(liveRegion: true, child: Text(translate(label))),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => close('reconnect'),
+            child: Text('${translate('Reconnect')}…'),
+          ),
+          dialogButton('Cancel', onPressed: close, isOutline: true),
+          ListenableBuilder(
+            listenable: recovery,
+            builder: (_, __) => dialogButton('Apply without reconnecting',
+                onPressed: canApply()
+                    ? () => close(preference() == 'relay'
+                        ? 'live_relay'
+                        : 'live_auto')
+                    : null),
+          ),
+        ],
+        onCancel: close,
+      );
+    }, backDismiss: true);
+    if (request == null || !current()) return;
+    if (request != 'reconnect') {
+      if (canApply()) {
+        await bind.sessionRecoveryAction(
+            sessionId: ffi.sessionId, action: request, round: round);
+      }
+      return;
+    }
+    if (recovery.canRelay && !recovery.forcedRelay) choice = preference();
+  }
+
   final action = await ffi.dialogManager.show<String>((update, close, _) {
     return CustomAlertDialog(
       title: Text(translate('Connection method')),
@@ -288,7 +452,7 @@ Future<void> showConnectionMethodDialog(FFI ffi) async {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          ConnectionRouteDetails(ffi: ffi),
+          if (!live) ConnectionRouteDetails(ffi: ffi),
           if (model.recovery.forcedRelay)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
@@ -311,14 +475,11 @@ Future<void> showConnectionMethodDialog(FFI ffi) async {
           ListenableBuilder(
             listenable: model,
             builder: (_, __) {
-              // Support and the saved automatic request are not live status.
+              // The host can lock on last disconnect independently of the
+              // controller's own lock request and keyboard permission.
               final privacy = model.privacyStatus.activeImpl.isNotEmpty;
-              final lock = model.keyboard &&
-                  !model.viewOnly &&
-                  !model.isPeerAndroid &&
-                  model.pi.platformAdditions['lock_after_session_end'] != false &&
-                  bind.sessionGetToggleOptionSync(
-                      sessionId: ffi.sessionId, arg: 'lock-after-session-end');
+              final lock = !model.isPeerAndroid &&
+                  model.pi.platformAdditions['lock_after_session_end'] != false;
               final warning = switch ((privacy, lock)) {
                 (true, true) => 'Reconnecting may turn off privacy mode and '
                     'lock the remote screen.',
@@ -342,7 +503,8 @@ Future<void> showConnectionMethodDialog(FFI ffi) async {
       onCancel: close,
     );
   }, backDismiss: true);
-  if (action != null && !ffi.closed && !model.recovery.obscured) {
-    await model.recoveryAction(action);
+  if (action != null && current()) {
+    if (action == 'relay' && !recovery.canRelay) return;
+    await model.recoveryAction(recovery.forcedRelay ? 'retry' : action);
   }
 }
