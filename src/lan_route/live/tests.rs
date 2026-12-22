@@ -29,6 +29,8 @@ enum Fault {
     Duplicate,
     CutMidFile,
     LoseAccept,
+    CutCommit,
+    HoldConfirmed,
     BlockData,
 }
 
@@ -36,6 +38,11 @@ enum Fault {
 struct Trace {
     pongs: [usize; 2],
     lost_accept: bool,
+    accepted: u64,
+    cut_commit: u64,
+    held_confirmed: u64,
+    confirmed_fenced: bool,
+    finalized: u64,
     blocked: usize,
     // Controller-to-host DATA and its cumulative receipt in the reverse direction.
     bytes: usize,
@@ -61,8 +68,19 @@ impl Lane {
         let counts = forwarded.clone();
         let task = tokio::spawn(async move {
             let mut first_chunk = None;
+            let mut held = None;
+            let mut released = false;
+            let mut fence_ping = None;
             loop {
                 let mode = *changes.borrow_and_update();
+                if mode != Fault::HoldConfirmed {
+                    if let Some(packet) = held.take() {
+                        // Re-encrypt the delayed inner record on the same socket,
+                        // independently of any new packet arriving on this lane.
+                        left.send_raw(packet).await?;
+                        released = true;
+                    }
+                }
                 // Stop reading the paused direction, rather than discard bytes
                 // or freeze the reverse direction behind a sleeping writer.
                 let (from_host, packet) = tokio::select! {
@@ -79,6 +97,17 @@ impl Lane {
                 let frame = wire::Frame::decode(packet.clone(), &ID)?;
                 if mode == Fault::LoseAccept && from_host && frame.kind == wire::ACCEPT {
                     observed.send_modify(|t| t.lost_accept = true);
+                    continue;
+                }
+                if mode == Fault::CutCommit && !from_host && frame.kind == wire::COMMIT {
+                    observed.send_modify(|t| t.cut_commit = frame.seq);
+                    return Ok(());
+                }
+                if mode == Fault::HoldConfirmed && from_host && frame.kind == wire::CONFIRMED {
+                    if held.is_none() {
+                        held = Some(packet.to_vec());
+                        observed.send_modify(|t| t.held_confirmed = frame.seq);
+                    }
                     continue;
                 }
                 let blocked = mode == Fault::BlockData && frame.kind == wire::DATA;
@@ -109,6 +138,23 @@ impl Lane {
                 }
                 let target = if from_host { &mut left } else { &mut right };
                 target.send_raw(packet.to_vec()).await?;
+                if from_host && frame.kind == wire::ACCEPT {
+                    observed.send_modify(|t| t.accepted = frame.seq);
+                } else if !from_host && frame.kind == wire::FINALIZE {
+                    observed.send_modify(|t| t.finalized = frame.seq);
+                }
+                // A matching PONG proves the controller processed the preceding
+                // delayed confirmation, without sleeping or injecting a probe.
+                if released && from_host && frame.kind == wire::PING {
+                    fence_ping = Some(frame.data.clone());
+                } else if !from_host
+                    && frame.kind == wire::PONG
+                    && fence_ping.as_ref() == Some(&frame.data)
+                {
+                    released = false;
+                    fence_ping = None;
+                    observed.send_modify(|t| t.confirmed_fenced = true);
+                }
                 if frame.kind == wire::PONG {
                     observed.send_modify(|t| t.pongs[usize::from(from_host)] += 1);
                 } else if frame.kind == wire::DATA {
@@ -202,6 +248,21 @@ impl Session {
                 self.host.status()
             )
         })
+    }
+
+    async fn wait_pinned(&mut self) -> ResultType<()> {
+        timeout(IO, async {
+            // Direct EOF can move the host to relay before FINALIZE arrives.
+            // Wait for the preference as well as the active route at each end.
+            self.relay.trace.wait_for(|t| t.finalized != 0).await?;
+            for link in [&mut self.controller, &mut self.host] {
+                link.status
+                    .wait_for(|s| s.pinned && !s.direct && s.relay_available)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?
     }
 
     // Distinct application records fence earlier writes in both directions. A
@@ -381,6 +442,71 @@ async fn lost_pin_accept_does_not_commit_either_peer_to_relay() -> ResultType<()
     s.wait_route(true, false, IO).await?;
     assert!(!s.controller.status().pinned && !s.host.status().pinned);
     s.exchange(b"key-up:H", b"display:2").await
+}
+
+#[tokio::test]
+async fn relay_cut_at_commit_after_accept_keeps_input_on_direct() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    s.exchange(b"key-down:K", b"display:1").await?;
+    s.relay.fault.send(Fault::CutCommit).unwrap();
+    assert!(s.controller.request(Command::Relay));
+    timeout(IO, &mut s.relay.task).await???;
+    let t = *s.relay.trace.borrow();
+    assert_ne!(t.accepted, 0);
+    assert_eq!(t.cut_commit, t.accepted);
+    s.wait_route(true, false, IO).await?;
+    assert!(!s.controller.status().pinned && !s.host.status().pinned);
+    s.exchange(b"mouse:move:11:23", b"display:2").await?;
+    s.exchange(b"key-up:K", b"display:3").await?;
+    assert_eq!(s.relay.counts(), [0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_confirmation_is_ignored_before_retry_on_the_same_relay() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    s.relay.fault.send(Fault::HoldConfirmed).unwrap();
+    assert!(s.controller.request(Command::Relay));
+    timeout(IO, s.relay.trace.wait_for(|t| t.held_confirmed != 0)).await??;
+    let old = s.relay.trace.borrow().held_confirmed;
+    assert_eq!(old, s.relay.trace.borrow().accepted);
+    timeout(IO, s.controller.status.wait_for(|s| s.state == "no_relay")).await??;
+    s.wait_route(true, true, IO).await?;
+    assert!(!s.controller.status().pinned && !s.host.status().pinned);
+    s.exchange(b"key-down:L", b"display:1").await?;
+
+    s.relay.fault.send(Fault::None).unwrap();
+    timeout(IO, s.relay.trace.wait_for(|t| t.confirmed_fenced)).await??;
+    assert_eq!(s.relay.trace.borrow().finalized, 0);
+    for link in [&s.controller, &s.host] {
+        assert!(link.status().direct && !link.status().pinned);
+    }
+    s.exchange(b"mouse:move:17:45", b"display:2").await?;
+    assert_eq!(s.relay.counts(), [0, 0]);
+    assert!(s.controller.request(Command::Relay));
+    s.wait_pinned().await?;
+    let retry = *s.relay.trace.borrow();
+    assert!(retry.accepted > old);
+    assert_eq!(retry.finalized, retry.accepted);
+    s.exchange(b"key-up:L", b"display:3").await
+}
+
+#[tokio::test]
+async fn losing_a_finalized_pinned_relay_closes_instead_of_reviving_direct() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    assert!(s.controller.request(Command::Relay));
+    s.wait_pinned().await?;
+    assert_ne!(s.relay.trace.borrow().finalized, 0);
+    s.exchange(b"mouse:move:33:40", b"display:1").await?;
+    s.relay.task.abort();
+    let (a, b) = timeout(IO, async { tokio::join!(s.client.next(), s.server.next()) }).await?;
+    assert!(
+        a.is_none() && b.is_none(),
+        "pinned relay loss must end both apps"
+    );
+    assert!(!s.controller.status().direct && !s.host.status().direct);
+    assert_eq!(s.direct.counts(), [0, 0]);
+    Ok(())
 }
 
 // 13 MiB, in individually framed records. This exceeds even 256 full-size

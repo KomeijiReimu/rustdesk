@@ -22,6 +22,8 @@ pub(super) const SIGNAL: u8 = 8;
 pub(super) const PIN: u8 = 9;
 pub(super) const COMMIT: u8 = 10;
 pub(super) const STOP: u8 = 11;
+pub(super) const CONFIRMED: u8 = 12;
+pub(super) const FINALIZE: u8 = 13;
 
 pub(super) struct Frame {
     pub kind: u8,
@@ -51,7 +53,7 @@ impl Frame {
             DATA | SIGNAL => seq != 0 && (1..=CHUNK).contains(&buf.len()),
             ACK => seq == 0 && buf.is_empty(),
             RESCUE => buf.is_empty(),
-            SELECT | ACCEPT | PIN | COMMIT => seq != 0 && buf.is_empty(),
+            SELECT | ACCEPT | PIN | COMMIT | CONFIRMED | FINALIZE => seq != 0 && buf.is_empty(),
             STOP => seq == 0 && buf.len() <= 1024 && std::str::from_utf8(&buf).is_ok(),
             PING | PONG => seq == 0 && (1..=16384).contains(&buf.len()),
             _ => false,
@@ -126,8 +128,16 @@ mod tests {
         let packet = frame.encode(&id);
         assert!(Frame::decode(packet[..].into(), &[9; 16]).is_err());
         assert!(Frame::decode(packet[..HEADER-1].into(), &id).is_err());
-        frame.kind = SELECT;
-        assert!(Frame::decode(frame.encode(&id)[..].into(), &id).is_err());
+        for kind in [SELECT, ACCEPT, PIN, COMMIT, CONFIRMED, FINALIZE] {
+            frame.kind = kind;
+            assert!(Frame::decode(frame.encode(&id)[..].into(), &id).is_err());
+            frame.seq = 1;
+            assert_eq!(Frame::decode(frame.encode(&id)[..].into(), &id).unwrap().kind, kind);
+            frame.data = vec![1].into();
+            assert!(Frame::decode(frame.encode(&id)[..].into(), &id).is_err());
+            frame.data = Bytes::new();
+            frame.seq = 0;
+        }
         frame.kind = PING;
         frame.data = vec![1; 16385].into();
         assert!(Frame::decode(frame.encode(&id)[..].into(), &id).is_err());

@@ -24,6 +24,7 @@ struct Series {
 pub(super) struct Meter {
     created: Instant,
     confirmed: Option<Instant>,
+    echo_at: Option<Instant>,
     progress_at: Option<Instant>,
     pending: Option<Probe>,
     late: VecDeque<Probe>,
@@ -37,6 +38,7 @@ impl Default for Meter {
         Self {
             created: Instant::now(),
             confirmed: None,
+            echo_at: None,
             progress_at: None,
             pending: None,
             late: VecDeque::new(),
@@ -63,6 +65,13 @@ impl Meter {
     pub(super) fn fresh(&self, now: Instant) -> bool {
         self.confirmed
             .is_some_and(|at| now.duration_since(at) < FRESH)
+    }
+
+    // A timely *arrival* can save a stalled route even when the round trip
+    // took too long to be a quality sample. Neither creating a lane nor an
+    // ACK for data sent elsewhere proves that it works in both directions.
+    pub(super) fn can_rescue(&self, now: Instant) -> bool {
+        self.echo_at.is_some_and(|at| now.duration_since(at) < FRESH)
     }
 
     fn expire(&mut self, now: Instant) {
@@ -137,6 +146,7 @@ impl Meter {
             // A slow round trip proves liveness once, never route quality.
             if let Some(i) = self.late.iter().position(|p| p.payload.as_slice() == data) {
                 self.late.remove(i);
+                self.echo_at = Some(now);
                 self.progress(now);
             }
             return false;
@@ -144,6 +154,7 @@ impl Meter {
         let rtt = now.duration_since(probe.sent);
         self.pending = None;
         self.confirmed = Some(now);
+        self.echo_at = Some(now);
         if let Some(series) = &mut self.series {
             if let Some(time) = series.times.get_mut(series.received) {
                 *time = rtt;
@@ -221,6 +232,7 @@ mod tests {
     fn steady_slow_echoes_keep_the_lane_alive_but_not_fresh() {
         let mut meter = Meter::default();
         let start = meter.last_alive();
+        assert!(!meter.can_rescue(start));
         let mut previous = meter.ping(start, true).unwrap();
         for tick in 1..=30 {
             let sent = start + HEARTBEAT * tick;
@@ -230,9 +242,13 @@ mod tests {
             assert!(!meter.pong(received, &previous));
             assert_eq!(meter.last_alive(), received);
             assert!(!meter.fresh(received));
+            assert!(meter.can_rescue(received));
             assert_eq!(meter.last_ok(), start);
             previous = current;
         }
+        let stale = meter.last_alive() + FRESH;
+        meter.progress(stale);
+        assert!(!meter.can_rescue(stale));
     }
 
     #[test]

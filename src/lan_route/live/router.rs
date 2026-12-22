@@ -211,10 +211,12 @@ impl Probe {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Decision {
     id: u64,
     index: usize,
     pin: bool,
+    confirming: bool,
     until: Instant,
 }
 
@@ -359,7 +361,15 @@ impl Router {
 
     fn select(&mut self, index: usize, now: Instant, reason: &'static str) {
         self.compare_until = None;
-        self.decision = None;
+        // A liveness failover is not a change of preference. In particular,
+        // a rescue onto the proposed relay must not discard a PIN in flight.
+        // lost() invalidates a decision if its own lane actually goes away.
+        // A rescue *away* from an automatic candidate, however, cancels it
+        // even if this peer never left the relay. Ignore its late FINALIZE.
+        if self.decision.is_some_and(|d| !d.pin && d.index != index) {
+            self.decision = None;
+            self.defer_probe(now);
+        }
         if self.active == index { return; }
         self.active = index;
         self.cursor = self.tx.acked + 1;
@@ -399,11 +409,44 @@ impl Router {
 
     fn choose(&mut self, index: usize, pin: bool, now: Instant) {
         self.choice += 1;
-        self.decision = Some(Decision { id: self.choice, index, pin, until: now + DECIDE });
+        self.decision = Some(Decision {
+            id: self.choice, index, pin, confirming: false, until: now + DECIDE,
+        });
         if !self.control(index, if pin { PIN } else { SELECT }, self.choice, Bytes::new()) {
             self.decision = None;
             self.notice(if pin { "no_relay" } else { "kept" });
             self.defer_probe(now);
+        }
+    }
+
+    // All steps of a decision travel on the proposed, ordered lane. Enqueueing
+    // COMMIT does not prove it reached the host. Keep the old route and the old
+    // preference until its matching reply. The host must also keep its old lane
+    // until it knows the controller received that reply, not just sent it.
+    fn confirm(&mut self, index: usize, kind: u8, id: u64, now: Instant) {
+        let Some(mut d) = self.decision else { return };
+        if d.id != id || d.index != index || now >= d.until { return; }
+        match (self.host, d.confirming, kind) {
+            (false, false, ACCEPT) | (true, false, COMMIT) => {
+                let reply = if self.host { CONFIRMED } else { COMMIT };
+                if self.control(index, reply, id, Bytes::new()) {
+                    d.confirming = true;
+                    self.decision = Some(d);
+                }
+                return;
+            }
+            (false, true, CONFIRMED) => {
+                if !self.control(index, FINALIZE, id, Bytes::new()) { return; }
+            }
+            (true, true, FINALIZE) => {}
+            _ => return,
+        }
+        self.decision = None;
+        self.status.pinned = d.pin;
+        self.select(index, now, "confirmed");
+        if d.pin {
+            self.probe = None;
+            self.lanes[DIRECT] = None;
         }
     }
 
@@ -507,15 +550,16 @@ impl Router {
         let blocked = ack_age >= FAILOVER;
         let other = 1 - self.active;
         let unstable = age >= Duration::from_millis(2500) || blocked;
+        let rescue = self.lanes[other].as_ref().is_some_and(|l| l.meter.can_rescue(now));
         if unstable && now >= self.next_report {
             self.next_report = now + Duration::from_secs(5);
-            log::warn!("Live route stalled: host={} direct={} alive_age_ms={} ack_age_ms={} unacked_chunks={} awaiting_delivery={} backup_fresh={}",
+            log::warn!("Live route stalled: host={} direct={} alive_age_ms={} ack_age_ms={} unacked_chunks={} awaiting_delivery={} backup_responsive={}",
                 self.host, self.active == DIRECT, age.as_millis(), ack_age.as_millis(), outstanding,
-                self.accepted - self.rx, self.fresh(other, now));
+                self.accepted - self.rx, rescue);
         }
         ensure!(ack_age < EXPIRED, "No application acknowledgement progress");
         let stalled = age >= FAILOVER || blocked && now - self.trial >= FAILOVER;
-        if stalled && self.fresh(other, now) && (other == RELAY || !self.status.pinned && self.allowed) {
+        if stalled && rescue && (other == RELAY || !self.status.pinned && self.allowed) {
             self.select(other, now, "no_progress");
             self.control(other, RESCUE, self.choice, Bytes::new());
         } else {
@@ -561,32 +605,20 @@ impl Router {
                 // pin the host to a relay the controller has already rejected.
                 if self.control(index, ACCEPT, frame.seq, Bytes::new()) {
                     self.choice = frame.seq;
-                    self.decision = Some(Decision { id: frame.seq, index, pin: frame.kind == PIN, until: now + EXPIRED });
+                    self.decision = Some(Decision {
+                        id: frame.seq, index, pin: frame.kind == PIN,
+                        confirming: false, until: now + EXPIRED,
+                    });
                 }
             }
-            ACCEPT if !self.host => {
-                if self.decision.as_ref().is_some_and(|d| d.id == frame.seq && d.index == index && now < d.until)
-                    && self.control(index, COMMIT, frame.seq, Bytes::new()) {
-                    let d = self.decision.take().unwrap();
-                    self.status.pinned = d.pin;
-                    self.select(index, now, "confirmed");
-                    // The host closes the idle direct lane after it has seen
-                    // COMMIT. An earlier EOF could otherwise race the commit.
-                }
-            }
-            COMMIT if self.host => {
-                if self.decision.as_ref().is_some_and(|d| d.id == frame.seq && d.index == index) {
-                    let d = self.decision.take().unwrap();
-                    self.status.pinned = d.pin;
-                    self.select(index, now, "committed");
-                    if d.pin { self.lanes[DIRECT] = None; }
-                }
+            ACCEPT | COMMIT | CONFIRMED | FINALIZE => {
+                self.confirm(index, frame.kind, frame.seq, now);
             }
             STOP => {
                 *self.peer_end.lock().unwrap() = Some(String::from_utf8(frame.data.to_vec())?);
                 return Err(anyhow!("Peer ended live session"));
             }
-            RESCUE if frame.seq == self.choice && index != self.active && !self.status.pinned && self.allowed => {
+            RESCUE if frame.seq == self.choice && !self.status.pinned && (index == RELAY || self.allowed) => {
                 self.select(index, now, "peer_recovery");
             }
             SIGNAL if index == RELAY => {

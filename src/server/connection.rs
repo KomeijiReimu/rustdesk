@@ -580,7 +580,8 @@ impl Subscriber for ConnInner {
             _ => false,
         };
         let tx = if tx_by_video {
-            if self.lan_backlog.as_ref().is_some_and(|q| !q.reserve()) {
+            if let (Some(queue), Some(tx)) = (&self.lan_backlog, &self.tx_video) {
+                queue.send(tx, msg);
                 return;
             }
             self.tx_video.as_mut()
@@ -1271,9 +1272,19 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv(), if conn.lan_video.as_ref().map_or(true, lan_video::Window::writable) => {
-                    if conn.inner.lan_backlog.as_ref().is_some_and(|q| !q.take()) {
-                        conn.on_close("LAN video queue overflow", true).await;
-                        break;
+                    if let Some(queue) = &conn.inner.lan_backlog {
+                        match queue.take(&value) {
+                            lan_video::Pop::Send => {}
+                            lan_video::Pop::Discard => continue,
+                            lan_video::Pop::Refresh => {
+                                conn.refresh_recovered_video();
+                                continue;
+                            }
+                            lan_video::Pop::Failed => {
+                                conn.on_close("LAN video queue overflow", true).await;
+                                break;
+                            }
+                        }
                     }
                     if let Some(message::Union::VideoFrame(vf)) = &value.union {
                         if !conn.accept_video(instant, vf) {
@@ -1452,6 +1463,10 @@ impl Connection<'_> {
                         break;
                     }
                     if let Some(window) = conn.lan_video.as_mut() {
+                        if !window.observe_queue(conn.inner.lan_backlog.as_deref()) {
+                            conn.on_close("LAN display switch queue overflow", true).await;
+                            break;
+                        }
                         let stalled = conn.video_recovery && (conn.stream.webrtc_disconnected()
                             || conn.live.as_ref().is_some_and(|l| matches!(l.status().state, "unstable" | "switching")));
                         match window.tick(conn.video_recovery, last_recv_time.elapsed(), stalled) {
@@ -2803,7 +2818,7 @@ impl Connection<'_> {
                             && self.lr.lan_video_receipts && !self.video_ack_required
                         {
                             self.lan_video = Some(Default::default());
-                            self.inner.lan_backlog = Some(Default::default());
+                            self.inner.lan_backlog = Some(Arc::new(lan_video::Backlog::new(self.lr.video_recovery)));
                             res.lan_video_receipts = true;
                             self.video_recovery = self.lr.video_recovery;
                             res.video_recovery = self.video_recovery;
@@ -2880,7 +2895,7 @@ impl Connection<'_> {
         res.live_route = live.is_some();
         if live.is_some() && self.lr.lan_video_receipts && self.lr.video_recovery && !self.video_ack_required {
             self.lan_video = Some(Default::default());
-            self.inner.lan_backlog = Some(Default::default());
+            self.inner.lan_backlog = Some(Arc::new(lan_video::Backlog::new(true)));
             res.lan_video_receipts = true;
             self.video_recovery = true;
             res.video_recovery = true;
@@ -4906,7 +4921,8 @@ impl Connection<'_> {
                     }
                     Some(misc::Union::VideoReceived(received)) if self.lan_video.is_some() => {
                         if received {
-                            if let Some(display) = self.lan_video.as_mut().and_then(lan_video::Window::received) {
+                            let queue = self.inner.lan_backlog.as_deref();
+                            if let Some(display) = self.lan_video.as_mut().and_then(|w| w.credit(queue)) {
                                 video_service::notify_video_frame_fetched(display, self.inner.id, None);
                             }
                         }

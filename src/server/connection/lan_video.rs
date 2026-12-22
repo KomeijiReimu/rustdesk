@@ -11,13 +11,12 @@ use hbb_common::{
 use std::{
     collections::HashMap,
     future::pending,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-// Capture can resume without a receipt after its shared 3 s timeout. Bound
-// the combined display/switch FIFO even if a peer answers only TestDelay.
-// Never evict a reference frame and continue with a broken prediction chain.
+// Capture can resume without a receipt after its shared 3 s timeout. With
+// recovery, switches have a separate allowance in the same ordered FIFO.
 const MAX_QUEUED: usize = 16;
 const PROBE_DELAY: Duration = Duration::from_millis(25);
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
@@ -28,36 +27,104 @@ const MAX_UNPRODUCTIVE_RESETS: u8 = 3;
 const KEY_RETRY_LIMIT: u8 = 3;
 const SLOW_KEY_RETRY: Duration = Duration::from_secs(15);
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Clean,
+    Lost,
+    Draining,
+    Failed,
+}
+
 #[derive(Default)]
-pub(super) struct Backlog(AtomicUsize);
+struct Queue {
+    frames: usize,
+    switches: usize,
+    phase: Phase,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Pop {
+    Send,
+    Discard,
+    Refresh,
+    Failed,
+}
+
+pub(super) struct Backlog {
+    recovery: bool,
+    inner: Mutex<Queue>,
+}
 
 impl Backlog {
-    pub(super) fn reserve(&self) -> bool {
-        self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n <= MAX_QUEUED).then_some(n + 1)
-            })
-            .is_ok_and(|n| n < MAX_QUEUED)
+    pub(super) fn new(recovery: bool) -> Self {
+        Self {
+            recovery,
+            inner: Default::default(),
+        }
     }
 
-    pub(super) fn take(&self) -> bool {
-        self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (1..=MAX_QUEUED).contains(&n).then(|| n - 1)
-            })
-            .is_ok()
+    pub(super) fn send(&self, tx: &super::Sender, msg: Arc<Message>) {
+        // Serialize admission AND publication with the reset boundary. No
+        // reservation may be published late by another display's capturer.
+        let mut q = self.inner.lock().unwrap();
+        let video = msg.has_video_frame();
+        if q.phase == Phase::Failed || (video && q.phase != Phase::Clean) {
+            return;
+        }
+        if (!self.recovery && q.frames + q.switches >= MAX_QUEUED)
+            || (!video && q.switches >= MAX_QUEUED)
+        {
+            // A lost switch is not repairable by a decoder reset.
+            q.phase = Phase::Failed;
+            if self.recovery {
+                hbb_common::throttled_log!(RESET_DELAY, warn, "Display switch FIFO exhausted");
+            }
+            return;
+        }
+        if video && q.frames >= MAX_QUEUED {
+            q.phase = Phase::Lost;
+            hbb_common::throttled_log!(RESET_DELAY, warn,
+                "Video queue overflow; waiting for a decoder reset");
+            return;
+        }
+        if tx.send((Instant::now(), msg)).is_err() {
+            hbb_common::log::trace!("Video receiver closed");
+        } else if video {
+            q.frames += 1;
+        } else {
+            q.switches += 1;
+        }
     }
 
-    // Overflow freezes the counter at MAX_QUEUED + 1 with MAX_QUEUED
-    // reservations outstanding. Only a new keyframe boundary makes it safe
-    // to drain these reservations after a dropped reference frame.
-    fn after_reset(&self) {
-        let _ = self.0.compare_exchange(
-            MAX_QUEUED + 1,
-            MAX_QUEUED,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+    pub(super) fn take(&self, msg: &Message) -> Pop {
+        let mut q = self.inner.lock().unwrap();
+        let video = msg.has_video_frame();
+        let count = if video { &mut q.frames } else { &mut q.switches };
+        // recv() already removed this item, even if a producer hit the
+        // limit between recv() and this lock acquisition.
+        let Some(left) = count.checked_sub(1) else { return Pop::Failed };
+        *count = left;
+        match q.phase {
+            Phase::Failed => Pop::Failed,
+            Phase::Draining if video && left == 0 => {
+                q.phase = Phase::Clean;
+                Pop::Refresh
+            }
+            Phase::Lost | Phase::Draining if video => Pop::Discard,
+            _ => Pop::Send,
+        }
+    }
+
+    fn after_reset(&self) -> bool {
+        let mut q = self.inner.lock().unwrap();
+        if q.phase == Phase::Failed {
+            return false;
+        }
+        // Keep the producer gate shut until the last stale frame actually
+        // leaves the FIFO. Otherwise the requested key can itself overflow.
+        q.phase = if q.frames == 0 { Phase::Clean } else { Phase::Draining };
+        q.phase == Phase::Clean
     }
 }
 
@@ -69,6 +136,7 @@ enum State {
     Idle,
     One,
     Full(usize, Instant),
+    Overflow(Instant),
     Recovering { sent: Instant, attempts: u8 },
 }
 
@@ -124,6 +192,22 @@ impl Window {
         matches!(self.state, State::Idle | State::One)
     }
 
+    // Observe drops even when the window is full (no recv) or a late
+    // receipt arrives before the next timer tick. Only resume clears loss.
+    pub(super) fn observe_queue(&mut self, queue: Option<&Backlog>) -> bool {
+        let Some(queue) = queue.filter(|q| q.recovery) else { return true };
+        match queue.inner.lock().unwrap().phase {
+            Phase::Failed => return false,
+            Phase::Lost => match self.state {
+                State::Idle | State::One => self.state = State::Overflow(Instant::now()),
+                State::Full(_, since) => self.state = State::Overflow(since),
+                State::Overflow(_) | State::Recovering { .. } => {}
+            },
+            _ => {}
+        }
+        true
+    }
+
     pub(super) fn stalled(&self, timeout: Duration) -> bool {
         matches!(self.state, State::Full(_, since) if since.elapsed() >= timeout)
     }
@@ -145,7 +229,7 @@ impl Window {
         // replay. Give the restored path time to deliver the outstanding ACK.
         if transport_stalled {
             match &mut self.state {
-                State::Full(_, since) | State::Recovering { sent: since, .. } => {
+                State::Full(_, since) | State::Overflow(since) | State::Recovering { sent: since, .. } => {
                     *since = Instant::now();
                 }
                 _ => {}
@@ -156,7 +240,7 @@ impl Window {
             return Action::Wait;
         }
         let attempts = match self.state {
-            State::Full(_, since) if since.elapsed() >= RESET_DELAY => {
+            State::Full(_, since) | State::Overflow(since) if since.elapsed() >= RESET_DELAY => {
                 if self.resumed_at.is_some_and(|t| t.elapsed() < RESET_COOLDOWN) {
                     return Action::Wait;
                 }
@@ -272,11 +356,18 @@ impl Window {
                 self.probed = false;
                 None
             }
-            State::Full(..) | State::Recovering { .. } => None,
+            State::Full(..) | State::Overflow(_) | State::Recovering { .. } => None,
         }
     }
 
-    pub(super) fn received(&mut self) -> Option<usize> {
+    pub(super) fn credit(&mut self, queue: Option<&Backlog>) -> Option<usize> {
+        if !self.observe_queue(queue) {
+            return None;
+        }
+        self.received()
+    }
+
+    fn received(&mut self) -> Option<usize> {
         // Receipts preceding VideoResumed on the ordered stream are old.
         match self.state {
             State::Full(display, _) => {
@@ -318,9 +409,13 @@ impl super::Connection<'_> {
         if !self.lan_video.as_mut().is_some_and(|w| w.resume(epoch)) {
             return;
         }
-        if let Some(queue) = &self.inner.lan_backlog {
-            queue.after_reset();
+        if self.inner.lan_backlog.as_ref().is_some_and(|q| !q.after_reset()) {
+            return;
         }
+        self.refresh_recovered_video();
+    }
+
+    pub(super) fn refresh_recovered_video(&self) {
         // Restart the encoders for this connection's subscriptions only.
         video_service::refresh();
         if let Some(server) = self.server.upgrade() {
@@ -366,33 +461,128 @@ pub(super) async fn send_probe(stream: &mut Stream) -> ResultType<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        probe, Action, Backlog, Duration, Frame, Instant, VideoFrame, Window, KEY_RETRY_LIMIT,
-        MAX_QUEUED, MAX_RESET_SENDS, MAX_UNPRODUCTIVE_RESETS, RESET_COOLDOWN, RESET_DELAY,
-        SLOW_KEY_RETRY,
+        probe, Action, Arc, Backlog, Duration, Frame, Instant, Message, Misc, Pop, VideoFrame,
+        Window, KEY_RETRY_LIMIT, MAX_QUEUED, MAX_RESET_SENDS, MAX_UNPRODUCTIVE_RESETS,
+        RESET_COOLDOWN, RESET_DELAY, SLOW_KEY_RETRY,
     };
-    use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames};
+    use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, SwitchDisplay};
     use hbb_common::tokio::{
         self,
+        sync::mpsc,
         time::{advance, timeout},
     };
 
+    fn video() -> Arc<Message> {
+        let mut msg = Message::new();
+        msg.set_video_frame(VideoFrame::new());
+        Arc::new(msg)
+    }
+
+    fn switch(display: i32) -> Arc<Message> {
+        let mut misc = Misc::new();
+        misc.set_switch_display(SwitchDisplay { display, ..Default::default() });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        Arc::new(msg)
+    }
+
     #[test]
-    fn a_slow_connection_cannot_queue_or_resume_after_losing_a_reference_frame() {
-        let queue = Backlog::default();
-        for _ in 0..MAX_QUEUED {
-            assert!(queue.reserve());
+    fn legacy_overflow_and_switch_exhaustion_fail_closed() {
+        for recovery in [false, true] {
+            let queue = Backlog::new(recovery);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            for _ in 0..MAX_QUEUED {
+                queue.send(&tx, if recovery { switch(0) } else { video() });
+            }
+            queue.send(&tx, switch(1));
+            assert_eq!(rx.len(), MAX_QUEUED);
+            assert_eq!(queue.take(&rx.try_recv().unwrap().1), Pop::Failed);
+            assert!(!queue.after_reset());
         }
-        assert!(queue.take());
-        assert!(queue.reserve());
-        assert!(!queue.reserve());
-        assert!(!queue.take());
-        assert!(!queue.reserve());
-        queue.after_reset();
-        for _ in 0..MAX_QUEUED {
-            assert!(queue.take());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overflow_requires_resume_even_after_a_late_credit_and_drains_exactly_once() {
+        let queue = Backlog::new(true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut w = full();
+        for epoch in 1..=2 {
+            for _ in 0..MAX_QUEUED {
+                queue.send(&tx, video());
+            }
+            assert_eq!(rx.len(), MAX_QUEUED);
+            queue.send(&tx, switch(1));
+            let remaining = if epoch == 1 {
+                // Full window: the late credit arrives before the timer or recv.
+                queue.send(&tx, video());
+                assert_eq!(w.credit(Some(&queue)), None);
+                MAX_QUEUED
+            } else {
+                // A producer sees a full count after recv but before take.
+                let popped = rx.try_recv().unwrap().1;
+                queue.send(&tx, video());
+                assert_eq!(queue.take(&popped), Pop::Discard);
+                assert!(w.observe_queue(Some(&queue)));
+                MAX_QUEUED - 1
+            };
+            queue.send(&tx, switch(2));
+            assert_eq!(w.credit(Some(&queue)), None);
+            assert!(!w.writable());
+            assert_eq!(w.tick(true, Duration::ZERO, true), Action::Wait);
+            advance(RESET_COOLDOWN).await;
+            assert_eq!(w.tick(true, Duration::ZERO, false), Action::Reset(epoch));
+            assert!(!w.resume(epoch - 1));
+            assert_eq!(w.credit(Some(&queue)), None);
+            assert!(w.resume(epoch));
+            assert!(!queue.after_reset());
+            for _ in 0..MAX_QUEUED {
+                queue.send(&tx, video());
+            }
+            queue.send(&tx, switch(3));
+            for _ in 1..remaining {
+                assert_eq!(queue.take(&rx.try_recv().unwrap().1), Pop::Discard);
+            }
+            assert_eq!(queue.take(&rx.try_recv().unwrap().1), Pop::Refresh);
+            for display in 1..=3 {
+                let msg = rx.try_recv().unwrap().1;
+                assert_eq!(queue.take(&msg), Pop::Send);
+                assert_eq!(msg.misc().switch_display().display, display);
+            }
+            assert!(rx.is_empty());
         }
-        assert!(!queue.take());
-        assert!(queue.reserve());
+        queue.send(&tx, video());
+        assert_eq!(queue.take(&rx.try_recv().unwrap().1), Pop::Send);
+    }
+
+    #[test]
+    fn concurrent_capturers_cannot_consume_the_switch_allowance() {
+        let queue = Backlog::new(true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..MAX_QUEUED {
+                        queue.send(&tx, video());
+                    }
+                });
+            }
+            for display in 0..MAX_QUEUED {
+                queue.send(&tx, switch(display as i32));
+            }
+        });
+        assert_eq!(rx.len(), 2 * MAX_QUEUED);
+        let mut display = 0;
+        while let Ok((_, msg)) = rx.try_recv() {
+            if msg.has_video_frame() {
+                assert_eq!(queue.take(&msg), Pop::Discard);
+            } else {
+                assert_eq!(queue.take(&msg), Pop::Send);
+                assert_eq!(msg.misc().switch_display().display, display);
+                display += 1;
+            }
+        }
+        assert_eq!(display as usize, MAX_QUEUED);
+        assert!(queue.after_reset());
     }
 
     fn full() -> Window {
