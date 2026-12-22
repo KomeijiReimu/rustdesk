@@ -1,10 +1,13 @@
-use super::{Interface, InvokeUiSession, MediaData, Message, Misc, Remote, Stream};
+use super::{Duration, Instant, Interface, InvokeUiSession, MediaData, Message, Misc, Remote, Stream};
+
+const DECODER_WARN: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Credits {
     epoch: u64,
     pending: u8,
     barriers: usize,
+    waiting: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,8 +24,20 @@ impl Credits {
 
     pub(super) fn queued(&mut self) -> u64 {
         debug_assert!(self.writable());
+        if self.pending == 0 {
+            self.waiting = Some(Instant::now());
+        }
         self.pending += 1;
         self.epoch
+    }
+
+    fn take_timeout(&mut self) -> Option<Duration> {
+        let age = self.waiting?.elapsed();
+        if age < DECODER_WARN {
+            return None;
+        }
+        self.waiting = None;
+        Some(age)
     }
 
     fn reset(&mut self, epoch: u64, decoders: usize) -> Reset {
@@ -35,9 +50,13 @@ impl Credits {
         if self.epoch.checked_add(1) != Some(epoch) {
             return Reset::Ignore;
         }
+        hbb_common::throttled_log!(DECODER_WARN, info,
+            "Video decoder reset started: epoch={epoch} pending={} barriers={decoders}",
+            self.pending);
         self.epoch = epoch;
         self.pending = 0;
         self.barriers = decoders;
+        self.waiting = (decoders != 0).then(Instant::now);
         Reset::Start
     }
 
@@ -55,9 +74,14 @@ impl Credits {
         // point there can be no old FIFO work left on *any* display.
         if self.barriers != 0 {
             self.barriers -= 1;
-            return (self.barriers == 0).then(|| self.resumed());
+            if self.barriers != 0 {
+                return None;
+            }
+            self.waiting = None;
+            return Some(self.resumed());
         }
         self.pending = self.pending.checked_sub(1)?;
+        self.waiting = (self.pending != 0).then(Instant::now);
         let mut receipt = Misc::new();
         receipt.set_video_received(true);
         let mut msg = Message::new();
@@ -67,6 +91,18 @@ impl Credits {
 }
 
 impl<T: InvokeUiSession> Remote<T> {
+    pub(super) fn video_decoder_status(&mut self) {
+        if let Some(age) = self.lan_credits.take_timeout() {
+            hbb_common::throttled_log!(DECODER_WARN, warn,
+                "Video decoder progress timeout: epoch={} pending={} barriers={} age_ms={}",
+                self.lan_credits.epoch, self.lan_credits.pending, self.lan_credits.barriers,
+                age.as_millis());
+            if self.lan_credits.barriers != 0 {
+                self.video_recovering();
+            }
+        }
+    }
+
     pub(super) async fn handle_video_reset(&mut self, peer: &mut Stream, epoch: u64) -> bool {
         match self.lan_credits.reset(epoch, self.video_threads.len()) {
             Reset::Ignore => return true,
@@ -101,11 +137,18 @@ impl<T: InvokeUiSession> Remote<T> {
 
     pub(super) async fn send_video_reply(&mut self, peer: &mut Stream, msg: Message) -> bool {
         if let Err(err) = peer.send(&msg).await {
+            hbb_common::throttled_log!(DECODER_WARN, warn,
+                "Video reply send failed: epoch={}", self.lan_credits.epoch);
             self.sent_close_reason = true;
             if !self.recover_transport(Some("network")) {
                 self.handler.on_establish_connection_error(err.to_string());
             }
             return false;
+        }
+        if msg.video_resumed() != 0 {
+            // The FIFO barrier confirms decoder reset, not first render.
+            hbb_common::throttled_log!(DECODER_WARN, info,
+                "Video decoder reset acknowledged: epoch={}", msg.video_resumed());
         }
         true
     }
@@ -113,7 +156,27 @@ impl<T: InvokeUiSession> Remote<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Credits, Reset};
+    use super::{Credits, Reset, DECODER_WARN};
+    use hbb_common::tokio::{self, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn decoder_warnings_require_pending_work_and_fire_once_per_stall() {
+        let mut c = Credits::default();
+        advance(DECODER_WARN).await;
+        assert!(c.take_timeout().is_none());
+        c.queued();
+        advance(DECODER_WARN).await;
+        assert_eq!(c.take_timeout(), Some(DECODER_WARN));
+        assert!(c.take_timeout().is_none());
+        assert_eq!(c.reset(1, 2), Reset::Start);
+        assert!(c.consumed(1).is_none());
+        advance(DECODER_WARN).await;
+        assert_eq!(c.take_timeout(), Some(DECODER_WARN));
+        assert!(c.take_timeout().is_none());
+        assert_eq!(c.consumed(1).unwrap().video_resumed(), 1);
+        advance(DECODER_WARN).await;
+        assert!(c.take_timeout().is_none());
+    }
 
     #[test]
     fn resume_waits_for_every_decoder_and_late_credits_never_cross_epochs() {

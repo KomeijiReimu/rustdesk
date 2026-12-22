@@ -28,11 +28,25 @@ enum Fault {
     PauseBoth,
     Duplicate,
     CutMidFile,
+    LoseAccept,
+    BlockData,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Trace {
+    pongs: [usize; 2],
+    lost_accept: bool,
+    blocked: usize,
+    // Controller-to-host DATA and its cumulative receipt in the reverse direction.
+    bytes: usize,
+    last_seq: u64,
+    beyond_pipe: Option<u64>,
+    ack: u64,
 }
 
 struct Lane {
     fault: watch::Sender<Fault>,
-    pongs: watch::Receiver<[bool; 2]>,
+    trace: watch::Receiver<Trace>,
     forwarded: Arc<[AtomicUsize; 2]>,
     task: JoinHandle<ResultType<()>>,
 }
@@ -42,7 +56,7 @@ impl Lane {
         let (controller, mut left) = pair().await?;
         let (mut right, host) = pair().await?;
         let (fault, mut changes) = watch::channel(Fault::None);
-        let (confirmed, pongs) = watch::channel([false; 2]);
+        let (observed, trace) = watch::channel(Trace::default());
         let forwarded = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let counts = forwarded.clone();
         let task = tokio::spawn(async move {
@@ -63,6 +77,28 @@ impl Lane {
                 };
                 let packet = packet.ok_or_else(|| anyhow!("lane closed"))??;
                 let frame = wire::Frame::decode(packet.clone(), &ID)?;
+                if mode == Fault::LoseAccept && from_host && frame.kind == wire::ACCEPT {
+                    observed.send_modify(|t| t.lost_accept = true);
+                    continue;
+                }
+                let blocked = mode == Fault::BlockData && frame.kind == wire::DATA;
+                observed.send_modify(|t| {
+                    if from_host {
+                        t.ack = t.ack.max(frame.ack);
+                    } else if frame.kind == wire::DATA {
+                        t.bytes += frame.data.len();
+                        t.last_seq = frame.seq;
+                        if t.bytes > super::PIPE {
+                            t.beyond_pipe.get_or_insert(frame.seq);
+                        }
+                    }
+                    if blocked {
+                        t.blocked += 1;
+                    }
+                });
+                if blocked {
+                    continue;
+                }
                 if from_host && first_chunk.is_some_and(|seq| frame.ack >= seq) {
                     // Only cut once the host has consumed a prefix of the file.
                     // Do not forward its ACK: replay must also handle that prefix.
@@ -74,7 +110,7 @@ impl Lane {
                 let target = if from_host { &mut left } else { &mut right };
                 target.send_raw(packet.to_vec()).await?;
                 if frame.kind == wire::PONG {
-                    confirmed.send_modify(|seen| seen[usize::from(from_host)] = true);
+                    observed.send_modify(|t| t.pongs[usize::from(from_host)] += 1);
                 } else if frame.kind == wire::DATA {
                     let count = &counts[usize::from(from_host)];
                     count.fetch_add(1, Ordering::Relaxed);
@@ -94,7 +130,7 @@ impl Lane {
             host,
             Self {
                 fault,
-                pongs,
+                trace,
                 forwarded,
                 task,
             },
@@ -137,7 +173,7 @@ impl Session {
             // relay_available initially means socket present, not a fresh RTT.
             // PIN must follow a PONG on the same ordered stream to the host.
             for lane in [&mut session.relay, &mut session.direct] {
-                lane.pongs.wait_for(|seen| *seen == [true, true]).await?;
+                lane.trace.wait_for(|t| t.pongs.iter().all(|&n| n > 0)).await?;
             }
             session.wait_route(true, true, IO).await?;
             Ok(session)
@@ -310,5 +346,177 @@ async fn missing_standby_does_not_switch_and_losing_both_lanes_closes_apps() -> 
         a.is_none() && b.is_none(),
         "expected EOF on both applications"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_requester_releases_handoff_even_with_a_retained_observer() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    assert!(!s.host.ended());
+    let observer = s.host.clone();
+    let (close, ()) = timeout(IO, async {
+        tokio::join!(s.controller.interrupt(""), observer.closed())
+    }).await?;
+    close?;
+    assert!(s.host.ended());
+    assert_eq!(s.host.peer_end().as_deref(), Some(""));
+    assert!(timeout(IO, s.server.next()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_pin_accept_does_not_commit_either_peer_to_relay() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    s.exchange(b"key-down:H", b"display:1").await?;
+    s.relay.fault.send(Fault::LoseAccept).unwrap();
+    assert!(s.controller.request(Command::Relay));
+    timeout(IO, s.relay.trace.wait_for(|t| t.lost_accept)).await??;
+    let after_decision = Instant::now() + Duration::from_millis(3200);
+    timeout(IO, s.controller.status.wait_for(|s| s.state == "no_relay")).await??;
+    sleep_until(after_decision).await;
+    for link in [&s.controller, &s.host] {
+        assert!(link.status().direct && !link.status().pinned);
+    }
+    s.relay.task.abort();
+    s.wait_route(true, false, IO).await?;
+    assert!(!s.controller.status().pinned && !s.host.status().pinned);
+    s.exchange(b"key-up:H", b"display:2").await
+}
+
+// 13 MiB, in individually framed records. This exceeds even 256 full-size
+// delivery chunks, without depending on a single very large packet being legal.
+const RECORDS: u8 = 26;
+const RECORD_BYTES: usize = 512 * 1024;
+
+async fn write_records(client: &mut Stream) -> ResultType<()> {
+    for n in 0..RECORDS {
+        client.send_raw(vec![n; RECORD_BYTES]).await?;
+    }
+    Ok(())
+}
+
+async fn fill_window(
+    trace: &mut watch::Receiver<Trace>,
+    writing: impl std::future::Future<Output = ResultType<()>>,
+) -> ResultType<()> {
+    // A full 4 MiB replay window has less than one free CHUNK. The caller
+    // keeps the pinned write alive so no partially written record is cancelled.
+    tokio::select! {
+        result = writing => panic!("writer did not backpressure: {result:?}"),
+        ready = trace.wait_for(|t| t.bytes + wire::CHUNK > 4 * 1024 * 1024) => {
+            ready?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_application_resumes_beyond_delivery_capacity_with_cumulative_ack() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    timeout(Duration::from_secs(20), async {
+        let writing = write_records(&mut s.client);
+        tokio::pin!(writing);
+        fill_window(&mut s.direct.trace, &mut writing).await?;
+        assert!(timeout(Duration::from_millis(750), &mut writing).await.is_err());
+        let paused = *s.direct.trace.borrow();
+        // Nothing has read the server application yet. Acknowledging beyond
+        // the pipe here would recycle the sender's credit into a full queue.
+        assert!(paused.ack > 0 && paused.ack < paused.beyond_pipe.unwrap());
+        let reading = async {
+            for n in 0..RECORDS {
+                expect(&mut s.server, &vec![n; RECORD_BYTES]).await?;
+            }
+            Ok::<_, hbb_common::anyhow::Error>(())
+        };
+        tokio::try_join!(writing, reading)?;
+        let through = s.direct.trace.borrow().last_seq;
+        assert!(through > 256);
+        s.direct.trace.wait_for(|t| t.ack == through).await?;
+        Ok::<_, hbb_common::anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(s.relay.counts(), [0, 0]);
+    s.exchange(b"file:end", b"file:accepted").await
+}
+
+#[tokio::test]
+async fn explicit_interrupt_stops_a_full_window_despite_retained_link() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    let retained = s.controller.clone();
+    s.direct.fault.send(Fault::BlockData).unwrap();
+    timeout(IO, async {
+        let writing = write_records(&mut s.client);
+        tokio::pin!(writing);
+        fill_window(&mut s.direct.trace, &mut writing).await?;
+        let full = *s.direct.trace.borrow();
+        assert_eq!(full.ack, 0);
+        assert!(full.blocked > 0);
+        let reason = "operator ended session";
+        timeout(Duration::from_secs(2), s.controller.interrupt(reason)).await??;
+        // Restore DATA even if the proxy has already seen EOF. Neither a
+        // retained observer nor renewed connectivity may revive queued input.
+        s.direct.fault.send_replace(Fault::None);
+        retained.commands.closed().await;
+        assert!(writing.await.is_err());
+        assert!(s.server.next().await.is_none());
+        assert_eq!(s.host.peer_end().as_deref(), Some(reason));
+        assert_eq!(s.direct.trace.borrow().bytes, full.bytes);
+        Ok::<_, hbb_common::anyhow::Error>(())
+    })
+    .await??;
+    assert!(!retained.request(Command::Relay));
+    assert_eq!(s.relay.counts(), [0, 0], "replayed after interrupt");
+    assert_eq!(s.direct.counts(), [0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_silent_lanes_recover_before_the_progress_deadline() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    s.direct.fault.send(Fault::PauseBoth).unwrap();
+    s.relay.fault.send(Fault::PauseBoth).unwrap();
+    timeout(Duration::from_secs(22), async {
+        s.client.send_raw(b"key-down:I".to_vec()).await?;
+        s.server.send_raw(b"display:1".to_vec()).await?;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(14)) => {},
+            result = s.server.next() => panic!("server ended or delivered early: {result:?}"),
+            result = s.client.next() => panic!("client ended or delivered early: {result:?}"),
+        }
+        s.direct.fault.send(Fault::None).unwrap();
+        s.relay.fault.send(Fault::None).unwrap();
+        expect(&mut s.server, b"key-down:I").await?;
+        expect(&mut s.client, b"display:1").await
+    })
+    .await??;
+    s.exchange(b"key-up:I", b"display:2").await
+}
+
+#[tokio::test]
+async fn healthy_heartbeats_and_repeated_failovers_cannot_extend_unacked_data() -> ResultType<()> {
+    let mut s = Session::open().await?;
+    for lane in [&s.direct, &s.relay] {
+        lane.fault.send(Fault::BlockData).unwrap();
+    }
+    let start = Instant::now();
+    timeout(Duration::from_secs(29), async {
+        s.client.send_raw(b"key-down:J".to_vec()).await?;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(24)) => {},
+            result = s.client.next() => panic!("client ended early: {result:?}"),
+            result = s.server.next() => panic!("server ended early: {result:?}"),
+        }
+        for lane in [&s.direct, &s.relay] {
+            let t = *lane.trace.borrow();
+            assert!(t.pongs.iter().all(|&n| n >= 10), "heartbeats stopped");
+            assert!(t.blocked >= 2, "DATA was not retried on both lanes");
+            assert_eq!(t.ack, 0);
+        }
+        let (client, server) = tokio::join!(s.client.next(), s.server.next());
+        assert!(client.is_none() && server.is_none());
+        Ok::<_, hbb_common::anyhow::Error>(())
+    })
+    .await??;
+    assert!(start.elapsed() >= Duration::from_secs(25));
     Ok(())
 }

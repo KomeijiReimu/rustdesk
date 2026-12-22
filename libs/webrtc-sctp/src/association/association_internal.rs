@@ -87,6 +87,7 @@ pub struct AssociationInternal {
 
     // RTX & Ack timer
     pub(crate) rto_mgr: RtoManager,
+    last_t3_report: Option<Instant>,
     pub(crate) t1init: Option<RtxTimer<AssociationInternal>>,
     pub(crate) t1cookie: Option<RtxTimer<AssociationInternal>>,
     pub(crate) t2shutdown: Option<RtxTimer<AssociationInternal>>,
@@ -208,6 +209,7 @@ impl AssociationInternal {
             reo_wnd_seen_at: None,
             reo_wnd_dup_at: None,
 
+            last_t3_report: None,
             rto_mgr: if no_cc {
                 RtoManager::new_no_congestion_control()
             } else {
@@ -2616,6 +2618,16 @@ impl RtxTimerObserver for AssociationInternal {
 
             RtxTimerId::T3RTX => {
                 self.stats.inc_t3timeouts();
+                // Report repeated stalls, not isolated losses. Keep the limiter
+                // on the association since the timer restarts on each new SACK.
+                if n_rtos >= 2 && self.last_t3_report.map_or(true, |at| at.elapsed() >= Duration::from_secs(10)) {
+                    self.last_t3_report = Some(Instant::now());
+                    log::warn!(
+                        "SCTP stalled: consecutive_t3={} total_t3={} fast_retrans_chunks={} base_rto_ms={} pending_bytes={} inflight_bytes={}",
+                        n_rtos, self.stats.get_num_t3timeouts(), self.stats.get_num_fast_retrans(),
+                        self.rto_mgr.get_rto(), self.pending_queue.get_num_bytes(), self.inflight_queue.get_num_bytes()
+                    );
+                }
 
                 // RFC 4960 sec 6.3.3
                 //  E1)  For the destination address for which the timer expires, adjust

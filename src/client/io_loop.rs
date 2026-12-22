@@ -449,11 +449,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     tokio::select! {
                         res = peer.next() => {
-                            if let Some(reason) = self.live.as_ref().and_then(|l| l.peer_end()) {
-                                self.sent_close_reason = true;
-                                self.handler.msgbox("error", "Connection Error", &reason, "");
-                                break;
-                            }
+                            if self.live.as_ref().and_then(|l| l.peer_end()).is_some() { break; }
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -531,6 +527,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ = status_timer.tick() => {
                             self.live_status(&peer);
+                            if self.video_recovery {
+                                self.video_decoder_status();
+                            }
                             #[cfg(feature = "flutter")]
                             self.privacy_screen.expire_fetch();
                             #[cfg(feature = "flutter")]
@@ -549,9 +548,14 @@ impl<T: InvokeUiSession> Remote<T> {
                             let progressed = rx_progress != last_rx_progress;
                             last_rx_progress = rx_progress;
                             if peer.webrtc_disconnected() && !progressed {
+                                if webrtc_suspect_since.is_none() {
+                                    hbb_common::throttled_log!(Duration::from_secs(5), info,
+                                        "WebRTC disconnected without receive progress: message_age_ms={}", last_recv_time.elapsed().as_millis());
+                                }
                                 webrtc_suspect_since.get_or_insert_with(Instant::now);
-                            } else {
-                                webrtc_suspect_since = None;
+                            } else if let Some(since) = webrtc_suspect_since.take() {
+                                hbb_common::throttled_log!(Duration::from_secs(5), info,
+                                    "WebRTC watchdog cleared: elapsed_ms={} receive_progress={progressed}", since.elapsed().as_millis());
                             }
                             // Neither limit is a hard upper bound. A send is awaited inline in
                             // this loop, so one in progress delays this tick - bounded on WebRTC
@@ -648,6 +652,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             });
                         }
                     }
+                }
+                // STOP closes both halves of the application pipe. A failed
+                // send may have won the race against the read, but the same
+                // authenticated terminal reason wins in either case.
+                if let Some(reason) = self.live.as_ref().and_then(|link| link.peer_end()) {
+                    self.sent_close_reason = true;
+                    #[cfg(feature = "flutter")]
+                    { self.recovery_reason = None; }
+                    self.handler.msgbox("error", "Connection Error", &reason, "");
                 }
                 self.finish_services();
                 if kcp.is_some() {

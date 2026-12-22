@@ -74,6 +74,14 @@ impl Link {
 
     pub fn peer_end(&self) -> Option<String> { self.peer_end.lock().unwrap().clone() }
 
+    pub fn ended(&self) -> bool {
+        self.commands.is_closed() || self.peer_end.lock().unwrap().is_some()
+    }
+
+    pub async fn closed(&self) {
+        self.commands.closed().await;
+    }
+
     pub fn interrupt(&self, reason: &str) -> oneshot::Receiver<()> {
         let (done, wait) = oneshot::channel();
         let _ = self.end.try_send((Bytes::copy_from_slice(reason.as_bytes()), done));

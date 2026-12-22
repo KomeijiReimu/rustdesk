@@ -243,6 +243,7 @@ struct Router {
     choice: u64,
     notice: Option<(&'static str, Instant)>,
     unstable: bool,
+    next_report: Instant,
     status: Status,
     report: watch::Sender<Status>,
     peer_end: Arc<Mutex<Option<String>>>,
@@ -260,7 +261,7 @@ pub(super) fn start_test(io: Pipe, id: [u8; 16], host: bool, relay: Stream, dire
 
 fn launch(io: Pipe, id: [u8; 16], host: bool, policy: Option<Policy>, relay: Stream, direct: Option<Stream>, pinned: bool) -> Link {
     let now = Instant::now();
-    let (events, rx) = mpsc::channel(32);
+    let (events, mut rx) = mpsc::channel(32);
     let (commands, cmd) = mpsc::channel(4);
     let (end, mut stop) = mpsc::channel::<(Bytes, oneshot::Sender<()>)>(1);
     let peer_end = Arc::new(Mutex::new(None));
@@ -275,18 +276,19 @@ fn launch(io: Pipe, id: [u8; 16], host: bool, policy: Option<Policy>, relay: Str
         tx: Default::default(), cursor: 1, rx: 0, accepted: 0, last_ack: now, trial: now,
         probe: None, generation: 0, last_probe: None, retry: 0,
         compare_at: now + Duration::from_secs(BACKOFF[0]), compare_until: None,
-        decision: None, choice: 0, notice: None, unstable: false, status: initial, report, peer_end: peer_end.clone(),
+        decision: None, choice: 0, notice: None, unstable: false, next_report: now,
+        status: initial, report, peer_end: peer_end.clone(),
     };
     tokio::spawn(async move {
         let Pipe(io, closed) = io;
         tokio::select! {
             biased;
             Some((reason, done)) = stop.recv() => {
-                router.stop(reason).await;
+                router.stop(reason, &mut rx).await;
                 let _ = done.send(());
             }
             _ = closed => {}
-            result = router.run(io, rx, cmd) => if let Err(e) = result {
+            result = router.run(io, &mut rx, cmd) => if let Err(e) = result {
                 log::info!("Live desktop transport ended: {e}");
             }
         }
@@ -295,14 +297,28 @@ fn launch(io: Pipe, id: [u8; 16], host: bool, policy: Option<Policy>, relay: Str
 }
 
 impl Router {
-    async fn stop(&mut self, reason: Bytes) {
+    async fn stop(&mut self, reason: Bytes, events: &mut mpsc::Receiver<Event>) {
+        self.probe = None;
         let (tx, mut sent) = mpsc::channel(2);
         for lane in self.lanes.iter().flatten() {
             let _ = lane.stop.try_send((reason.clone(), tx.clone()));
         }
         drop(tx);
         let _ = timeout(Duration::from_millis(300), async {
-            for _ in self.lanes.iter().flatten() { if sent.recv().await.is_none() { break; } }
+            // Keep the inbox alive for an in-flight physical write or read.
+            // Dropping or filling it would kill that pump before it sent STOP.
+            // No more payloads are delivered or scheduled here.
+            let mut remaining = self.lanes.iter().flatten().count();
+            while remaining > 0 {
+                tokio::select! {
+                    biased;
+                    result = sent.recv() => {
+                        if result.is_none() { break; }
+                        remaining -= 1;
+                    }
+                    Some(_) = events.recv() => {}
+                }
+            }
         }).await;
     }
 
@@ -353,7 +369,8 @@ impl Router {
         self.notice("restored");
         self.compare_at = now + Duration::from_secs(BACKOFF[self.retry]);
         if index == RELAY { self.retry = (self.retry + 1).min(BACKOFF.len() - 1); }
-        log::info!("Live route switched direct={} reason={reason} replay_chunks={}",
+        hbb_common::throttled_log!(Duration::from_millis(500), info,
+            "Live route switched direct={} reason={reason} replay_chunks={}",
             self.status.direct, self.tx.sent - self.tx.acked);
     }
 
@@ -485,9 +502,18 @@ impl Router {
         }
         let current = self.lanes[self.active].as_ref().unwrap();
         let age = now.saturating_duration_since(current.meter.last_alive());
-        let blocked = self.tx.sent > self.tx.acked && now.saturating_duration_since(self.last_ack) >= FAILOVER;
+        let outstanding = self.tx.sent - self.tx.acked;
+        let ack_age = if outstanding == 0 { Duration::ZERO } else { now.saturating_duration_since(self.last_ack) };
+        let blocked = ack_age >= FAILOVER;
         let other = 1 - self.active;
-        ensure!(!blocked || now - self.last_ack < EXPIRED, "No application acknowledgement progress");
+        let unstable = age >= Duration::from_millis(2500) || blocked;
+        if unstable && now >= self.next_report {
+            self.next_report = now + Duration::from_secs(5);
+            log::warn!("Live route stalled: host={} direct={} alive_age_ms={} ack_age_ms={} unacked_chunks={} awaiting_delivery={} backup_fresh={}",
+                self.host, self.active == DIRECT, age.as_millis(), ack_age.as_millis(), outstanding,
+                self.accepted - self.rx, self.fresh(other, now));
+        }
+        ensure!(ack_age < EXPIRED, "No application acknowledgement progress");
         let stalled = age >= FAILOVER || blocked && now - self.trial >= FAILOVER;
         if stalled && self.fresh(other, now) && (other == RELAY || !self.status.pinned && self.allowed) {
             self.select(other, now, "no_progress");
@@ -495,7 +521,6 @@ impl Router {
         } else {
             ensure!(age < EXPIRED, "No bidirectional progress");
         }
-        let unstable = age >= Duration::from_millis(2500) || blocked;
         if self.unstable && !unstable { self.notice("restored"); }
         self.unstable = unstable;
         Ok(())
@@ -602,7 +627,7 @@ impl Router {
         self.lanes[i].as_ref().is_some_and(|l| l.generation == generation)
     }
 
-    async fn run(&mut self, io: DuplexStream, mut events: mpsc::Receiver<Event>, mut commands: mpsc::Receiver<Command>) -> ResultType<()> {
+    async fn run(&mut self, io: DuplexStream, events: &mut mpsc::Receiver<Event>, mut commands: mpsc::Receiver<Command>) -> ResultType<()> {
         let (mut read, mut write) = tokio::io::split(io);
         let (deliver, mut ordered) = mpsc::channel::<Bytes>(256);
         let (delivered, mut progress) = watch::channel(0u64);

@@ -904,7 +904,6 @@ impl Connection<'_> {
         loop {
             if conn.live.as_ref().and_then(|l| l.peer_end()).is_some() {
                 conn.on_close("Peer close", true).await;
-                raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
                 break;
             }
             if let Some(message) = conn.lan_deferred.take().or_else(|| conn.live_prelude.pop_front()) {
@@ -1277,7 +1276,7 @@ impl Connection<'_> {
                         break;
                     }
                     if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                        if conn.lan_video.as_mut().is_some_and(|w| !w.accept(instant, vf)) {
+                        if !conn.accept_video(instant, vf) {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, None);
                             continue;
                         }
@@ -1424,10 +1423,14 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::Close => {
-                            conn.send_before_close(crate::common::make_privacy_mode_msg(
-                                back_notification::PrivacyModeState::PrvOnByOther,
-                                String::new(),
-                            )).await;
+                            if conn.live.is_some() {
+                                conn.send_close_reason_no_retry("Someone turns on privacy mode, exit").await;
+                            } else {
+                                conn.send_before_close(crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOnByOther,
+                                    String::new(),
+                                )).await;
+                            }
                             conn.on_close("privacy mode", false).await;
                             break;
                         }
@@ -1449,7 +1452,9 @@ impl Connection<'_> {
                         break;
                     }
                     if let Some(window) = conn.lan_video.as_mut() {
-                        match window.tick(conn.video_recovery, last_recv_time.elapsed()) {
+                        let stalled = conn.video_recovery && (conn.stream.webrtc_disconnected()
+                            || conn.live.as_ref().is_some_and(|l| matches!(l.status().state, "unstable" | "switching")));
+                        match window.tick(conn.video_recovery, last_recv_time.elapsed(), stalled) {
                             lan_video::Action::Wait => {}
                             lan_video::Action::Reset(epoch) => {
                                 let mut msg = Message::new();
@@ -1535,6 +1540,11 @@ impl Connection<'_> {
             }
         }
 
+        // A terminal STOP can interrupt an application write or a read. Either
+        // way remove the reconnect entry while this owner is still registered.
+        if conn.live.as_ref().and_then(|l| l.peer_end()).is_some() {
+            raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
+        }
         #[cfg(feature = "unix-file-copy-paste")]
         {
             conn.try_empty_file_clipboard();
@@ -2835,6 +2845,14 @@ impl Connection<'_> {
                 return false;
             }
             res.mut_peer_info().suppress_auto_login = self.host_lock.suppress_auto_login();
+        }
+        // The new transport barrier follows desktop admission, but can fail
+        // before update_scoped_login_options. Honor the admitted controller's
+        // disconnect policy even if PeerInfo or the barrier cannot be delivered.
+        if live.is_some() && self.options_in_login.as_ref().is_some_and(|o| {
+            o.lock_after_session_end.enum_value() == Ok(BoolOption::Yes)
+        }) {
+            self.lock_after_session_end = true;
         }
         // Do not change the desktop before lock-on-connect and trusted-device
         // rechecks have passed. Session selection still defers to subscription.

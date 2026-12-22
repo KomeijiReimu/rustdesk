@@ -5454,6 +5454,7 @@ lazy_static::lazy_static! {
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
     msgtype == "error"
         && title == "Connection Error"
+        && text != "Someone turns on privacy mode, exit"
         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
             || (!text.to_lowercase().contains("offline")
                 && !text.to_lowercase().contains("not exist")
@@ -5474,6 +5475,14 @@ pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: b
 #[cfg(test)]
 mod retry_tests {
     use super::check_if_retry;
+
+    #[test]
+    fn privacy_exclusion_is_terminal_even_on_a_direct_route() {
+        for retry_for_relay in [true, false] {
+            assert!(!check_if_retry("error", "Connection Error",
+                "Someone turns on privacy mode, exit", retry_for_relay));
+        }
+    }
 
     #[test]
     fn incoming_only_error_is_not_retryable() {

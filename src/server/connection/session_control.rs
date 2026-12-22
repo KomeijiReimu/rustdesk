@@ -422,11 +422,24 @@ impl Connection<'_> {
         let prepared = timeout(Duration::from_secs(5), async {
             let mut held = Vec::new();
             for _ in &closing {
-                held.push(drained.recv().await?);
+                // A live STOP can arrive independently of application reads.
+                // Dropping the commit senders releases, rather than evicts,
+                // any controllers already waiting on our decision.
+                let next = if let Some(link) = &self.live {
+                    hbb_common::tokio::select! {
+                        biased;
+                        _ = link.closed() => return None,
+                        item = drained.recv() => item,
+                    }
+                } else {
+                    drained.recv().await
+                };
+                held.push(next?);
             }
             Some(held)
         }).await;
         drop(drained);
+        if self.live.as_ref().is_some_and(|link| link.ended()) { return false; }
         let Ok(Some(held)) = prepared else {
             if pending {
                 self.send_login_error_before_close("Connection not allowed").await;
@@ -460,6 +473,8 @@ impl Connection<'_> {
             drop(held);
             return self.send_control_status(true).await;
         }
+        // Recheck immediately before the irreversible ownership decision.
+        if self.live.as_ref().is_some_and(|link| link.ended()) { return false; }
         if pending {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if self.requires_lock_aware_client() {
