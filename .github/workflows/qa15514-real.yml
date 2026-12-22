@@ -1,0 +1,124 @@
+name: Candidate retained LAN WebRTC continuity
+on:
+  push:
+    branches: [qa/continuity-real-15514]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  continuity:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify exact candidate before appending the QA module
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/content.index"
+          git read-tree HEAD
+          git rm --cached -- qa15514/real.rs .github/workflows/qa15514-real.yml
+          test "$(git write-tree)" = '6a205ac13997feb3ccf8f0c1b77bf08939a193b9'
+          echo 'Candidate 3a49f9266cafee57e9ccf0492ddaa9fa080e3118'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          run-id: 51002723198
+          github-token: ${{ github.token }}
+          path: ./
+      - name: Install Linux build and namespace tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -y update
+          sudo apt-get install -y clang cmake gcc g++ libasound2-dev libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev \
+            libva-dev libvdpau-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxdo-dev libxfixes-dev libayatana-appindicator3-dev nasm iproute2 iptables
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+      - name: Compile with the generated bridge
+        run: |
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"
+          printf '\n' >> src/lan_route/live.rs
+          cat qa15514/real.rs >> src/lan_route/live.rs
+          cargo test --locked -p rustdesk --lib --features flutter --no-run
+      - name: Run live-route suite offline with only loopback and a private dummy NIC
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo -n ip netns add qa15514
+          trap 'sudo -n ip netns del qa15514' EXIT
+          sudo -n ip -n qa15514 link set lo up
+          sudo -n ip -n qa15514 link add eth0 type dummy
+          sudo -n ip -n qa15514 addr add 192.168.145.14/24 brd + dev eth0
+          sudo -n ip -n qa15514 link set eth0 up
+          sudo -n ip -n qa15514 -br address
+          sudo -n ip -n qa15514 route
+          test -z "$(sudo -n ip -n qa15514 route show default)"
+          # Keep the build environment intact. Only Cargo's test executable
+          # enters the namespace, as the runner user and with a fresh config.
+          mkdir -m 700 "$RUNNER_TEMP/qa15514-home"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/qa15514-runner"
+          cat > "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec sudo -n ip netns exec qa15514 sudo -n -u "$(id -un)" -- env \
+            HOME="$RUNNER_TEMP/qa15514-home" XDG_CONFIG_HOME="$RUNNER_TEMP/qa15514-home/.config" \
+            TMPDIR="$RUNNER_TEMP" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+            RUST_BACKTRACE=1 RUST_MIN_STACK=16777216 "$@"
+          SH
+          chmod 700 "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+          cargo test --offline --locked -p rustdesk --lib --features flutter lan_route::live -- \
+            --nocapture --test-threads=1 | tee "$RUNNER_TEMP/qa15514-real.log"
+          grep -F 'QA15514 PASS retained DTLS restored' "$RUNNER_TEMP/qa15514-real.log"
+          grep -F 'QA15514 PASS relay-only veto, two fresh grants, pinned relay and Auto' "$RUNNER_TEMP/qa15514-real.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/qa15514-real.log"
+  flutter:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['3.24.5', '3.44.9']
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.sdk }}
+          cache: false
+      - name: Use the matching production Flutter configuration
+        run: |
+          set -euo pipefail
+          if [[ '${{ matrix.sdk }}' == '3.24.5' ]]; then
+            git -C "$(dirname "$(dirname "$(which flutter)")")" apply "$PWD/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          else
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          cd flutter && flutter pub get --enforce-lockfile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ matrix.sdk == '3.24.5' && 'bridge-artifact' || 'bridge-artifact-flutter-3.44' }}
+          run-id: 51002723198
+          github-token: ${{ github.token }}
+          path: ./
+      - name: Run Flutter regression tests
+        working-directory: flutter
+        run: flutter test --no-pub --timeout 60s -r expanded
