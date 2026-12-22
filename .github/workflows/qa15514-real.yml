@@ -1,0 +1,192 @@
+name: Candidate retained LAN WebRTC continuity
+on:
+  push:
+    branches: [qa/continuity-real-15514]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  continuity:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify exact candidate before appending the QA module
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/content.index"
+          git read-tree HEAD
+          git rm --cached -- qa15514/{real,lease,privacy,periodic,decoder,slow,late}.rs .github/workflows/qa15514-real.yml
+          test "$(git write-tree)" = '24e3fade808fac4a0983ea4acf698e9f863397e2'
+          echo 'Candidate 82e2ef1069904424a27a106ec122024cf7af8026'
+      - name: Fetch the pinned 1.5.5-13 route and schema for interoperability only
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          ref: 2a8c0babf43b60d303ff1c79eac86ba583766529
+          path: previous
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/lan_route.rs
+            /src/lan_route/
+            /libs/base/protos/message.proto
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          run-id: 51010064154
+          github-token: ${{ github.token }}
+          path: ./
+      - name: Install Linux build and namespace tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -y update
+          sudo apt-get install -y clang cmake gcc g++ libasound2-dev libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev \
+            libva-dev libvdpau-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxdo-dev libxfixes-dev libayatana-appindicator3-dev nasm iproute2 iptables
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+      - name: Compile with the generated bridge
+        run: |
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"
+          append() { { printf '\n'; cat "qa15514/$1.rs"; } >> "$2"; }
+          append real src/lan_route/live.rs
+          append lease src/server/connection/session_lock.rs
+          append privacy src/privacy_mode.rs
+          append periodic src/lan_route/live/tests.rs
+          append slow src/lan_route/live/tests.rs
+          append late src/lan_route/live/tests.rs
+          test "$(git -C previous rev-parse HEAD:libs/hbb_common)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          test "$(git hash-object previous/src/lan_route.rs)" = 7aeca74ee8891db3bb563927f817b448299fd37d
+          test "$(git hash-object previous/libs/base/protos/message.proto)" = fb57e064b083cb083e993fb08509a260bd76676d
+          mkdir libs/base/legacy
+          cp previous/libs/base/protos/message.proto libs/base/legacy/
+          cp -R previous/src/lan_route src/qa15513
+          sed 's/message_proto::/legacy::message::/g' previous/src/lan_route.rs > src/qa15513.rs
+          printf '\n#[cfg(test)] mod qa15513;\n' >> src/lib.rs
+          printf '\npub mod legacy { include!(concat!(env!("OUT_DIR"), "/legacy/mod.rs")); }\n' >> libs/base/src/lib.rs
+          # Avoid even X11 discovery in the dedicated ownership test. Do not
+          # change the authenticated owner checks, registry, release or routing.
+          python3 - <<'PY'
+          from pathlib import Path
+          loop = Path('src/client/io_loop.rs')
+          text = loop.read_text()
+          before = '    #[tokio::test]\n    async fn lan_credit_waits_for_the_decoder_even_when_a_refresh_discards_the_frame()'
+          assert text.count(before) == 1
+          loop.write_text(text.replace(before, Path('qa15514/decoder.rs').read_text() + '\n' + before))
+          codegen = Path('libs/base/build.rs')
+          current = codegen.read_text()
+          assert current.count('fn main() {') == 1
+          legacy = current.replace('fn main() {', 'fn generate_legacy() {').replace('protos', 'legacy')
+          codegen.write_text(current.replace('fn main() {', 'fn main() { generate_legacy();') + '\n' + legacy)
+          file = Path('src/privacy_mode.rs')
+          source = file.read_text()
+          needle = '        let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());'
+          assert source.count(needle) == 1
+          hook = '''        #[cfg(all(test, target_os = "linux"))]
+                  if std::env::var_os("QA15514_MEMORY_PRIVACY").is_some() {
+                      return Arc::new(Mutex::new(None));
+                  }
+          '''
+          file.write_text(source.replace(needle, hook + needle))
+          PY
+          cargo test --locked -p rustdesk --lib --features flutter --no-run
+      - name: Run live-route suite offline with only loopback and a private dummy NIC
+        timeout-minutes: 11
+        run: |
+          set -euo pipefail
+          sudo -n ip netns add qa15514
+          trap 'sudo -n ip netns del qa15514' EXIT
+          sudo -n ip -n qa15514 link set lo up
+          sudo -n ip -n qa15514 link add eth0 type dummy
+          sudo -n ip -n qa15514 addr add 192.168.145.14/24 brd + dev eth0
+          sudo -n ip -n qa15514 link set eth0 up
+          sudo -n ip -n qa15514 -br address
+          sudo -n ip -n qa15514 route
+          test -z "$(sudo -n ip -n qa15514 route show default)"
+          # Keep the build environment intact. Only Cargo's test executable
+          # enters the namespace, as the runner user and with a fresh config.
+          mkdir -m 700 "$RUNNER_TEMP/qa15514-home"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/qa15514-runner"
+          cat > "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          memory=()
+          if [[ ${2-} == qa15514_live_lease ]]; then memory+=(QA15514_MEMORY_PRIVACY=1); fi
+          exec sudo -n ip netns exec qa15514 sudo -n -u "$(id -un)" -- env \
+            HOME="$RUNNER_TEMP/qa15514-home" XDG_CONFIG_HOME="$RUNNER_TEMP/qa15514-home/.config" \
+            TMPDIR="$RUNNER_TEMP" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+            RUST_BACKTRACE=1 RUST_MIN_STACK=16777216 "${memory[@]}" "$@"
+          SH
+          chmod 700 "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+          suite=(cargo test --offline --locked -p rustdesk --lib --features flutter)
+          "${suite[@]}" qa15514_live_lease -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/qa15514-lease.log"
+          grep -F 'QA15514 PASS both lanes lost:' "$RUNNER_TEMP/qa15514-lease.log"
+          grep -F 'QA15514 privacy owner cleared after EOF, off=1' "$RUNNER_TEMP/qa15514-lease.log"
+          "${suite[@]}" qa15514_reset_across_live_switch -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/qa15514-decoder.log"
+          grep -F 'QA15514 PASS decoder FIFO:' "$RUNNER_TEMP/qa15514-decoder.log"
+          "${suite[@]}" lan_route::live -- --skip qa15514_periodic_faults \
+            --nocapture --test-threads=1 | tee "$RUNNER_TEMP/qa15514-real.log"
+          grep -F 'QA15514 PASS retained DTLS restored' "$RUNNER_TEMP/qa15514-real.log"
+          grep -F 'QA15514 PASS slow relay' "$RUNNER_TEMP/qa15514-real.log"
+          for pin in true false; do
+            grep -F "QA15514 PASS rescue decision pin=$pin" "$RUNNER_TEMP/qa15514-real.log"
+          done
+          grep -F 'QA15514 PASS relay-only veto, two fresh grants, pinned relay and Auto' "$RUNNER_TEMP/qa15514-real.log"
+          for old in true false; do
+            grep -F "QA15514 PASS 1.5.5-13 old_host=$old " "$RUNNER_TEMP/qa15514-real.log"
+          done
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/qa15514-real.log"
+          "${suite[@]}" lan_route::live::tests::qa15514_periodic_faults -- \
+            --exact --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/qa15514-periodic.log"
+          grep -F 'QA15514 PASS periodic faults' "$RUNNER_TEMP/qa15514-periodic.log"
+  flutter:
+    if: github.repository == 'KomeijiReimu/rustdesk' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['3.24.5', '3.44.9']
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.sdk }}
+          cache: false
+      - name: Use the matching production Flutter configuration
+        run: |
+          set -euo pipefail
+          if [[ '${{ matrix.sdk }}' == '3.24.5' ]]; then
+            git -C "$(dirname "$(dirname "$(which flutter)")")" apply "$PWD/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          else
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          cd flutter && flutter pub get --enforce-lockfile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ matrix.sdk == '3.24.5' && 'bridge-artifact' || 'bridge-artifact-flutter-3.44' }}
+          run-id: 51010064154
+          github-token: ${{ github.token }}
+          path: ./
+      - name: Run Flutter regression tests
+        working-directory: flutter
+        run: flutter test --no-pub --timeout 60s -r expanded
