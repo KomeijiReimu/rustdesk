@@ -29,7 +29,7 @@ fn asleep(path: &Path) -> bool {
     matches("dpms", "Off") && matches("enabled", "disabled") && matches("status", "connected")
 }
 
-pub(super) fn outputs_asleep() -> bool {
+pub(super) fn locked_and_asleep() -> bool {
     let displays = match &*DRM_STATE.lock().unwrap() {
         ProbeState::Available(_, list) if !list.is_empty() => list.clone(),
         _ => return false,
@@ -37,6 +37,7 @@ pub(super) fn outputs_asleep() -> bool {
     displays
         .iter()
         .all(|d| connector_path(d).is_some_and(|p| asleep(&p)))
+        && crate::platform::linux::is_locked()
 }
 
 fn last_input() -> (i64, i64) {

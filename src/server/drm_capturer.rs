@@ -1086,8 +1086,12 @@ async fn recv_thread(
             }
             Data::DrmDisplaysChanged(list) => {
                 // DPMS can take every CRTC offline without unplugging a single output.
-                if list.is_empty() && standby::outputs_asleep() {
-                    break "outputs asleep".to_owned();
+                if list.is_empty() {
+                    match tokio::task::spawn_blocking(standby::locked_and_asleep).await {
+                        Ok(true) => break "outputs asleep".to_owned(),
+                        Ok(false) => {}
+                        Err(err) => log::trace!("drm: standby check failed: {err}"),
+                    }
                 }
                 // `display` (the CLIENT's index) and NOT `wire_idx`, deliberately. `bound_to` is an
                 // identity `(device, crtc_id)`, not a position, so this asks "does that slot still
@@ -2022,7 +2026,7 @@ fn refresh_available_async() {
         .spawn(move || {
             let _in_flight = in_flight;
             // The login and capture handshakes can still wake an output on demand.
-            if standby::outputs_asleep() && crate::platform::linux::is_locked() {
+            if standby::locked_and_asleep() {
                 return;
             }
             let result = query_displays(true);
