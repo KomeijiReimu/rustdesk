@@ -6,7 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/privacy_screen.dart';
-import 'package:flutter_hbb/common/widgets/toolbar.dart' show toolbarPrivacyMode;
+import 'package:flutter_hbb/common/widgets/toolbar.dart'
+    show toolbarPrivacyMode, toolbarPrivacyStatus;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/models/model.dart';
@@ -48,6 +49,10 @@ class _Binding extends Fake implements RustdeskImpl {
   bool sessionGetToggleOptionSync(
           {required SessionID sessionId, required String arg, dynamic hint}) =>
       arg == 'privacy-mode' && privacyOn;
+
+  @override
+  int versionToNumber({required String v, dynamic hint}) =>
+      v == '1.1.9' ? 1 : 2;
 
   @override
   String translate(
@@ -173,6 +178,34 @@ void main() {
     expect(bridge.hints, ['Y', '']);
     expect(support.listSync(recursive: true).whereType<File>(), isEmpty);
     await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('Wayland reports only an explicit lack of privacy support',
+      (tester) async {
+    await mount(tester);
+    final context = tester.element(find.byType(Scaffold));
+    Widget? status() => toolbarPrivacyStatus(context, window);
+    final model = window.ffiModel;
+    PrivacyModeState.find(window.id).value = '';
+    model.pi
+      ..platform = kPeerPlatformLinux
+      ..version = '1.2.0'
+      ..platformAdditions[kPlatformAdditionsIsWayland] = true;
+    model.permissions['privacy_mode'] = false;
+    model.cachedPeerData.peerInfo['features'] = '{"privacy_mode":true}';
+    expect(status(), isNull);
+
+    model.permissions.clear();
+    model.pi.features.privacyMode = false;
+    model.cachedPeerData.peerInfo['features'] = '{}';
+    expect(status(), isNull);
+    model.cachedPeerData.peerInfo['features'] = '{"privacy_mode":false}';
+    model.pi.version = '1.1.9';
+    expect(status(), isNull);
+    model.pi.version = '1.2.0';
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: status())));
+    expect(find.text('The remote device does not support privacy mode (Wayland)'),
+        findsOneWidget);
   });
 
   testWidgets('Linux: save before enabling, restore on enable, reset to host',

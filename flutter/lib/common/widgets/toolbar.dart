@@ -1299,8 +1299,34 @@ void _requestPrivacyMode(FFI ffi, String implKey, bool on) {
 }
 
 Widget? toolbarPrivacyStatus(BuildContext context, FFI ffi) {
-  final message = ffi.ffiModel.privacyStatus.message;
-  if (message == null) return null;
+  final model = ffi.ffiModel;
+  var message = model.privacyStatus.message;
+  if (message == null) {
+    final pi = model.pi;
+    if (ffi.closed ||
+        ffi.connType != ConnType.defaultConn ||
+        !pi.isSet.value ||
+        model.waitForFirstImage.value ||
+        model.recovery.obscured ||
+        model.recovery.phase == 'legacy' ||
+        !model.isPeerLinux ||
+        !pi.isWayland ||
+        pi.features.privacyMode ||
+        PrivacyModeState.find(ffi.id).isNotEmpty ||
+        versionCmp(pi.version, '1.2.0') < 0) return null;
+
+    // Missing features default to false, and the bridge forces false before 1.2.0.
+    final raw = model.cachedPeerData.peerInfo['features'];
+    if (raw is! String) return null;
+    try {
+      final features = jsonDecode(raw);
+      if (features is! Map || features['privacy_mode'] != false) return null;
+    } on FormatException {
+      return null;
+    }
+    message =
+        '${translate('The remote device does not support privacy mode')} (Wayland)';
+  }
   final label = Text(message, style: Theme.of(context).textTheme.bodySmall);
   if (isMobile) return label;
   return Container(
