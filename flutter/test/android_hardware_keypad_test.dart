@@ -172,6 +172,8 @@ void main() {
     hardware.setActive(true, capturePointer: false);
     for (final (scan, code, modifier, keyCode, usage) in const [
       (29, 113, 0xe0, 29, 0x04), // Ctrl+A
+      (29, 113, 0xe0, 55, 0x36), // Ctrl+Comma
+      (29, 113, 0xe0, 157, 0x57), // Ctrl+Keypad Add
       (56, 57, 0xe2, 8, 0x1e), // Alt+1
       (125, 117, 0xe3, 7, 0x27), // Meta+0
     ]) {

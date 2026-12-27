@@ -261,6 +261,8 @@ class AndroidHardwareInput {
         7 => 0x27, // 0
         >= 8 && <= 16 => 0x1e + code - 8, // 1–9
         >= 29 && <= 54 => 0x04 + code - 29, // A–Z
+        55 => 0x36, // Comma
+        56 => 0x37, // Period
         57 => 0xe2,
         58 => 0xe6, // Alt
         59 => 0xe1,
@@ -268,11 +270,20 @@ class AndroidHardwareInput {
         61 => 0x2b, // Tab
         62 => 0x2c, // Space
         66 => 0x28, // Enter
+        68 => 0x35, // Grave
+        >= 69 && <= 73 => 0x2d + code - 69, // Minus through backslash
+        74 => 0x33, // Semicolon
+        75 => 0x34, // Quote
+        76 => 0x38, // Slash
         111 => 0x29, // Escape
         113 => 0xe0,
         114 => 0xe4, // Ctrl
+        115 => 0x39, // Caps Lock
+        116 => 0x47, // Scroll Lock
         117 => 0xe3,
         118 => 0xe7, // Meta
+        143 => 0x53, // Num Lock
+        >= 154 && <= 157 => 0x54 + code - 154, // Keypad / * - +
         160 => 0x58, // Keypad Enter
         _ => null,
       };
