@@ -1946,8 +1946,19 @@ pub fn toggle_blank_screen(_v: bool) {
     // https://unix.stackexchange.com/questions/17170/disable-keyboard-mouse-input-on-unix-under-x
 }
 
-pub fn block_input(_v: bool) -> (bool, String) {
+pub fn block_input(on: bool) -> (bool, String) {
+    // The privacy-mode lease owns its own input guard, not this independent switch.
+    if on {
+        return (false, "Unsupported".to_owned());
+    }
     (true, "".to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn independent_block_input_cannot_claim_a_privacy_guard() {
+    assert_eq!(block_input(true), (false, "Unsupported".to_owned()));
+    assert!(block_input(false).0);
 }
 
 pub fn is_installed() -> bool {
