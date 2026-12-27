@@ -194,7 +194,12 @@ internal class HardwareInput(private val activity: MainActivity, messenger: Bina
             isLocalKey(event.keyCode)) return false
 
         val id = KeyId(event.deviceId, event.keyCode, event.scanCode)
-        val route = keys[id]?.takeIf { it.downTime == event.downTime }
+        val route = keys[id]?.takeIf {
+            // Through Android 13 a chord's last key-down can supply the time for every key-up.
+            it.downTime == event.downTime ||
+                (!down && Build.VERSION.SDK_INT <= Build.VERSION_CODES.TIRAMISU &&
+                    it.remote && !it.released && event.downTime > it.downTime)
+        }
         if (route == null) {
             // Starting mid-press would route an up or repeat without ever routing the down.
             if (!down || event.repeatCount != 0) return false
