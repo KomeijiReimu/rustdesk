@@ -193,6 +193,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (isSet) {
         _initWaylandKeyboardGateIfNeeded();
       }
+      _syncHardwareInput();
     });
     if (gFFI.ffiModel.pi.isSet.value) {
       _initWaylandKeyboardGateIfNeeded();
@@ -231,6 +232,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final obscured = gFFI.ffiModel.recovery.obscured;
     if (_obscured == obscured) return;
     _obscured = obscured;
+    _syncHardwareInput();
     if (obscured) {
       _timer?.cancel();
       _iosKeyboardWorkaroundTimer?.cancel();
@@ -257,12 +259,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (hardware == null || !mounted) return;
     final model = gFFI.ffiModel;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final windows = model.pi.platform == kPeerPlatformWindows;
     hardware.setActive(
         (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
             _hardwareRouteCurrent &&
             _physicalFocusNode.hasPrimaryFocus &&
             model.pi.isSet.value &&
-            model.pi.platform == kPeerPlatformWindows &&
             !model.waitForFirstImage.value &&
             model.keyboard &&
             !model.viewOnly &&
@@ -271,8 +273,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             !_hardwareKeyboardPromptOpen &&
             !keyboardVisibilityController.isVisible &&
             !gFFI.dialogManager.hasOpenDialogs.value &&
-            gFFI.chatModel.chatWindowOverlayEntry == null,
-        capturePointer:
+            gFFI.chatModel.chatWindowOverlayEntry == null &&
+            (windows ||
+                (model.pi.platform == kPeerPlatformLinux &&
+                    !inputModel.isViewCamera &&
+                    bind.sessionIsKeyboardModeSupported(
+                        sessionId: sessionId, mode: kKeyMapMode))),
+        capturePointer: windows &&
             model.pi.platformAdditions['host_pointer_feedback'] == true);
   }
 
@@ -1201,6 +1208,45 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
         onPressed: onPressed);
   }
 
+  void _sendLinuxShortcut(PhysicalKeyboardKey modifier,
+      [PhysicalKeyboardKey? key]) {
+    final input = inputModel;
+    final model = gFFI.ffiModel;
+    // These HID shortcuts don't use Wayland's clipboard-assisted text input.
+    if (!input.keyboardPerm ||
+        input.isViewOnly ||
+        input.isViewCamera ||
+        !model.pi.isSet.value ||
+        model.pi.platform != kPeerPlatformLinux ||
+        model.waitForFirstImage.value ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        !FocusScope.of(context).hasFocus ||
+        gFFI.dialogManager.hasOpenDialogs.value ||
+        gFFI.chatModel.chatWindowOverlayEntry != null ||
+        !bind.sessionIsKeyboardModeSupported(
+            sessionId: input.sessionId, mode: kKeyMapMode)) return;
+
+    // Linux doesn't expand a legacy modifier press into down and up events.
+    void send(PhysicalKeyboardKey key, bool down) {
+      bind.sessionAndroidHardwareKey(
+          sessionId: input.sessionId,
+          usbHid: key.usbHidUsage & 0xFFFF,
+          lockModes: 0,
+          down: down);
+    }
+
+    send(modifier, true);
+    try {
+      if (key != null) {
+        send(key, true);
+        send(key, false);
+      }
+    } finally {
+      send(modifier, false);
+    }
+  }
+
   _updateRect() {
     RenderObject? renderObject = _key.currentContext?.findRenderObject();
     if (renderObject == null) {
@@ -1296,6 +1342,13 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       wrap('Tab', () {
         inputModel.inputKey('VK_TAB');
       }),
+      if (isAndroid && !isWeb && isLinux) ...[
+        wrap('Super', () => _sendLinuxShortcut(PhysicalKeyboardKey.metaLeft)),
+        wrap('Alt+Tab', () {
+          _sendLinuxShortcut(
+              PhysicalKeyboardKey.altLeft, PhysicalKeyboardKey.tab);
+        }),
+      ],
       wrap('Home', () {
         inputModel.inputKey('VK_HOME');
       }),

@@ -121,6 +121,9 @@ class AndroidHardwareInput {
       if (args['down'] == true) {
         final held = _keys[id];
         if (held != null) {
+          if (input.peerPlatform == kPeerPlatformLinux &&
+              held.usage >= 0xe0 &&
+              held.usage <= 0xe7) return;
           if ((args['repeat'] as int? ?? 0) > 0) _sendDown(held, id, meta);
           return;
         }
@@ -137,6 +140,24 @@ class AndroidHardwareInput {
           158 => 0x63, // Keypad decimal
           _ => null,
         };
+        if (input.peerPlatform == kPeerPlatformLinux) {
+          final target = action ??
+              (scan == 0 ? null : physical) ??
+              keypad ??
+              _linuxFallbackHid(keyCode);
+          if (target == null) return;
+          // Map owns one press per target HID. Keep that identity for repeats
+          // and releases, even when different keyboards report the same action.
+          final key = (
+            usage: target,
+            physical: 0x70000 | target,
+            modifiers: _Modifiers.physical
+          );
+          final first = !_keys.containsValue(key);
+          _keys[id] = key;
+          if (first) _sendDown(key, id, meta);
+          return;
+        }
         final usage = action ?? keypad ?? physical;
         if (usage == null) return;
         final useMeta =
@@ -233,6 +254,28 @@ class AndroidHardwareInput {
   }
 
   static const _shortcutModifiers = {0xe0, 0xe4, 0xe2, 0xe6, 0xe3, 0xe7};
+
+  // Some keyboards omit the scan code. Recover key positions, not text;
+  // the Linux keyboard layout still determines the resulting characters.
+  static int? _linuxFallbackHid(int code) => switch (code) {
+        7 => 0x27, // 0
+        >= 8 && <= 16 => 0x1e + code - 8, // 1–9
+        >= 29 && <= 54 => 0x04 + code - 29, // A–Z
+        57 => 0xe2,
+        58 => 0xe6, // Alt
+        59 => 0xe1,
+        60 => 0xe5, // Shift
+        61 => 0x2b, // Tab
+        62 => 0x2c, // Space
+        66 => 0x28, // Enter
+        111 => 0x29, // Escape
+        113 => 0xe0,
+        114 => 0xe4, // Ctrl
+        117 => 0xe3,
+        118 => 0xe7, // Meta
+        160 => 0x58, // Keypad Enter
+        _ => null,
+      };
 
   // Only Android keyCode results independent of the host's text layout.
   static int? _reportedAction(int code) => switch (code) {

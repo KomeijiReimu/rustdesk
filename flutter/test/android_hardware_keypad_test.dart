@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/mobile/android_hardware_input.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -11,9 +12,11 @@ class _Input extends Fake implements InputModel {
   @override
   final sessionId = const Uuid().v4obj();
   @override
-  bool get keyboardPerm => true;
+  String peerPlatform = kPeerPlatformWindows;
   @override
-  bool get isViewOnly => false;
+  bool keyboardPerm = true;
+  @override
+  bool isViewOnly = false;
 }
 
 class _Cursor extends Fake implements CursorModel {}
@@ -56,22 +59,139 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   const channel = MethodChannel('org.rustdesk.rustdesk/hardware_input');
-  test('Android hardware input forwards reported actions and keypad chords',
-      () async {
-    final input = _Input(), keys = _Keys();
+  late _Input input;
+  late _Keys keys;
+  late AndroidHardwareInput hardware;
+  late int generation;
+  var numLock = true;
+  setUp(() {
+    input = _Input();
+    keys = _Keys();
+    numLock = true;
     platformFFI.setBindingForTesting(keys);
-    late int generation;
     messenger.setMockMethodCallHandler(channel, (call) async {
       generation = call.arguments['generation'];
       return null;
     });
-    final hardware = AndroidHardwareInput(input, _Cursor(), () {});
-    hardware.setActive(true, capturePointer: false);
+    hardware = AndroidHardwareInput(input, _Cursor(), () {});
     addTearDown(() {
       hardware.dispose();
       messenger.setMockMethodCallHandler(channel, null);
     });
-    var numLock = true;
+  });
+
+  Future<void> send(String method, Map<String, dynamic> args) async {
+    final result = await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(
+            MethodCall(method, {'generation': generation, ...args})),
+        null);
+    channel.codec.decodeEnvelope(result!);
+  }
+
+  Future<void> key(int scan, int code,
+          {bool down = true, int repeat = 0, int meta = 0, int device = 0}) =>
+      send('input', {
+        'type': 'key',
+        'device': device,
+        'scanCode': scan,
+        'keyCode': code,
+        'metaState': (numLock ? 1 << 21 : 0) | meta,
+        'down': down,
+        'repeat': repeat
+      });
+
+  test('Linux receives Meta and Alt+Tab through Map only while active', () async {
+    input.peerPlatform = kPeerPlatformLinux;
+    hardware.setActive(true, capturePointer: false);
+    for (final scan in [125, 0]) {
+      await key(scan, 117);
+      await key(scan, 117, down: false);
+    }
+    await key(56, 57);
+    await key(0, 57, device: 2);
+    await key(15, 61, meta: 0x12);
+    await key(15, 61, down: false);
+    await send('releaseInput', {'device': 0});
+    await key(0, 61, device: 2, meta: 0x12);
+    await key(0, 61, device: 2, down: false);
+    hardware.setActive(false, capturePointer: false);
+    await key(0, 57, device: 2, down: false);
+    await key(125, 117);
+    hardware.setActive(true, capturePointer: false);
+    input.keyboardPerm = false;
+    await key(125, 117);
+    input.keyboardPerm = true;
+    input.isViewOnly = true;
+    await key(0, 118);
+    expect(keys.events, [
+      0xe3, -0xe3, 0xe3, -0xe3, // Meta
+      0xe2, 0x2b, -0x2b, 0x2b, -0x2b, -0xe2, // Alt+Tab twice
+    ]);
+    expect(keys.resolvedSources, isEmpty);
+  });
+
+  test('Linux distinguishes reported navigation from physical Shift+keypad',
+      () async {
+    input.peerPlatform = kPeerPlatformLinux;
+    hardware.setActive(true, capturePointer: false);
+    await key(36, 135); // Letter scan rewritten as F5
+    await key(36, 135, down: false);
+    await key(0, 21); // Left arrow without a scan
+    await key(0, 21, down: false);
+    await key(71, 151); // NumLock on, plain KP7
+    await key(71, 151, down: false);
+    await key(42, 59);
+    await key(54, 60);
+    await key(71, 122); // Android reports Home on the KP7 scan
+    await key(102, 122, device: 2); // Dedicated Home shares the target
+    await key(71, 122, repeat: 1);
+    await key(71, 122, down: false);
+    await send('releaseInput', {'device': 2});
+    await key(79, 123); // Android reports End on the KP1 scan
+    await key(79, 123, down: false);
+    await key(71, 151);
+    await key(71, 151, down: false);
+    await key(79, 145);
+    await key(79, 145, down: false);
+    await send('releaseInput', {});
+    numLock = false;
+    await key(71, 151);
+    await key(71, 151, down: false);
+    expect(keys.events, [
+      0x3e, -0x3e, 0x50, -0x50, 0x5f, -0x5f,
+      0xe1, 0xe5, 0x4a, 0x4a, -0x4a, 0x4d, -0x4d,
+      0x5f, -0x5f, 0x59, -0x59, -0xe1, -0xe5,
+      0x5f, -0x5f,
+    ]);
+    expect(keys.resolvedSources, isEmpty);
+  });
+
+  test('Linux repeats scanless keys without repeating shared modifiers', () async {
+    input.peerPlatform = kPeerPlatformLinux;
+    hardware.setActive(true, capturePointer: false);
+    for (final (scan, code, modifier, keyCode, usage) in const [
+      (29, 113, 0xe0, 29, 0x04), // Ctrl+A
+      (56, 57, 0xe2, 8, 0x1e), // Alt+1
+      (125, 117, 0xe3, 7, 0x27), // Meta+0
+    ]) {
+      await key(scan, code);
+      await key(0, code, device: 2);
+      await key(0, code, device: 2, repeat: 1);
+      await key(scan, code, down: false);
+      await key(0, keyCode, device: 2);
+      await key(0, keyCode, device: 2, repeat: 1);
+      await key(0, keyCode, device: 2, down: false);
+      await key(0, code, device: 2, down: false);
+      expect(keys.events, [modifier, usage, usage, -usage, -modifier]);
+      keys.events.clear();
+    }
+    expect(keys.resolvedSources, isEmpty);
+  });
+
+  test('Android hardware input forwards reported actions and keypad chords',
+      () async {
+    hardware.setActive(true, capturePointer: false);
     void expectKeys(List<int> expected,
         [List<int>? locks, List<int>? withheld]) {
       expect(keys.events, expected);
@@ -83,26 +203,6 @@ void main() {
       keys.resolvedSources.clear();
     }
 
-    Future<void> send(String method, Map<String, dynamic> args) async {
-      final result = await messenger.handlePlatformMessage(
-          channel.name,
-          channel.codec.encodeMethodCall(
-              MethodCall(method, {'generation': generation, ...args})),
-          null);
-      channel.codec.decodeEnvelope(result!);
-    }
-
-    Future<void> key(int scan, int code,
-            {bool down = true, int repeat = 0, int meta = 0, int device = 0}) =>
-        send('input', {
-          'type': 'key',
-          'device': device,
-          'scanCode': scan,
-          'keyCode': code,
-          'metaState': (numLock ? 1 << 21 : 0) | meta,
-          'down': down,
-          'repeat': repeat
-        });
     const left = 0xe1, right = 0xe5, kp7 = 0x5f, home = 0x4a;
     await key(42, 59); // Left Shift
     await key(54, 60); // Right Shift
