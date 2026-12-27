@@ -1,0 +1,20 @@
+From: David Rosca and Marvin Scholz
+Subject: avcodec/hw_base_encode: free remaining pictures on close
+Source: https://github.com/FFmpeg/FFmpeg/commit/a4f5b7c76057197e31600b5dae2eb81ecc6c05b4
+Source: https://github.com/FFmpeg/FFmpeg/commit/066815c47cd5644a3a7dc6e1c82dc28d9eb06814
+
+Release queued VAAPI reconstruction surfaces even without a drain. Save the
+next link before freeing the picture, as in the corrected 7.1 branch.
+
+diff --git a/libavcodec/hw_base_encode.c b/libavcodec/hw_base_encode.c
+--- a/libavcodec/hw_base_encode.c
++++ b/libavcodec/hw_base_encode.c
+@@ -805,3 +805,8 @@
+ int ff_hw_base_encode_close(FFHWBaseEncodeContext *ctx)
+ {
++    for (FFHWBaseEncodePicture *pic = ctx->pic_start, *next_pic = pic; pic; pic = next_pic) {
++        next_pic = pic->next;
++        base_encode_pic_free(pic);
++    }
++
+     av_fifo_freep2(&ctx->encode_fifo);
