@@ -200,6 +200,11 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().has_subscribes()
     }
 
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    pub(super) fn has_pending_snapshot(&self) -> bool {
+        !self.0.read().unwrap().new_subscribes.is_empty()
+    }
+
     pub fn snapshot<F>(&self, callback: F) -> ResultType<()>
     where
         F: FnMut(ServiceSwap<T>) -> ResultType<()>,

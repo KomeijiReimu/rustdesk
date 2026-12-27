@@ -317,6 +317,14 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
     };
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let run = |vs: VideoService| {
+        if !vs.source.is_monitor() {
+            return run(vs);
+        }
+        let sp = vs.sp.clone();
+        run(vs).or_else(|err| super::drm_capturer::standby::wait(&sp, err))
+    };
     GenericService::run(&vs, run);
     vs.sp
 }

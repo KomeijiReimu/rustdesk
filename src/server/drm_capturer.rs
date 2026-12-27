@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub(super) mod standby;
+
 const HANDSHAKE_TIMEOUT_MS: u64 = 3000;
 const DRM_CONNECT_TIMEOUT_MS: u64 = 1000;
 /// The service may hold the list back while it wakes sleeping displays: ~3.6s (DRM_WAKE_*).
@@ -734,8 +736,13 @@ impl TraitCapturer for IpcDrmCapturer {
                     .ended
                     .clone()
                     .unwrap_or_else(|| "drm stream ended".to_owned());
+                drop(slot);
                 if !self.got_frame {
                     self.note_session_without_frame();
+                } else if let Some(pause) =
+                    standby::stream_lost(self.display, self.connector.as_deref())
+                {
+                    return Err(pause);
                 }
                 return Err(io::Error::new(io::ErrorKind::Other, err));
             }
@@ -1078,6 +1085,10 @@ async fn recv_thread(
                 }
             }
             Data::DrmDisplaysChanged(list) => {
+                // DPMS can take every CRTC offline without unplugging a single output.
+                if list.is_empty() && standby::outputs_asleep() {
+                    break "outputs asleep".to_owned();
+                }
                 // `display` (the CLIENT's index) and NOT `wire_idx`, deliberately. `bound_to` is an
                 // identity `(device, crtc_id)`, not a position, so this asks "does that slot still
                 // name MY monitor"; and the swap below installs this list as DRM_STATE, which is the
@@ -2010,6 +2021,10 @@ fn refresh_available_async() {
         .name("drm-avail-refresh".into())
         .spawn(move || {
             let _in_flight = in_flight;
+            // The login and capture handshakes can still wake an output on demand.
+            if standby::outputs_asleep() && crate::platform::linux::is_locked() {
+                return;
+            }
             let result = query_displays(true);
             let mut st = DRM_STATE.lock().unwrap();
             if DRM_STATE_GEN.load(Ordering::Acquire) != sampled_gen {
