@@ -31,7 +31,9 @@
 
 ### 用 Android 控制 Linux
 
-将 Android 端升级到 `1.5.5-16` 或更新版本。点一下远控画面，就可以用外接键盘向 Linux 发送 `Win`（`Super`）和 `Alt+Tab`。如果出现授权提示，请在 Android 无障碍设置中启用 **RustDesk Remote Keyboard**，再回到远控画面。
+**外接鼠标**：在 Android 8.0 及以上，将 Android 端升级到 `1.5.5-17` 或更新版本。点一下远控画面，RustDesk 会自动捕获鼠标。把光标移到 Linux 桌面边缘时，就可以直接点击或拖动，不会碰到平板的系统栏。切换到其他应用后，鼠标恢复控制平板。
+
+**外接键盘**：从 Android 端 `1.5.5-16` 起，点一下远控画面，就可以向 Linux 发送 `Win`（`Super`）和 `Alt+Tab`。如果出现授权提示，请在 Android 无障碍设置中启用 **RustDesk Remote Keyboard**，再回到远控画面。
 
 如果 Android 仍然抢占快捷键，点远控工具栏的手指或鼠标图标，打开手势帮助，在辅助键栏点 `Super` 或 `Alt+Tab`。按键收起时，点 `…` 展开。
 
