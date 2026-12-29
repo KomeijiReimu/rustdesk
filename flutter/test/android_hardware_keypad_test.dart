@@ -64,7 +64,7 @@ class _Session extends Fake implements FFI {
   @override
   final imageModel = _Images();
   @override
-  final canvasModel = _Canvas();
+  final _Canvas canvasModel = _Canvas();
   @override
   final ffiModel = _Peer();
   @override
