@@ -1560,7 +1560,7 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
     let sources: Vec<_> = rdp_info
         .streams
         .iter()
-        .map(|s| (rdp_info.fd.clone(), *s))
+        .map(|s| (rdp_info.fd.clone(), s.clone()))
         .collect();
     drop(rdp_connection);
     let capturables = sources
