@@ -103,9 +103,16 @@ class AndroidHardwareInput {
       _releaseButtons();
     }
     input.androidHardwareMouseCaptured = captured;
-    cursor.setHostPointerFeedback(captured);
-    bind.sessionSetHostPointerFeedback(
-        sessionId: input.sessionId, enabled: captured);
+    if (captured
+        ? input.peerPlatform == kPeerPlatformWindows
+        : cursor.hostPointerFeedback.value) {
+      cursor.setHostPointerFeedback(captured);
+      bind.sessionSetHostPointerFeedback(
+          sessionId: input.sessionId, enabled: captured);
+    } else if (captured) {
+      // A hover before capture can disable the local touch recognizers.
+      input.isPhysicalMouse.value = false;
+    }
   }
 
   void _onInput(Map args) {
@@ -214,10 +221,22 @@ class AndroidHardwareInput {
       return;
     }
     if (!_captured) return;
+    final linux = input.peerPlatform == kPeerPlatformLinux;
+    if (linux && type != 'up' && cursor.isPeerControlProtected) return;
     if (type == 'move' || type == 'wheel') {
       final dx = (args['dx'] as num).toDouble();
       final dy = (args['dy'] as num).toDouble();
       if (!dx.isFinite || !dy.isFinite) return;
+      if (linux && type == 'move') {
+        // Pan in logical pixels; keep absolute moves on the same synchronous
+        // channel as clicks so a button cannot overtake the preceding move.
+        cursor.updatePan(
+            Offset(dx, dy) / cursor.devicePixelRatio, Offset.zero, false,
+            sendAbsolute: (x, y) {
+          _sendMouse({'x': '${x.toInt()}', 'y': '${y.toInt()}'});
+        });
+        return;
+      }
       final store = type == 'move' ? _moves : _wheels;
       final offset = (store[device] ?? Offset.zero) + Offset(dx, dy);
       var x = offset.dx.truncate();

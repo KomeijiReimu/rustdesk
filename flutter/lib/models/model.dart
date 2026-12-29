@@ -3638,7 +3638,8 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
-  updatePan(Offset delta, Offset localPosition, bool touchMode) async {
+  updatePan(Offset delta, Offset localPosition, bool touchMode,
+      {void Function(double, double)? sendAbsolute}) async {
     if (touchMode) {
       await _handleTouchMode(delta, localPosition);
       return;
@@ -3729,7 +3730,11 @@ class CursorModel with ChangeNotifier {
       parent.target?.canvasModel.panY(-dy * scale);
     }
 
-    parent.target?.inputModel.moveMouse(_x, _y);
+    if (sendAbsolute != null) {
+      sendAbsolute(_x, _y);
+    } else {
+      parent.target?.inputModel.moveMouse(_x, _y);
+    }
     notifyListeners();
   }
 

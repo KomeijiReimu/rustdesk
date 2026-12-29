@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:ui' as ui;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -6,6 +9,7 @@ import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 
 class _Input extends Fake implements InputModel {
@@ -17,11 +21,67 @@ class _Input extends Fake implements InputModel {
   bool keyboardPerm = true;
   @override
   bool isViewOnly = false;
+  @override
+  bool androidHardwareMouseCaptured = false;
+  @override
+  final isPhysicalMouse = false.obs;
+  @override
+  Map<String, dynamic> modify(Map<String, dynamic> evt) => evt;
 }
 
-class _Cursor extends Fake implements CursorModel {}
+class _Frame extends Fake implements ui.Image {}
+
+class _Images extends Fake implements ImageModel {
+  @override
+  final image = _Frame();
+}
+
+class _Canvas extends Fake implements CanvasModel {
+  @override
+  double get x => 0;
+  @override
+  double get y => 0;
+  @override
+  double get scale => 2;
+  @override
+  double get devicePixelRatio => 2;
+  @override
+  ui.Size getSize() => const ui.Size(800, 600);
+}
+
+class _Peer extends Fake implements FfiModel {
+  @override
+  final pi = PeerInfo()..platform = kPeerPlatformLinux;
+  @override
+  ui.Rect get rect => const ui.Rect.fromLTWH(0, 0, 400, 300);
+}
+
+class _Session extends Fake implements FFI {
+  @override
+  final imageModel = _Images();
+  @override
+  final canvasModel = _Canvas();
+  @override
+  final ffiModel = _Peer();
+  @override
+  late final cursorModel = CursorModel(WeakReference(this));
+}
 
 class _Keys extends Fake implements RustdeskImpl {
+  final mouse = <Map<String, dynamic>>[];
+  final feedback = <bool>[];
+  @override
+  void sessionAndroidHardwareMouse(
+      {required UuidValue sessionId, required String msg, dynamic hint}) {
+    mouse.add(jsonDecode(msg));
+  }
+
+  @override
+  void sessionSetHostPointerFeedback(
+      {required UuidValue sessionId, required bool enabled, dynamic hint}) {
+    feedback.add(enabled);
+  }
+
   final events = <int>[]; // HID usage, negative for release.
   final locks = <int>[];
   final withheld = <int>[];
@@ -60,6 +120,7 @@ void main() {
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   const channel = MethodChannel('org.rustdesk.rustdesk/hardware_input');
   late _Input input;
+  late _Session session;
   late _Keys keys;
   late AndroidHardwareInput hardware;
   late int generation;
@@ -73,7 +134,8 @@ void main() {
       generation = call.arguments['generation'];
       return null;
     });
-    hardware = AndroidHardwareInput(input, _Cursor(), () {});
+    session = _Session();
+    hardware = AndroidHardwareInput(input, session.cursorModel, () {});
     addTearDown(() {
       hardware.dispose();
       messenger.setMockMethodCallHandler(channel, null);
@@ -100,6 +162,51 @@ void main() {
         'down': down,
         'repeat': repeat
       });
+
+  test('Linux pans in absolute coordinates and releases a captured drag',
+      () async {
+    input.peerPlatform = kPeerPlatformLinux;
+    input.isPhysicalMouse.value = true;
+    session.cursorModel.moveLocal(200, 200);
+    hardware.setActive(true, capturePointer: true);
+    await send('input', {'type': 'move', 'dx': 40, 'dy': 40});
+    await send('captureChanged', {'captured': true});
+    expect(input.androidHardwareMouseCaptured, isTrue);
+    expect(input.isPhysicalMouse.value, isFalse);
+    expect(session.cursorModel.hostPointerFeedback.value, isFalse);
+    await key(29, 113); // Ctrl
+    await send('input', {'type': 'move', 'dx': 3.5, 'dy': 4});
+    await send('input', {'type': 'down', 'button': 'left'});
+    await send('input', {'type': 'move', 'dx': 0.5, 'dy': -8});
+    await send('input', {'type': 'wheel', 'dx': 1, 'dy': -1});
+    input.keyboardPerm = false;
+    await send('input', {'type': 'move', 'dx': 40, 'dy': 40});
+    hardware.setActive(false, capturePointer: false);
+    expect(input.androidHardwareMouseCaptured, isFalse);
+    expect(session.cursorModel.offset, const ui.Offset(101, 99));
+    expect(keys.feedback, isEmpty);
+    expect(keys.mouse, [
+      {'x': '100', 'y': '101', 'ctrl': 'true'},
+      {'type': 'down', 'buttons': 'left', 'ctrl': 'true'},
+      {'x': '101', 'y': '99', 'ctrl': 'true'},
+      {'type': 'wheel', 'x': '-1', 'y': '-1', 'ctrl': 'true'},
+      {'type': 'up', 'buttons': 'left', 'ctrl': 'true'},
+    ]);
+  });
+
+  test('Windows capture keeps relative motion and host feedback', () async {
+    hardware.setActive(true, capturePointer: true);
+    await send('captureChanged', {'captured': true});
+    expect(session.cursorModel.hostPointerFeedback.value, isTrue);
+    await send('input', {'type': 'move', 'dx': 8, 'dy': -4});
+    await send('captureChanged', {'captured': false});
+    await send('input', {'type': 'move', 'dx': 8, 'dy': -4});
+    expect(session.cursorModel.hostPointerFeedback.value, isFalse);
+    expect(keys.feedback, [true, false]);
+    expect(keys.mouse, [
+      {'type': 'move_relative', 'x': '8', 'y': '-4'},
+    ]);
+  });
 
   test('Linux receives Meta and Alt+Tab through Map only while active', () async {
     input.peerPlatform = kPeerPlatformLinux;

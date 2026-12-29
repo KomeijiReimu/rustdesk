@@ -279,8 +279,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     !inputModel.isViewCamera &&
                     bind.sessionIsKeyboardModeSupported(
                         sessionId: sessionId, mode: kKeyMapMode))),
-        capturePointer: windows &&
-            model.pi.platformAdditions['host_pointer_feedback'] == true);
+        capturePointer: model.isPeerLinux ||
+            (windows &&
+                model.pi.platformAdditions['host_pointer_feedback'] == true));
   }
 
   void _promptForHardwareKeyboard() async {
@@ -717,17 +718,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
+                              Widget mobileInput() =>
+                                  inputModel.isPhysicalMouse.value &&
+                                          !gFFI.cursorModel.hostPointerFeedback.value
+                                      ? getBodyForMobile()
+                                      : RawTouchGestureDetectorRegion(
+                                          child: getBodyForMobile(),
+                                          ffi: gFFI,
+                                        );
                               return Container(
                                 color: MyTheme.canvasColor,
                                 child: withKeyHelpTools(
-                                    inputModel.isPhysicalMouse.value &&
-                                            !gFFI.cursorModel.hostPointerFeedback
-                                                .value
-                                        ? getBodyForMobile()
-                                        : RawTouchGestureDetectorRegion(
-                                            child: getBodyForMobile(),
-                                            ffi: gFFI,
-                                          )),
+                                    isAndroid && gFFI.ffiModel.isPeerLinux
+                                        ? Obx(mobileInput)
+                                        : mobileInput()),
                               );
                             }),
                           ),
