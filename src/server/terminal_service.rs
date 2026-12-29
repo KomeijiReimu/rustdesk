@@ -10,7 +10,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, SyncSender},
         Arc, Mutex, Weak,
     },
     thread,
@@ -854,7 +854,7 @@ pub struct TerminalSession {
     pty_pair: Option<portable_pty::PtyPair>,
     child: Option<Box<dyn Child + std::marker::Send + Sync>>,
     // Channel for sending input to the writer thread
-    input_tx: Option<Sender<Vec<u8>>>,
+    input_tx: Option<SyncSender<Vec<u8>>>,
     // Channel for receiving output from the reader thread
     output_rx: Option<Receiver<Vec<u8>>>,
     exiting: Arc<AtomicBool>,
@@ -1370,16 +1370,19 @@ impl TerminalServiceProxy {
         session.pid = child.process_id().unwrap_or(0) as u32;
 
         // Create channels for input/output
-        // Unbounded: a full channel would block the connection, which then neither delivers the output
-        // that the program waits to get rid of, nor notices that the client has left.
-        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
         let (output_tx, output_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
 
         // Spawn writer thread
         let terminal_id = open.terminal_id;
+        let exiting = session.exiting.clone();
         thread::spawn(move || {
             let mut writer = writer;
             while let Ok(data) = input_rx.recv() {
+                if exiting.load(Ordering::SeqCst) {
+                    // Keep the writer alive until stop() kills the shell before closing input.
+                    continue;
+                }
                 if let Err(e) = writer.write_all(&data) {
                     log::error!("Terminal {} write error: {}", terminal_id, e);
                     break;
@@ -1611,15 +1614,17 @@ impl TerminalServiceProxy {
         session.pid = helper_pid;
 
         // Create channels for input/output (same as direct PTY mode)
-        // Unbounded: a full channel would block the connection, which then neither delivers the output
-        // that the program waits to get rid of, nor notices that the client has left.
-        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
         let (output_tx, output_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
 
         // Spawn writer thread: reads from channel, writes to input pipe
         let terminal_id = open.terminal_id;
+        let exiting = session.exiting.clone();
         thread::spawn(move || {
             while let Ok(data) = input_rx.recv() {
+                if exiting.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if let Err(e) = input_pipe.write_all(&data) {
                     log::error!("Terminal {} pipe write error: {}", terminal_id, e);
                     break;
@@ -1768,17 +1773,9 @@ impl TerminalServiceProxy {
             {
                 if session.is_helper_mode {
                     // Helper mode: send resize command via message protocol
-                    if let Some(input_tx) = &session.input_tx {
-                        let msg = encode_resize_message(resize.rows as u16, resize.cols as u16);
-                        if let Err(e) = input_tx.send(msg) {
-                            log::error!("Failed to send resize to helper: {}", e);
-                        }
-                    } else {
-                        log::warn!(
-                            "Terminal {} is in helper mode but input_tx is None, cannot send resize",
-                            resize.terminal_id
-                        );
-                    }
+                    let input_tx = session.input_tx.as_ref().context("Terminal input closed")?;
+                    let msg = encode_resize_message(resize.rows as u16, resize.cols as u16);
+                    input_tx.try_send(msg).context("Failed to resize terminal")?;
                 } else {
                     // Direct PTY mode
                     Self::resize_pty(&session, resize)?;
@@ -1813,33 +1810,34 @@ impl TerminalServiceProxy {
         data: &TerminalData,
     ) -> Result<Option<TerminalResponse>> {
         if let Some(session_arc) = session {
-            let input = {
-                let mut session = session_arc.lock().unwrap();
-                session.update_activity();
-                if let Some(input_tx) = session.input_tx.clone() {
-                    // Encode data for helper mode or send raw for direct PTY mode
-                    #[cfg(target_os = "windows")]
-                    let msg = if session.is_helper_mode {
-                        encode_helper_message(MSG_TYPE_DATA, &data.data)
-                    } else {
-                        data.data.to_vec()
-                    };
-                    #[cfg(not(target_os = "windows"))]
-                    let msg = data.data.to_vec();
-
-                    Some((input_tx, msg))
-                } else {
-                    None
-                }
+            let mut session = session_arc.lock().unwrap();
+            session.update_activity();
+            if session.exiting.load(Ordering::SeqCst) {
+                return Err(anyhow!("Terminal {} is closing", data.terminal_id));
+            }
+            let input_tx = session.input_tx.as_ref().context("Terminal input closed")?;
+            #[cfg(target_os = "windows")]
+            let msg = if session.is_helper_mode {
+                encode_helper_message(MSG_TYPE_DATA, &data.data)
+            } else {
+                data.data.to_vec()
             };
+            #[cfg(not(target_os = "windows"))]
+            let msg = data.data.to_vec();
 
-            if let Some((input_tx, msg)) = input {
-                if let Err(e) = input_tx.send(msg) {
-                    log::error!(
-                        "Failed to send data to terminal {}: {}",
-                        data.terminal_id,
-                        e
-                    );
+            // Never block the connection that drains the output. After a gap in a paste,
+            // even a later Enter could execute a different command.
+            match input_tx.try_send(msg) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    session.exiting.store(true, Ordering::SeqCst);
+                    return Err(anyhow!(
+                        "Terminal {} is closing: input queue full",
+                        data.terminal_id
+                    ));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(anyhow!("Terminal {} input closed", data.terminal_id));
                 }
             }
         }
@@ -1884,7 +1882,7 @@ impl TerminalServiceProxy {
         rows: u16,
         cols: u16,
         pty_pair: &Option<portable_pty::PtyPair>,
-        input_tx: &Option<Sender<Vec<u8>>>,
+        input_tx: &Option<SyncSender<Vec<u8>>>,
         _is_helper_mode: bool,
         action: &SigwinchAction,
     ) -> bool {
@@ -1925,16 +1923,7 @@ impl TerminalServiceProxy {
                     None => return false,
                 };
                 let msg = encode_resize_message(target_rows, cols);
-                if let Err(e) = input_tx.send(msg) {
-                    log::warn!(
-                        "Terminal {} SIGWINCH {} via helper failed: {}",
-                        terminal_id,
-                        phase_name,
-                        e
-                    );
-                    return false;
-                }
-                true
+                input_tx.try_send(msg).is_ok()
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -2015,6 +2004,12 @@ impl TerminalServiceProxy {
                 // taking over.
                 if !reader.is_current() {
                     break;
+                }
+                if session.exiting.load(Ordering::SeqCst) {
+                    session.stop();
+                    session.closed_message_sent = true;
+                    closed_terminals.push(terminal_id);
+                    continue;
                 }
                 // The session has ended when the shell exited and its output is read to the end.
                 let mut should_send_closed = false;
@@ -2381,6 +2376,29 @@ mod tests {
             cleanup_inactive_services();
             client.input("exit 3\r");
             assert_eq!(client.output("").1, Some(3));
+            client.disconnect();
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        #[test]
+        fn overflowing_input_closes_the_terminal_instead_of_running_a_partial_paste() {
+            let mut client = Client::connect(1, "test-input-overflow", false);
+            client.open();
+            client.input("stty raw -echo; echo sta''rted; exec sleep 60\n");
+            client.output("started");
+            // Fill the PTY so the writer cannot drain the queue.
+            client.input(&"x".repeat(256 * 1024));
+            let mut action = TerminalAction::new();
+            action.set_data(TerminalData {
+                terminal_id: 1,
+                data: b"paste".to_vec().into(),
+                ..Default::default()
+            });
+            let err = (0..=CHANNEL_BUFFER_SIZE)
+                .find_map(|_| client.proxy.handle_action(&action).err())
+                .expect("unread input must be bounded");
+            assert!(err.to_string().contains("input queue full"));
+            assert_eq!(client.output("").1, Some(-1));
             client.disconnect();
         }
 
