@@ -3650,11 +3650,14 @@ class CursorModel with ChangeNotifier {
     final scale = parent.target?.canvasModel.scale ?? 1.0;
     dx /= scale;
     dy /= scale;
-    final r = getVisibleRect();
+    final displayRect = parent.target?.ffiModel.rect;
+    // Captured motion can cross both edges into the letterbox in one sample.
+    final r = sendAbsolute != null && displayRect != null
+        ? getVisibleRect().intersect(displayRect)
+        : getVisibleRect();
     var cx = r.center.dx;
     var cy = r.center.dy;
     var tryMoveCanvasX = false;
-    final displayRect = parent.target?.ffiModel.rect;
     if (dx > 0) {
       final maxCanvasCanMove = _displayOriginX +
           (displayRect?.width ?? 1280) -

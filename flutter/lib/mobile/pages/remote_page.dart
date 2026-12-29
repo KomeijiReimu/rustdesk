@@ -718,20 +718,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
-                              Widget mobileInput() =>
-                                  inputModel.isPhysicalMouse.value &&
-                                          !gFFI.cursorModel.hostPointerFeedback.value
-                                      ? getBodyForMobile()
-                                      : RawTouchGestureDetectorRegion(
-                                          child: getBodyForMobile(),
-                                          ffi: gFFI,
-                                        );
                               return Container(
                                 color: MyTheme.canvasColor,
                                 child: withKeyHelpTools(
-                                    isAndroid && gFFI.ffiModel.isPeerLinux
-                                        ? Obx(mobileInput)
-                                        : mobileInput()),
+                                    inputModel.isPhysicalMouse.value &&
+                                            !(isAndroid && gFFI.ffiModel.isPeerLinux) &&
+                                            !gFFI.cursorModel.hostPointerFeedback
+                                                .value
+                                        ? getBodyForMobile()
+                                        : RawTouchGestureDetectorRegion(
+                                            child: getBodyForMobile(),
+                                            ffi: gFFI,
+                                          )),
                               );
                             }),
                           ),

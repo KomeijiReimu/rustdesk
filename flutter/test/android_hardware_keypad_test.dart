@@ -38,15 +38,19 @@ class _Images extends Fake implements ImageModel {
 
 class _Canvas extends Fake implements CanvasModel {
   @override
-  double get x => 0;
+  double x = 0;
   @override
-  double get y => 0;
+  double y = 0;
   @override
-  double get scale => 2;
+  double scale = 2;
   @override
   double get devicePixelRatio => 2;
   @override
   ui.Size getSize() => const ui.Size(800, 600);
+  @override
+  void panX(double dx) => x += dx;
+  @override
+  void panY(double dy) => y += dy;
 }
 
 class _Peer extends Fake implements FfiModel {
@@ -191,6 +195,34 @@ void main() {
       {'x': '101', 'y': '99', 'ctrl': 'true'},
       {'type': 'wheel', 'x': '-1', 'y': '-1', 'ctrl': 'true'},
       {'type': 'up', 'buttons': 'left', 'ctrl': 'true'},
+    ]);
+  });
+
+  test('Linux pans a zoomed desktop and clamps both letterboxed corners',
+      () async {
+    input.peerPlatform = kPeerPlatformLinux;
+    hardware.setActive(true, capturePointer: true);
+    await send('captureChanged', {'captured': true});
+    final canvas = session.canvasModel..scale = 4;
+    session.cursorModel.moveLocal(400, 300);
+    await send('input', {'type': 'move', 'dx': 80, 'dy': 40});
+    expect((canvas.x, canvas.y), (-40, -20));
+    await send('input', {'type': 'move', 'dx': -80, 'dy': -40});
+    expect((canvas.x, canvas.y), (0, 0));
+    canvas
+      ..scale = 0.5
+      ..x = 300
+      ..y = 225;
+    session.cursorModel.moveLocal(400, 300);
+    await send('input', {'type': 'move', 'dx': 240, 'dy': 190});
+    await send('input', {'type': 'move', 'dx': -450, 'dy': -375});
+    input.isViewOnly = true;
+    await send('input', {'type': 'down', 'button': 'left'});
+    expect(keys.mouse, [
+      {'x': '110', 'y': '80'},
+      {'x': '100', 'y': '75'},
+      {'x': '399', 'y': '299'},
+      {'x': '0', 'y': '0'},
     ]);
   });
 
