@@ -57,6 +57,11 @@ impl Lease {
     }
 
     pub(super) fn suppress_auto_login(&self) -> bool {
+        // The outer seat's lock says nothing about the nested desktop receiving input.
+        #[cfg(all(target_os = "linux", feature = "flutter"))]
+        if crate::privacy_mode::linux::guest_desktop() {
+            return true;
+        }
         self.suppress_auto_login || Config::get_bool_option(keys::OPTION_ALLOW_LOCK_ON_CONNECT)
     }
 
