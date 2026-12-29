@@ -260,11 +260,12 @@ tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "e
 # whole backlog behind itself while a short lost tail still comes back at once. A DATA chunk
 # received again is listed in the SACK, which never happened - the sender widens its reordering
 # window on that - and the SACK keeps to the MTU too, the lowest gap blocks first.
+# webrtc-dtls: use the AES-GCM defaults and resend the last handshake flight on retransmission.
 # Pinned by rev, not branch: a fork branch can be rewritten out from under the lockfile.
 # webrtc: SettingEngine cannot reach the ICE agent's max_binding_requests, which decides how
 # long the answerer keeps checking a pair that has not answered yet.
-webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b" }
-webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b" }
+webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "c8b9ffa01d7c6b1b31d99cd804d77bf0871d2486" }
+webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "c8b9ffa01d7c6b1b31d99cd804d77bf0871d2486" }
 webrtc-sctp = { path = "libs/webrtc-sctp" }
 
 # webrtc and webrtc-data also depend on sctp via a path within their git source.

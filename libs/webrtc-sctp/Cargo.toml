@@ -12,7 +12,7 @@ homepage = "https://webrtc.rs"
 repository = "https://github.com/webrtc-rs/webrtc/tree/master/sctp"
 
 [dependencies]
-util = { version = "0.11.0", git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b", package = "webrtc-util", default-features = false, features = ["conn"] }
+util = { version = "0.11.0", git = "https://github.com/rustdesk-org/webrtc", rev = "c8b9ffa01d7c6b1b31d99cd804d77bf0871d2486", package = "webrtc-util", default-features = false, features = ["conn"] }
 
 arc-swap = "1"
 tokio = { version = "1.32.0", features = [
